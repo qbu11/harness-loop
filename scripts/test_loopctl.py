@@ -1103,6 +1103,85 @@ class ExitCriteriaAndGatesTests(unittest.TestCase):
             finally:
                 loopctl.CODEX_SESSIONS_ROOT = old_sessions_root
 
+    def test_claude_omits_model_by_default_and_delegate_returns_watch_protocol(self) -> None:
+        for empty_model in ("", None):
+            d_argv = loopctl.build_delegate_argv(
+                "claude",
+                Path("/tmp"),
+                "implement feature",
+                model=empty_model or "",
+                sync=False,
+            )
+            self.assertNotIn("--model", d_argv)
+            c_argv = loopctl.build_consult_argv(
+                "claude",
+                Path("/tmp"),
+                "review feature",
+                model=empty_model or "",
+            )
+            self.assertNotIn("--model", c_argv)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_claude = fake_bin / "claude"
+            fake_claude.write_text(
+                "#!/bin/sh\n"
+                "echo '{\"session_id\": \"cc-bg-1\", \"bg_id\": \"bg-1\"}'\n",
+                encoding="utf-8",
+            )
+            fake_claude.chmod(0o755)
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            (repo / "README.md").write_text("init\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "chore: init"], cwd=repo, check=True)
+
+            env = dict(os.environ, HOME=str(fake_home), PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
+            subprocess.run(
+                [sys.executable, "-B", str(LOOPCTL_PATH), "init", "--repo", str(repo), "--slug", "watch-proto", "--json"],
+                env=env,
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+            out = json.loads(
+                subprocess.check_output(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(LOOPCTL_PATH),
+                        "delegate",
+                        "--repo",
+                        str(repo),
+                        "--from",
+                        "agy",
+                        "--to",
+                        "claude",
+                        "--wave",
+                        "wave1",
+                        "--no-tmux",
+                        "--prompt",
+                        "hello",
+                        "--json",
+                    ],
+                    env=env,
+                    text=True,
+                )
+            )
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["model"], "")
+            self.assertIn("watch_cmd", out)
+            self.assertIn("--job-id", out["watch_cmd"])
+            self.assertIn("watch_wave_cmd", out)
+            self.assertIn("--wave \"wave1\"", out["watch_wave_cmd"])
+            self.assertIn("do NOT set schedule timers", out["wait_protocol"])
+
 
 if __name__ == "__main__":
     unittest.main()

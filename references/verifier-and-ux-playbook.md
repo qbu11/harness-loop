@@ -19,6 +19,9 @@
 ### B. 零 Token 本地监测 `watch`（支持单任务 & 整波多任务）
 派活后，将 `loopctl.py watch` 挂为 AGY 后台命令。等待期间 **消耗 0 LLM Token**，目标一完成即同步结果进 `DIALOGUE.md` 并精准唤醒当前 AGY 会话：
 
+- **AGY 正确调用方式**：使用 `run_command` 传入 `WaitMsBeforeAsync: 500`、`IsDaemon: false` 启动 `watch`（或 `consult` 被转入后台后），随后**直接结束本轮（不再调用其他工具）**，等待系统自动推送任务退出通知。
+- **严禁事项**：`watch` 或 `consult` 运行期间，**严禁**调用 `schedule` 设闹钟/定时器、写 `sleep` 循环，或轮询 `manage_task`、`tmux status`、`inspect`。
+
 ```bash
 # 单任务守候
 python3 -B ~/.agents/skills/harness-loop/scripts/loopctl.py watch \

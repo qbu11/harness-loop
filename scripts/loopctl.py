@@ -4117,7 +4117,15 @@ def cmd_delegate(args: argparse.Namespace) -> int:
             "ultracode": use_ultracode,
             "prompt_file": str(prompt_file),
             "dialogue_md": str(run_dir / DIALOGUE_FILE),
+            "watch_cmd": f'python3 -B "{Path(__file__).resolve()}" watch --repo "{repo}" --job-id "{job_id}" --json',
+            "wait_protocol": (
+                "Run watch_cmd (or watch_wave_cmd) as a background shell command "
+                "and end your turn to wait for exit notification; "
+                "do NOT set schedule timers, sleep, or poll."
+            ),
         }
+        if wave:
+            out["watch_wave_cmd"] = f'python3 -B "{Path(__file__).resolve()}" watch --repo "{repo}" --wave "{wave}" --json'
         if to_harness == "claude":
             out["bg_id"] = job_meta.get("bg_id", "")
             out["session_id"] = job_meta.get("session_id", "")
@@ -6069,6 +6077,46 @@ class _WatchTarget:
                     return cur_sid, jl, {"role": self.harness, "timestamp": now_iso(), "text": txt}
         return cur_sid, chosen_path, None
 
+    def _terminal_from_exit_file(
+        self,
+        ex: dict[str, Any],
+        log_path: Path | None,
+        *,
+        already_settled: bool = False,
+    ) -> dict[str, Any]:
+        rc = int(ex.get("exit_code", 1))
+        if self.settle_sec > 0 and rc == 0 and not already_settled:
+            time.sleep(min(self.settle_sec, 0.5))
+            d_sid, ref_path, _ = _discover_fresh_log(
+                self.harness, self.workdir, self.sid, self.effective_since, latest_job=self.job_meta, bg_id=self.bg_id
+            )
+            if d_sid:
+                self.sid = d_sid
+            if ref_path:
+                log_path = ref_path
+        if rc == 0:
+            self.sid, log_path, final_msg = self._extract_job_completion_msg(log_path)
+            self.terminal = {
+                "reason": "COMPLETED",
+                "exit_code": 0,
+                "proc_exit_code": 0,
+                "sid": self.sid,
+                "log_path": log_path,
+                "last_msg": final_msg,
+                "diagnostic": None,
+            }
+            return self.terminal
+        self.terminal = {
+            "reason": "PROCESS_EXITED_FAILED",
+            "exit_code": 1,
+            "proc_exit_code": rc,
+            "sid": self.sid,
+            "log_path": log_path,
+            "last_msg": None,
+            "diagnostic": {"exit_code": rc, "stdout_tail": _read_job_stdout_tail(self.job_meta)},
+        }
+        return self.terminal
+
     def poll_once(self) -> dict[str, Any] | None:
         if self.terminal is not None:
             return self.terminal
@@ -6087,38 +6135,7 @@ class _WatchTarget:
         # Signal 0: Atomic tmux runner exit_file (authoritative for codex/agy/sync workers)
         ex = _is_job_exit_recorded(self.job_meta) if self.job_meta else None
         if ex is not None:
-            rc = int(ex.get("exit_code", 1))
-            if self.settle_sec > 0 and rc == 0:
-                time.sleep(min(self.settle_sec, 0.5))
-                d_sid, ref_path, _ = _discover_fresh_log(
-                    self.harness, self.workdir, self.sid, self.effective_since, latest_job=self.job_meta, bg_id=self.bg_id
-                )
-                if d_sid:
-                    self.sid = d_sid
-                if ref_path:
-                    log_path = ref_path
-            if rc == 0:
-                self.sid, log_path, final_msg = self._extract_job_completion_msg(log_path)
-                self.terminal = {
-                    "reason": "COMPLETED",
-                    "exit_code": 0,
-                    "proc_exit_code": 0,
-                    "sid": self.sid,
-                    "log_path": log_path,
-                    "last_msg": final_msg,
-                    "diagnostic": None,
-                }
-                return self.terminal
-            self.terminal = {
-                "reason": "PROCESS_EXITED_FAILED",
-                "exit_code": 1,
-                "proc_exit_code": rc,
-                "sid": self.sid,
-                "log_path": log_path,
-                "last_msg": None,
-                "diagnostic": {"exit_code": rc, "stdout_tail": _read_job_stdout_tail(self.job_meta)},
-            }
-            return self.terminal
+            return self._terminal_from_exit_file(ex, log_path)
 
         pid_alive = is_pid_alive(self.tracked_pid) if self.tracked_pid else False
         if pid_alive:
@@ -6174,6 +6191,9 @@ class _WatchTarget:
             ):
                 flush_wait = min(max(self.settle_sec, 0.5), 2.0)
                 time.sleep(flush_wait)
+                ex = _is_job_exit_recorded(self.job_meta) if self.job_meta else None
+                if ex is not None:
+                    return self._terminal_from_exit_file(ex, log_path, already_settled=True)
                 _, flush_path, _ = _discover_fresh_log("codex", self.workdir, self.sid, self.effective_since, latest_job=self.job_meta)
                 flush_path = flush_path or log_path
                 flush_info = parse_codex_rollout_tail(flush_path, 5, min_offset=self._log_min_offset(flush_path)) if (flush_path and flush_path.exists()) else None
@@ -6273,6 +6293,9 @@ class _WatchTarget:
             ):
                 flush_wait = min(max(self.settle_sec, 0.5), 2.0)
                 time.sleep(flush_wait)
+                ex = _is_job_exit_recorded(self.job_meta) if self.job_meta else None
+                if ex is not None:
+                    return self._terminal_from_exit_file(ex, log_path, already_settled=True)
                 f_sid, flush_path, _ = _discover_fresh_log("claude", self.workdir, self.sid, self.effective_since, latest_job=self.job_meta, bg_id=self.bg_id)
                 if f_sid:
                     self.sid = f_sid
@@ -6314,6 +6337,11 @@ class _WatchTarget:
             if self.tracked_pid and not pid_alive and (
                 self.ever_saw_pid_alive or (self.job_meta and self.job_meta.get("stdout_jsonl") and not self.job_meta.get("attach_bg_id"))
             ):
+                if self.job_meta and self.job_meta.get("exit_file"):
+                    time.sleep(min(max(self.settle_sec, 0.5), 2.0))
+                    ex = _is_job_exit_recorded(self.job_meta)
+                    if ex is not None:
+                        return self._terminal_from_exit_file(ex, log_path, already_settled=True)
                 self.terminal = {
                     "reason": "PROCESS_EXITED_FAILED",
                     "exit_code": 1,

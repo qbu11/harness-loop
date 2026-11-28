@@ -333,7 +333,11 @@ def _write_fake_codex_shim(bin_dir: Path) -> Path:
     shim.write_text(
         """#!/usr/bin/env python3
 import json, os, re, sys, time, uuid
+from datetime import datetime, timezone
 from pathlib import Path
+
+def now_utc_ms():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 home = Path(os.environ["HOME"])
 codex_home = Path(os.environ.get("CODEX_HOME") or (home / ".codex"))
@@ -403,14 +407,14 @@ if action == "sleep_hang":
 
 if action == "fail_primary":
     with rollout.open("a") as fh:
-        fh.write(json.dumps({"type": "event_msg", "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()), "payload": {"type": "turn_aborted"}}) + "\\n")
+        fh.write(json.dumps({"type": "event_msg", "timestamp": now_utc_ms(), "payload": {"type": "turn_aborted"}}) + "\\n")
     print("Upstream relay failed 503", file=sys.stderr, flush=True)
     sys.exit(1)
 
 if action == "reject_resume_400":
     print("API Error: HTTP 400 invalid_request_error: invalid signature in thinking block", file=sys.stderr, flush=True)
     with rollout.open("a") as fh:
-        fh.write(json.dumps({"type": "event_msg", "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()), "payload": {"type": "turn_aborted"}}) + "\\n")
+        fh.write(json.dumps({"type": "event_msg", "timestamp": now_utc_ms(), "payload": {"type": "turn_aborted"}}) + "\\n")
     sys.exit(1)
 
 if action == "fail_401":
@@ -423,7 +427,7 @@ if out_file:
     Path(out_file).write_text(msg + "\\n")
 print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": msg}}), flush=True)
 with rollout.open("a") as fh:
-    ts = time.strftime("%Y-%m-%dT%H:%M:%S.500Z", time.gmtime())
+    ts = now_utc_ms()
     fh.write(json.dumps({"type": "response_item", "timestamp": ts, "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": msg}]}}) + "\\n")
     fh.write(json.dumps({"type": "event_msg", "timestamp": ts, "payload": {"type": "task_complete", "last_agent_message": msg}}) + "\\n")
 sys.exit(0)

@@ -70,14 +70,17 @@ metadata:
 ## 4. 通用纪律与防踩坑规则
 
 1. **只读咨询与派活粒度**：拿不准架构/接口时调用 `consult`（强制只读）；大方案做独立盲审时，只向对方传用户原话与必要背景，不传主控草稿；写代码用 `delegate`（同 `workdir` 防双写锁 + `HARNESS_LOOP_DEPTH < 2`），几十行内小改或与页面来回对接口的微调由主控直接改，只将接口定死的独立成块模块外派。
-2. **默认继承目标 Harness 全局模型**：未显式指定模型时不传 `--model`/`-m`，且绝不跨端传递认证或 Provider 环境变量。详细模型别名与多赛道用法见 [references/cross-harness-mesh.md](references/cross-harness-mesh.md)。
-3. **两级对抗审查与纠错棘轮**：用 Codex（推荐 `gpt-6.2-sol`）做合并前审查时，常规传 `--reasoning-effort high`，触及计费/权限/外部发信或关键持久化传 `xhigh`；仅“能说清触发路径的高危项”阻断放行，最多审 2 轮超限转 `ESCALATED`；同次返工尽量把被退回或被纠正的一类错转为类型约束或守卫测试。
-4. **复杂任务优先原生强编排**：Claude Code 多阶段任务保留首行 `ultracode`；Codex 多模块流结合 `codex-workflows`；注意 Codex macOS `workspace-write` 对 `.git/index.lock` 只读与禁绑本地端口限制。
-5. **文档包、并行提示词与验收**：
+2. **零 Token 守候与严禁定时器轮询**：
+   - `delegate`（异步派发）返回 `job_id` 与 `watch_cmd` 后，立即用后台命令（如 AGY `run_command` 设 `WaitMsBeforeAsync: 500`、`IsDaemon: false`）执行 `loopctl.py watch --repo <dir> (--job-id <id> | --wave <w>) --json`，随后**直接结束本轮**等待系统任务退出通知；**严禁**调用 `schedule` 设闹钟/定时器、写 `sleep` 循环或轮询 `tmux status`/`inspect`/`manage_task`。
+   - `consult`（同步只读评审）本身阻塞至目标端返回，若被转入后台任务同样直接等待退出通知，**严禁**再设 `schedule` 定时器或轮询。
+3. **默认继承目标 Harness 全局模型**：未显式指定模型时不传 `--model`/`-m`（例如 Claude Code 默认沿用用户当前切换的 `fable` / `opus` 或供应商默认模型），且绝不跨端传递认证或 Provider 环境变量。详细模型别名与多赛道用法见 [references/cross-harness-mesh.md](references/cross-harness-mesh.md)。
+4. **两级对抗审查与纠错棘轮**：用 Codex（推荐 `gpt-6.2-sol`）做合并前审查时，常规传 `--reasoning-effort high`，触及计费/权限/外部发信或关键持久化传 `xhigh`；仅“能说清触发路径的高危项”阻断放行，最多审 2 轮超限转 `ESCALATED`；同次返工尽量把被退回或被纠正的一类错转为类型约束或守卫测试。
+5. **复杂任务优先原生强编排**：Claude Code 多阶段任务保留首行 `ultracode`；Codex 多模块流结合 `codex-workflows`；注意 Codex macOS `workspace-write` 对 `.git/index.lock` 只读与禁绑本地端口限制。
+6. **文档包、并行提示词与验收**：
    - 文档包骨架、三套执行官与对抗审查提示词模板见 [references/doc-pack-templates.md](references/doc-pack-templates.md)；
    - Tmux 监测、四维终审、两级审查标准与实机体验规范见 [references/verifier-and-ux-playbook.md](references/verifier-and-ux-playbook.md)。
-6. **上游故障转移与两级会话断点恢复**：通过 `providers list` 只读查询 CC Switch 配置，`providers set-fallback` / `failover` / `watch --auto-failover` 支持用户指定备用链与中转慢/断热切；先试隔离 `0600` 运行时原生 `--resume`，遇不兼容 400/签名报错自动降级为确定性 `CHECKPOINT-*.md` 断点续传，详见 [references/provider-failover.md](references/provider-failover.md)。
-7. **操作安全红线**：禁用 `rm`（清理用 `mv <path> ~/.Trash/`）；Git 用 `rtk git`（若项目约定），不加 AI 署名、未经授权不 `git push`。
+7. **上游故障转移与两级会话断点恢复**：通过 `providers list` 只读查询 CC Switch 配置，`providers set-fallback` / `failover` / `watch --auto-failover` 支持用户指定备用链与中转慢/断热切；先试隔离 `0600` 运行时原生 `--resume`，遇不兼容 400/签名报错自动降级为确定性 `CHECKPOINT-*.md` 断点续传，详见 [references/provider-failover.md](references/provider-failover.md)。
+8. **操作安全红线**：禁用 `rm`（清理用 `mv <path> ~/.Trash/`）；Git 用 `rtk git`（若项目约定），不加 AI 署名、未经授权不 `git push`。
 
 ---
 
@@ -101,7 +104,7 @@ metadata:
 ```markdown
 ## 多 Harness 协作角色（默认口径，均调用 `harness-loop`）
 
-- **Antigravity（`agy`）**：默认任 **Architect + Post-Verifier + 体验官**——负责项目审查、撰写 PRD/Tech-Spec/Test-Plan/Handoff 规格包，用 `loopctl.py delegate`（默认跑进 `tmux` 总览看板与分窗）派活并挂 `loopctl.py watch` 零 Token 守候，完工后独立四维终审、实机体验并向用户结项。
+- **Antigravity（`agy`）**：默认任 **Architect + Post-Verifier + 体验官**——负责项目审查、撰写 PRD/Tech-Spec/Test-Plan/Handoff 规格包，用 `loopctl.py delegate`（默认跑进 `tmux` 总览看板与分窗）派活并挂 `loopctl.py watch` 后台守候等待退出通知（严禁设定时器或轮询），完工后独立四维终审、实机体验并向用户结项。
 - **Claude Code（`claude`）**：默认任 **Executor**（复杂需求默认首行 `ultracode`）——严格按规格包 CUI-First 分阶段施工与提交，遇口径疑问可 `loopctl.py consult` 取经，收口前自跑 `audit_commits.py` 并回写 `.agent-loop/LATEST.md`。
 - **Codex（`codex`，如 `GPT-6.2-Sol`）**：按用户指定任 **Executor / 审校顾问**——承担开发实现或对抗性代码审校，保持原生会话可追溯（`codex resume`），进度与交付同步至 `.agent-loop/LATEST.md`。
 ```

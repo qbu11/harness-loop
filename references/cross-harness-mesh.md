@@ -72,7 +72,7 @@ python3 -B "$HOME/.agents/skills/harness-loop/scripts/loopctl.py" watch \
 | **Codex** | `GPT-6.2-Astra` / `GPT-6-Astra` | `gpt-6.2-astra` / `gpt-6-astra` | 高推理深度设计/审校 |
 | **Codex** | `Codex Auto Review` | `codex-auto-review` | 独立只读审校 |
 | **Antigravity** | `Gemini 4 Neon XHigh` / `Claude Opus 5.5 High` | `gemini-4-neon-xhigh` / `claude-opus-5-5-high` | 架构、文档包、终审 |
-| **Claude Code** | `opus` / `sonnet` | 原生透传 | 配合 `ultracode` 跑多阶段工作流 |
+| **Claude Code** | `fable` / `opus` / `sonnet` | **默认不传 `--model`** | 自动沿用用户当前切换的全局/供应商默认模型；仅在用户明确指定时传 `--model` |
 
 > 显式指定的模型若在目标客户端不可用，CLI 返回非零时 `loopctl.py` 立即报错并拒绝绑定会话，不静默替换模型。  
 > Codex `consult`/`delegate` 另支持 `--reasoning-effort <low|medium|high|xhigh>`（映射为 `-c model_reasoning_effort="<level>"`），便于常规审查用 `high`、高危逻辑升至 `xhigh`。
