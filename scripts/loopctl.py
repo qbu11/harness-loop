@@ -1368,7 +1368,10 @@ def parse_codex_rollout_tail(
         if rtype:
             last_event_type = f"{rtype}/{ptype}" if ptype else str(rtype)
 
-        if rtype == "event_msg" and ptype == "turn_aborted":
+        if rtype == "turn_context" or (rtype == "event_msg" and ptype in ("task_started", "user_message")):
+            last_task_complete = None
+            has_aborted = False
+        elif rtype == "event_msg" and ptype == "turn_aborted":
             has_aborted = True
         elif rtype == "event_msg" and ptype == "task_complete":
             has_aborted = False
@@ -1393,6 +1396,9 @@ def parse_codex_rollout_tail(
                 or text.startswith("<collaboration_mode>")
             ):
                 continue
+            if role == "user":
+                last_task_complete = None
+                has_aborted = False
             turn = {"role": role, "timestamp": ts, "text": text}
             turns.append(turn)
             if role == "assistant":
@@ -1422,6 +1428,7 @@ def parse_codex_rollout_tail(
         "last_event_ts": last_event_ts,
         "last_event_age_sec": round(_parse_iso_age_seconds(last_event_ts) or -1, 1),
         "has_task_complete": last_task_complete is not None,
+        "task_complete_ts": last_task_complete["timestamp"] if last_task_complete else None,
         "has_aborted": has_aborted,
         "last_assistant_message": final_msg,
         "recent_turns": [
@@ -6131,6 +6138,7 @@ class _WatchTarget:
                 last_msg = rollout_info.get("last_assistant_message")
                 msg_epoch = parse_iso_epoch(last_msg.get("timestamp")) if last_msg else 0.0
                 evt_epoch = parse_iso_epoch(cur_event_ts)
+                tc_epoch = parse_iso_epoch(rollout_info.get("task_complete_ts"))
 
                 if rollout_info.get("has_aborted") and not rollout_info.get("has_task_complete") and evt_epoch >= self.effective_since:
                     self.terminal = {
@@ -6144,7 +6152,7 @@ class _WatchTarget:
                     }
                     return self.terminal
 
-                if rollout_info.get("has_task_complete") and max(msg_epoch, evt_epoch) >= self.effective_since:
+                if rollout_info.get("has_task_complete") and tc_epoch >= self.effective_since and not pid_alive:
                     if self.settle_sec > 0:
                         time.sleep(self.settle_sec)
                     refreshed_path = find_codex_rollout(self.workdir, self.sid or None) or log_path
@@ -6362,8 +6370,10 @@ def _build_tracker_from_job(repo: Path, manifest: dict[str, Any], job: dict[str,
     started_ep = parse_iso_epoch(str(job.get("started_at") or ""))
     if args.since_epoch > 0:
         effective_since = float(args.since_epoch)
-    elif job.get("dispatch_ts") and (job.get("resumed_from_job_id") or job.get("failover_from")):
-        effective_since = float(job["dispatch_ts"])
+    elif job.get("dispatch_ts") and (
+        job.get("resumed_from_job_id") or job.get("failover_from") or job.get("session_id")
+    ):
+        effective_since = float(job["dispatch_ts"]) - 0.5
     elif started_ep > 0:
         effective_since = started_ep - 2.0
     else:

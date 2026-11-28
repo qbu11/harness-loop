@@ -1021,6 +1021,88 @@ class ExitCriteriaAndGatesTests(unittest.TestCase):
             )
             self.assertEqual(st_done2["phase"], "DONE")
 
+    def test_codex_watch_resumed_session_ignores_prior_turn_task_complete(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "home"
+            repo = root / "repo"
+            repo.mkdir(parents=True)
+            codex_sid = "aaaa1111-2222-3333-4444-555566667777"
+            codex_dir = fake_home / ".codex" / "sessions" / "2026" / "11" / "28"
+            codex_dir.mkdir(parents=True)
+            rollout = codex_dir / f"rollout-2026-11-28T01-00-00-{codex_sid}.jsonl"
+            records = [
+                {
+                    "timestamp": "2026-11-28T01:00:00Z",
+                    "type": "session_meta",
+                    "payload": {"id": codex_sid, "cwd": str(repo.resolve())},
+                },
+                {
+                    "timestamp": "2026-11-28T01:00:10Z",
+                    "type": "event_msg",
+                    "payload": {"type": "task_complete", "last_agent_message": "TURN_1_OLD_MSG"},
+                },
+                {
+                    "timestamp": "2026-11-28T02:00:00Z",
+                    "type": "turn_context",
+                    "payload": {"cwd": str(repo.resolve())},
+                },
+                {
+                    "timestamp": "2026-11-28T02:00:01Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Fix backend items"}],
+                    },
+                },
+            ]
+            rollout.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+            parsed_mid = loopctl.parse_codex_rollout_tail(rollout, 5)
+            self.assertFalse(parsed_mid["has_task_complete"])
+            self.assertIsNone(parsed_mid["task_complete_ts"])
+
+            t2_epoch = loopctl.parse_iso_epoch("2026-11-28T01:59:59Z")
+            old_sessions_root = loopctl.CODEX_SESSIONS_ROOT
+            loopctl.CODEX_SESSIONS_ROOT = fake_home / ".codex" / "sessions"
+            try:
+                tracker = loopctl._WatchTarget(
+                    repo=repo,
+                    workdir=repo,
+                    harness="codex",
+                    sid=codex_sid,
+                    bg_id="",
+                    tracked_pid=os.getpid(),
+                    effective_since=t2_epoch,
+                    job_meta={},
+                    settle_sec=0.0,
+                    stall_timeout=600,
+                )
+                self.assertIsNone(tracker.poll_once())
+
+                with rollout.open("a", encoding="utf-8") as fh:
+                    fh.write(
+                        json.dumps(
+                            {
+                                "timestamp": "2026-11-28T02:05:00Z",
+                                "type": "event_msg",
+                                "payload": {"type": "task_complete", "last_agent_message": "TURN_2_DONE_MSG"},
+                            }
+                        )
+                        + "\n"
+                    )
+                # While tracked PID is still alive, watch continues waiting cleanly.
+                self.assertIsNone(tracker.poll_once())
+                # Once PID exits (simulated by clearing tracked_pid), watch completes with Turn 2's message.
+                tracker.tracked_pid = 0
+                res = tracker.poll_once()
+                self.assertIsNotNone(res)
+                self.assertEqual(res["reason"], "COMPLETED")
+                self.assertEqual(res["last_msg"]["text"], "TURN_2_DONE_MSG")
+            finally:
+                loopctl.CODEX_SESSIONS_ROOT = old_sessions_root
+
 
 if __name__ == "__main__":
     unittest.main()
