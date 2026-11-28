@@ -752,6 +752,10 @@ class ProviderFailoverTests(unittest.TestCase):
             self.assertTrue(fo_cx["ok"])
             self.assertEqual(fo_cx["recovery_mode"], "checkpoint_handoff")
             self.assertTrue(fo_cx["downgraded_from_resume"])
+            self.assertIn("watch_cmd", fo_cx)
+            self.assertIn("do NOT set schedule timers", fo_cx["wait_protocol"])
+            new_rt_dir = Path(fo_cx["new_job"]["runtime_dir"])
+            self.assertTrue(new_rt_dir.exists())
 
             w_cx = json.loads(
                 subprocess.check_output(
@@ -764,6 +768,7 @@ class ProviderFailoverTests(unittest.TestCase):
                 )
             )
             self.assertEqual(w_cx["reason"], "COMPLETED")
+            self.assertFalse(new_rt_dir.exists())
             cx_invocations = [json.loads(l) for l in (fake_home / ".codex-mock" / "invocations.jsonl").read_text().splitlines()]
             self.assertFalse(any(row["openai_env_leaked"] for row in cx_invocations))
             self.assertTrue(any(row["is_resume"] and row["provider_tag"] == "relay_a" for row in cx_invocations))

@@ -3654,104 +3654,107 @@ def cmd_consult(args: argparse.Namespace) -> int:
     stdout_text = ""
     stderr_text = ""
 
-    if use_tmux:
-        spec_payload = {
-            "job_id": job_id,
-            "wave": "consult",
-            "label": getattr(args, "label", "") or win_name,
-            "harness": args.to,
-            "model": display_model,
-            "provider_name": (provider_summary or {}).get("name") or "",
-            "reasoning_effort": reasoning_effort,
-            "mode": "consult",
-            "workdir": str(workdir),
-            "branch": branch,
-            "argv": argv,
-            "env_unset": env_unset,
-            "env_overrides": env_overrides,
-            "prompt_file": str(prompt_file),
-            "stdout_jsonl": str(stdout_log),
-            "last_msg_file": str(reply_file),
-            "pid_file": str(pid_file),
-            "exit_file": str(exit_file),
-            "resume_hint": f'cd "{workdir}" && codex resume {sid}' if (args.to == "codex" and sid) else "",
-        }
-        _atomic_write_text(spec_file, json.dumps(spec_payload, ensure_ascii=False, indent=2))
-        tmux_info = _launch_in_tmux(
-            tmux_sess,
-            repo,
-            spec_path=spec_file,
-            win_name=win_name,
-            workdir=workdir,
-            pid_file=pid_file,
-            wait_for_child_pid=True,
-        )
-        job_meta = {
-            "job_id": job_id,
-            "wave": "consult",
-            "label": getattr(args, "label", "") or win_name,
-            "harness": args.to,
-            "role_name": "advisor",
-            "mode": "consult",
-            "workdir": str(workdir),
-            "branch": branch,
-            "pid": tmux_info["child_pid"] or tmux_info["tmux_pane_pid"],
-            "tmux_session": tmux_sess,
-            "tmux_window_index": tmux_info["tmux_window_index"],
-            "tmux_window_id": tmux_info["tmux_window_id"],
-            "tmux_window_name": win_name,
-            "tmux_pane_id": tmux_info["tmux_pane_id"],
-            "tmux_target": tmux_info["tmux_target"],
-            "model": model,
-            "stdout_jsonl": str(stdout_log),
-            "last_msg_file": str(reply_file),
-            "prompt_file": str(prompt_file),
-            "pid_file": str(pid_file),
-            "exit_file": str(exit_file),
-            "status": "RUNNING",
-            "started_at": now_iso(),
-        }
-        _record_job_in_manifest(repo, run_dir, job_meta, harness=args.to, model=model, tmux_sess=tmux_sess)
-
-        deadline = time.monotonic() + max(int(args.timeout), 1)
-        exit_data: dict[str, Any] | None = None
-        while time.monotonic() < deadline:
-            exit_data = _is_job_exit_recorded(job_meta)
-            if exit_data is not None:
-                break
-            time.sleep(0.25)
-        if exit_data is None:
-            print(json.dumps({"ok": False, "job_id": job_id, "tmux_target": tmux_info.get("tmux_target"), "error": f"consult timeout after {args.timeout}s"}, ensure_ascii=False))
-            return 1
-        returncode = int(exit_data.get("exit_code", 1))
-        stdout_text = stdout_log.read_text(encoding="utf-8", errors="replace") if stdout_log.exists() else ""
-        stderr_log = stdout_log.with_suffix(".stderr.log")
-        stderr_text = stderr_log.read_text(encoding="utf-8", errors="replace") if stderr_log.exists() else ""
-        job_meta["exit_code"] = returncode
-        job_meta["finished_at"] = exit_data.get("finished_at") or now_iso()
-    else:
-        try:
-            proc = subprocess.run(
-                argv,
-                cwd=str(workdir),
-                env=proc_env,
-                capture_output=True,
-                text=True,
-                timeout=args.timeout,
-                check=False,
+    try:
+        if use_tmux:
+            spec_payload = {
+                "job_id": job_id,
+                "wave": "consult",
+                "label": getattr(args, "label", "") or win_name,
+                "harness": args.to,
+                "model": display_model,
+                "provider_name": (provider_summary or {}).get("name") or "",
+                "reasoning_effort": reasoning_effort,
+                "mode": "consult",
+                "workdir": str(workdir),
+                "branch": branch,
+                "argv": argv,
+                "env_unset": env_unset,
+                "env_overrides": env_overrides,
+                "prompt_file": str(prompt_file),
+                "stdout_jsonl": str(stdout_log),
+                "last_msg_file": str(reply_file),
+                "pid_file": str(pid_file),
+                "exit_file": str(exit_file),
+                "resume_hint": f'cd "{workdir}" && codex resume {sid}' if (args.to == "codex" and sid) else "",
+            }
+            _atomic_write_text(spec_file, json.dumps(spec_payload, ensure_ascii=False, indent=2))
+            tmux_info = _launch_in_tmux(
+                tmux_sess,
+                repo,
+                spec_path=spec_file,
+                win_name=win_name,
+                workdir=workdir,
+                pid_file=pid_file,
+                wait_for_child_pid=True,
             )
-        except subprocess.TimeoutExpired:
-            print(json.dumps({"ok": False, "error": f"consult timeout after {args.timeout}s"}, ensure_ascii=False))
-            return 1
-        returncode = proc.returncode
-        stdout_text = proc.stdout
-        stderr_text = proc.stderr
+            job_meta = {
+                "job_id": job_id,
+                "wave": "consult",
+                "label": getattr(args, "label", "") or win_name,
+                "harness": args.to,
+                "role_name": "advisor",
+                "mode": "consult",
+                "workdir": str(workdir),
+                "branch": branch,
+                "pid": tmux_info["child_pid"] or tmux_info["tmux_pane_pid"],
+                "tmux_session": tmux_sess,
+                "tmux_window_index": tmux_info["tmux_window_index"],
+                "tmux_window_id": tmux_info["tmux_window_id"],
+                "tmux_window_name": win_name,
+                "tmux_pane_id": tmux_info["tmux_pane_id"],
+                "tmux_target": tmux_info["tmux_target"],
+                "model": display_model,
+                "provider_id": (provider_summary or {}).get("id") or "",
+                "provider_name": (provider_summary or {}).get("name") or "",
+                "stdout_jsonl": str(stdout_log),
+                "last_msg_file": str(reply_file),
+                "prompt_file": str(prompt_file),
+                "pid_file": str(pid_file),
+                "exit_file": str(exit_file),
+                "status": "RUNNING",
+                "started_at": now_iso(),
+            }
+            _record_job_in_manifest(repo, run_dir, job_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess)
 
-    if runtime_info.get("runtime_dir"):
-        try:
-            pf.cleanup_runtime_dir(runtime_info["runtime_dir"])
-        except OSError:
-            pass
+            deadline = time.monotonic() + max(int(args.timeout), 1)
+            exit_data: dict[str, Any] | None = None
+            while time.monotonic() < deadline:
+                exit_data = _is_job_exit_recorded(job_meta)
+                if exit_data is not None:
+                    break
+                time.sleep(0.25)
+            if exit_data is None:
+                print(json.dumps({"ok": False, "job_id": job_id, "tmux_target": tmux_info.get("tmux_target"), "error": f"consult timeout after {args.timeout}s"}, ensure_ascii=False))
+                return 1
+            returncode = int(exit_data.get("exit_code", 1))
+            stdout_text = stdout_log.read_text(encoding="utf-8", errors="replace") if stdout_log.exists() else ""
+            stderr_log = stdout_log.with_suffix(".stderr.log")
+            stderr_text = stderr_log.read_text(encoding="utf-8", errors="replace") if stderr_log.exists() else ""
+            job_meta["exit_code"] = returncode
+            job_meta["finished_at"] = exit_data.get("finished_at") or now_iso()
+        else:
+            try:
+                proc = subprocess.run(
+                    argv,
+                    cwd=str(workdir),
+                    env=proc_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=args.timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                print(json.dumps({"ok": False, "error": f"consult timeout after {args.timeout}s"}, ensure_ascii=False))
+                return 1
+            returncode = proc.returncode
+            stdout_text = proc.stdout
+            stderr_text = proc.stderr
+    finally:
+        if runtime_info.get("runtime_dir"):
+            try:
+                pf.cleanup_runtime_dir(runtime_info["runtime_dir"])
+            except OSError:
+                pass
 
     reply_text, new_sid = extract_reply_and_session(args.to, stdout_text, reply_file=reply_file)
     if returncode != 0 and not reply_text:
@@ -4147,101 +4150,106 @@ def cmd_delegate(args: argparse.Namespace) -> int:
     returncode = 1
     stdout_text = ""
     stderr_text = ""
-    if use_tmux:
-        spec_payload = {
-            "job_id": job_id,
-            "wave": wave or "-",
-            "label": label or win_name,
-            "harness": to_harness,
-            "model": display_model,
-            "provider_name": (provider_summary or {}).get("name") or "",
-            "reasoning_effort": reasoning_effort,
-            "mode": "write",
-            "workdir": str(workdir),
-            "branch": branch,
-            "argv": argv,
-            "env_unset": env_unset,
-            "env_overrides": env_overrides,
-            "prompt_file": str(prompt_file),
-            "stdout_jsonl": str(stdout_log),
-            "last_msg_file": str(last_msg_file),
-            "pid_file": str(pid_file),
-            "exit_file": str(exit_file),
-        }
-        _atomic_write_text(spec_file, json.dumps(spec_payload, ensure_ascii=False, indent=2))
-        tmux_info = _launch_in_tmux(
-            tmux_sess,
-            repo,
-            spec_path=spec_file,
-            win_name=win_name,
-            workdir=workdir,
-            pid_file=pid_file,
-            wait_for_child_pid=True,
-        )
-        job_meta = {
-            "job_id": job_id,
-            "wave": wave,
-            "label": label or win_name,
-            "track": track,
-            "harness": to_harness,
-            "role_name": args.role_name,
-            "mode": "write",
-            "workdir": str(workdir),
-            "branch": branch,
-            "pid": tmux_info["child_pid"] or tmux_info["tmux_pane_pid"],
-            "model": display_model,
-            "provider_id": (provider_summary or {}).get("id") or "",
-            "provider_name": (provider_summary or {}).get("name") or "",
-            "stdout_jsonl": str(stdout_log),
-            "last_msg_file": str(last_msg_file),
-            "prompt_file": str(prompt_file),
-            "pid_file": str(pid_file),
-            "exit_file": str(exit_file),
-            "tmux_session": tmux_sess,
-            "tmux_window_index": tmux_info["tmux_window_index"],
-            "tmux_window_id": tmux_info["tmux_window_id"],
-            "tmux_window_name": win_name,
-            "tmux_pane_id": tmux_info["tmux_pane_id"],
-            "tmux_target": tmux_info["tmux_target"],
-            "status": "RUNNING",
-            "started_at": now_iso(),
-        }
-        _record_job_in_manifest(repo, run_dir, job_meta, harness=to_harness, model=display_model, tmux_sess=tmux_sess)
-        deadline = time.monotonic() + max(int(args.timeout), 1)
-        exit_data = None
-        while time.monotonic() < deadline:
-            exit_data = _is_job_exit_recorded(job_meta)
-            if exit_data is not None:
-                break
-            time.sleep(0.25)
-        if exit_data is None:
-            print(json.dumps({"ok": False, "dispatched": True, "background": False, "job_id": job_id, "error": f"delegate timeout after {args.timeout}s"}, ensure_ascii=False))
-            return 1
-        returncode = int(exit_data.get("exit_code", 1))
-        stdout_text = stdout_log.read_text(encoding="utf-8", errors="replace") if stdout_log.exists() else ""
-        stderr_log = stdout_log.with_suffix(".stderr.log")
-        stderr_text = stderr_log.read_text(encoding="utf-8", errors="replace") if stderr_log.exists() else ""
-        job_meta["exit_code"] = returncode
-        job_meta["finished_at"] = exit_data.get("finished_at") or now_iso()
-    else:
-        proc = subprocess.run(
-            argv,
-            cwd=str(workdir),
-            env=proc_env,
-            capture_output=True,
-            text=True,
-            timeout=args.timeout,
-            check=False,
-        )
-        returncode = proc.returncode
-        stdout_text = proc.stdout
-        stderr_text = proc.stderr
-
-    if runtime_info.get("runtime_dir"):
-        try:
-            pf.cleanup_runtime_dir(runtime_info["runtime_dir"])
-        except OSError:
-            pass
+    try:
+        if use_tmux:
+            spec_payload = {
+                "job_id": job_id,
+                "wave": wave or "-",
+                "label": label or win_name,
+                "harness": to_harness,
+                "model": display_model,
+                "provider_name": (provider_summary or {}).get("name") or "",
+                "reasoning_effort": reasoning_effort,
+                "mode": "write",
+                "workdir": str(workdir),
+                "branch": branch,
+                "argv": argv,
+                "env_unset": env_unset,
+                "env_overrides": env_overrides,
+                "prompt_file": str(prompt_file),
+                "stdout_jsonl": str(stdout_log),
+                "last_msg_file": str(last_msg_file),
+                "pid_file": str(pid_file),
+                "exit_file": str(exit_file),
+            }
+            _atomic_write_text(spec_file, json.dumps(spec_payload, ensure_ascii=False, indent=2))
+            tmux_info = _launch_in_tmux(
+                tmux_sess,
+                repo,
+                spec_path=spec_file,
+                win_name=win_name,
+                workdir=workdir,
+                pid_file=pid_file,
+                wait_for_child_pid=True,
+            )
+            job_meta = {
+                "job_id": job_id,
+                "wave": wave,
+                "label": label or win_name,
+                "track": track,
+                "harness": to_harness,
+                "role_name": args.role_name,
+                "mode": "write",
+                "workdir": str(workdir),
+                "branch": branch,
+                "pid": tmux_info["child_pid"] or tmux_info["tmux_pane_pid"],
+                "model": display_model,
+                "provider_id": (provider_summary or {}).get("id") or "",
+                "provider_name": (provider_summary or {}).get("name") or "",
+                "stdout_jsonl": str(stdout_log),
+                "last_msg_file": str(last_msg_file),
+                "prompt_file": str(prompt_file),
+                "pid_file": str(pid_file),
+                "exit_file": str(exit_file),
+                "tmux_session": tmux_sess,
+                "tmux_window_index": tmux_info["tmux_window_index"],
+                "tmux_window_id": tmux_info["tmux_window_id"],
+                "tmux_window_name": win_name,
+                "tmux_pane_id": tmux_info["tmux_pane_id"],
+                "tmux_target": tmux_info["tmux_target"],
+                "status": "RUNNING",
+                "started_at": now_iso(),
+            }
+            _record_job_in_manifest(repo, run_dir, job_meta, harness=to_harness, model=display_model, tmux_sess=tmux_sess)
+            deadline = time.monotonic() + max(int(args.timeout), 1)
+            exit_data = None
+            while time.monotonic() < deadline:
+                exit_data = _is_job_exit_recorded(job_meta)
+                if exit_data is not None:
+                    break
+                time.sleep(0.25)
+            if exit_data is None:
+                print(json.dumps({"ok": False, "dispatched": True, "background": False, "job_id": job_id, "error": f"delegate timeout after {args.timeout}s"}, ensure_ascii=False))
+                return 1
+            returncode = int(exit_data.get("exit_code", 1))
+            stdout_text = stdout_log.read_text(encoding="utf-8", errors="replace") if stdout_log.exists() else ""
+            stderr_log = stdout_log.with_suffix(".stderr.log")
+            stderr_text = stderr_log.read_text(encoding="utf-8", errors="replace") if stderr_log.exists() else ""
+            job_meta["exit_code"] = returncode
+            job_meta["finished_at"] = exit_data.get("finished_at") or now_iso()
+        else:
+            try:
+                proc = subprocess.run(
+                    argv,
+                    cwd=str(workdir),
+                    env=proc_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=args.timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                print(json.dumps({"ok": False, "dispatched": True, "background": False, "job_id": job_id, "error": f"delegate timeout after {args.timeout}s"}, ensure_ascii=False))
+                return 1
+            returncode = proc.returncode
+            stdout_text = proc.stdout
+            stderr_text = proc.stderr
+    finally:
+        if runtime_info.get("runtime_dir"):
+            try:
+                pf.cleanup_runtime_dir(runtime_info["runtime_dir"])
+            except OSError:
+                pass
 
     reply_text, new_sid = extract_reply_and_session(to_harness, stdout_text, reply_file=last_msg_file)
     final_sid = new_sid or sid
@@ -4953,6 +4961,11 @@ def _execute_failover(
         "failover_count": new_failover_count,
         "tmux_target": (spawned.get("tmux_info") or {}).get("tmux_target") or "",
         "dialogue_md": str(run_dir / DIALOGUE_FILE),
+        "watch_cmd": f'python3 -B "{Path(__file__).resolve()}" watch --repo "{repo}" --job-id "{new_job["job_id"]}" --json',
+        "wait_protocol": (
+            "Run watch_cmd as a background shell command and end your turn to wait for exit notification; "
+            "do NOT set schedule timers, sleep, or poll."
+        ),
     }
 
 
@@ -5909,6 +5922,7 @@ def _update_job_terminal_state(
     """Update a job entry in manifest.json when it reaches terminal state."""
     if not run_dir or not job_id:
         return
+    rt_to_clean = ""
     with _manifest_lock(run_dir):
         manifest = load_manifest(run_dir)
         for j in manifest.get("jobs") or []:
@@ -5921,9 +5935,17 @@ def _update_job_terminal_state(
                     j["stdout_jsonl"] = str(log_path)
                 if exit_code is not None:
                     j["exit_code"] = exit_code
+                if reason in ("COMPLETED", "PROCESS_EXITED_FAILED", "BLOCKED_OR_FAILED") and j.get("runtime_dir"):
+                    rt_to_clean = str(j["runtime_dir"])
+                    j["runtime_dir"] = ""
                 break
         save_manifest(run_dir, manifest)
         render_dialogue(repo, run_dir)
+    if rt_to_clean:
+        try:
+            pf.cleanup_runtime_dir(rt_to_clean)
+        except OSError:
+            pass
 
 
 def _emit_watch_result(
@@ -6975,8 +6997,8 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 AGENTS_SNIPPET = f"""## 多 Harness 协作角色（默认口径，均调用 `{SKILL_NAME}`）
 
-- **Antigravity（`agy`）**：默认任 **Architect + Post-Verifier + 体验官**——负责项目审查、撰写 PRD/Tech-Spec/Test-Plan/Handoff 规格包，用 `loopctl.py delegate`（默认跑进 `tmux` 总览看板与分窗）派活并挂 `loopctl.py watch` 零 Token 守候，完工后独立四维终审、实机体验并向用户结项。
-- **Claude Code（`claude`）**：默认任 **Executor**（复杂需求默认首行 `ultracode`）——严格按规格包 CUI-First 分阶段施工与提交，遇口径疑问可 `loopctl.py consult` 取经，收口前自跑 `audit_commits.py` 并回写 `.agent-loop/LATEST.md`。
+- **Antigravity（`agy`）**：默认任 **Architect + Post-Verifier + 体验官**——负责项目审查、撰写 PRD/Tech-Spec/Test-Plan/Handoff 规格包，用 `loopctl.py delegate`（默认跑进 `tmux` 总览看板与分窗）派活并挂 `loopctl.py watch` 后台守候等待退出通知（严禁设定时器或轮询），完工后独立四维终审、实机体验并向用户结项。
+- **Claude Code（`claude`，沿用当前全局默认模型，不传 `--model`）**：默认任 **Executor**（复杂需求默认首行 `ultracode`）——严格按规格包 CUI-First 分阶段施工与提交，遇口径疑问可 `loopctl.py consult` 取经，收口前自跑 `audit_commits.py` 并回写 `.agent-loop/LATEST.md`。
 - **Codex（`codex`，如 `GPT-6.2-Sol`）**：按用户指定任 **Executor / 审校顾问**——承担独立模块实现或合并前两级对抗性代码审校（可用 `--reasoning-effort high|xhigh` 分级、默认最多 2 轮），保持原生会话可追溯（`codex resume`），进度与交付同步至 `.agent-loop/LATEST.md`。
 """
 

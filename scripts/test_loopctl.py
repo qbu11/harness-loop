@@ -1181,6 +1181,8 @@ class ExitCriteriaAndGatesTests(unittest.TestCase):
             self.assertIn("watch_wave_cmd", out)
             self.assertIn("--wave \"wave1\"", out["watch_wave_cmd"])
             self.assertIn("do NOT set schedule timers", out["wait_protocol"])
+            self.assertIn("严禁设定时器或轮询", loopctl.AGENTS_SNIPPET)
+            self.assertIn("不传 `--model`", loopctl.AGENTS_SNIPPET)
 
 
 if __name__ == "__main__":
