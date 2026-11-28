@@ -1177,12 +1177,100 @@ class ExitCriteriaAndGatesTests(unittest.TestCase):
             self.assertTrue(out["ok"])
             self.assertEqual(out["model"], "")
             self.assertIn("watch_cmd", out)
+            self.assertIn("--run-id", out["watch_cmd"])
             self.assertIn("--job-id", out["watch_cmd"])
             self.assertIn("watch_wave_cmd", out)
+            self.assertIn("--run-id", out["watch_wave_cmd"])
             self.assertIn("--wave \"wave1\"", out["watch_wave_cmd"])
             self.assertIn("do NOT set schedule timers", out["wait_protocol"])
             self.assertIn("严禁设定时器或轮询", loopctl.AGENTS_SNIPPET)
             self.assertIn("不传 `--model`", loopctl.AGENTS_SNIPPET)
+
+    def test_watch_fast_path_honors_nonzero_exit_file_and_safe_runtime_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            (repo / "README.md").write_text("init\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "chore: init"], cwd=repo, check=True)
+
+            env = dict(os.environ, HOME=str(fake_home))
+            init_out = json.loads(
+                subprocess.check_output(
+                    [sys.executable, "-B", str(LOOPCTL_PATH), "init", "--repo", str(repo), "--slug", "exit-race", "--json"],
+                    env=env, text=True,
+                )
+            )
+            run_dir = Path(init_out["run_dir"])
+
+            # 1. Codex task_complete fast path must honor nonzero exit_file (exit_code=7)
+            codex_sid = "11111111-2222-3333-4444-555555555555"
+            sess_dir = fake_home / ".codex" / "sessions" / "2026" / "11" / "28"
+            sess_dir.mkdir(parents=True)
+            rollout = sess_dir / f"rollout-2026-11-28T03-00-00-{codex_sid}.jsonl"
+            rollout.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"timestamp": "2026-11-28T03:00:00Z", "type": "session_meta", "payload": {"id": codex_sid, "cwd": str(repo.resolve())}}),
+                        json.dumps({"timestamp": "2026-11-28T03:00:01Z", "type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "done"}}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            exit_file = run_dir / "jobs" / "j-race.exit.json"
+            exit_file.parent.mkdir(parents=True, exist_ok=True)
+            exit_file.write_text(json.dumps({"exit_code": 7}), encoding="utf-8")
+
+            old_sessions_root = loopctl.CODEX_SESSIONS_ROOT
+            loopctl.CODEX_SESSIONS_ROOT = fake_home / ".codex" / "sessions"
+            try:
+                tracker = loopctl._WatchTarget(
+                    repo=repo,
+                    workdir=repo,
+                    harness="codex",
+                    sid=codex_sid,
+                    bg_id="",
+                    tracked_pid=0,
+                    effective_since=loopctl.parse_iso_epoch("2026-11-28T02:59:59Z"),
+                    job_meta={"job_id": "j-race", "exit_file": str(exit_file)},
+                    settle_sec=0.0,
+                    stall_timeout=600,
+                )
+                res = tracker.poll_once()
+                self.assertIsNotNone(res)
+                self.assertEqual(res["reason"], "PROCESS_EXITED_FAILED")
+                self.assertEqual(res["proc_exit_code"], 7)
+            finally:
+                loopctl.CODEX_SESSIONS_ROOT = old_sessions_root
+
+            # 2. _update_job_terminal_state preserves runtime_dir if pid is alive or cleanup raises ValueError
+            foreign_rt = root / "foreign-rt"
+            foreign_rt.mkdir()
+            manifest = loopctl.load_manifest(run_dir)
+            manifest["jobs"] = [
+                {"job_id": "j-alive", "pid": os.getpid(), "runtime_dir": str(foreign_rt), "status": "RUNNING"},
+                {"job_id": "j-valerr", "pid": 0, "runtime_dir": str(foreign_rt), "status": "RUNNING"},
+            ]
+            loopctl.save_manifest(run_dir, manifest)
+
+            loopctl._update_job_terminal_state(
+                repo, run_dir, "j-alive", reason="BLOCKED_OR_FAILED", sid="", log_path=None, exit_code=1
+            )
+            loopctl._update_job_terminal_state(
+                repo, run_dir, "j-valerr", reason="COMPLETED", sid="", log_path=None, exit_code=0
+            )
+            self.assertTrue(foreign_rt.exists())
+            reloaded = loopctl.load_manifest(run_dir)
+            by_id = {j["job_id"]: j for j in reloaded["jobs"]}
+            self.assertEqual(by_id["j-alive"]["runtime_dir"], str(foreign_rt))
+            self.assertEqual(by_id["j-valerr"]["runtime_dir"], str(foreign_rt))
 
 
 if __name__ == "__main__":

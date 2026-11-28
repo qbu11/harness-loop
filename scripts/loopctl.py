@@ -1903,7 +1903,7 @@ def cmd__run_job(args: argparse.Namespace) -> int:
                         print(rendered, flush=True)
     finally:
         rc = proc.wait()
-        err_thread.join(timeout=5)
+        err_thread.join(timeout=1.0)
         out_fh.close()
         if err_fh:
             err_fh.close()
@@ -3571,6 +3571,10 @@ def cmd_consult(args: argparse.Namespace) -> int:
     prompt_file = run_dir / f"CONSULT-{job_id}.md"
     prompt_file.write_text(prompt_text, encoding="utf-8")
 
+    if not args.dry_run and not harness_bin(args.to):
+        print(json.dumps({"ok": False, "error": f"{args.to} CLI not found"}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
     provider_summary, runtime_info = _resolve_provider_runtime_for_job(
         manifest,
         args.to,
@@ -3654,6 +3658,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
     stdout_text = ""
     stderr_text = ""
 
+    worker_still_running = False
     try:
         if use_tmux:
             spec_payload = {
@@ -3687,6 +3692,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 pid_file=pid_file,
                 wait_for_child_pid=True,
             )
+            worker_still_running = True
             job_meta = {
                 "job_id": job_id,
                 "wave": "consult",
@@ -3706,6 +3712,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 "model": display_model,
                 "provider_id": (provider_summary or {}).get("id") or "",
                 "provider_name": (provider_summary or {}).get("name") or "",
+                "runtime_dir": str(runtime_info.get("runtime_dir") or ""),
                 "stdout_jsonl": str(stdout_log),
                 "last_msg_file": str(reply_file),
                 "prompt_file": str(prompt_file),
@@ -3726,6 +3733,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
             if exit_data is None:
                 print(json.dumps({"ok": False, "job_id": job_id, "tmux_target": tmux_info.get("tmux_target"), "error": f"consult timeout after {args.timeout}s"}, ensure_ascii=False))
                 return 1
+            worker_still_running = False
             returncode = int(exit_data.get("exit_code", 1))
             stdout_text = stdout_log.read_text(encoding="utf-8", errors="replace") if stdout_log.exists() else ""
             stderr_log = stdout_log.with_suffix(".stderr.log")
@@ -3750,10 +3758,10 @@ def cmd_consult(args: argparse.Namespace) -> int:
             stdout_text = proc.stdout
             stderr_text = proc.stderr
     finally:
-        if runtime_info.get("runtime_dir"):
+        if runtime_info.get("runtime_dir") and not worker_still_running:
             try:
                 pf.cleanup_runtime_dir(runtime_info["runtime_dir"])
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
     reply_text, new_sid = extract_reply_and_session(args.to, stdout_text, reply_file=reply_file)
@@ -3903,6 +3911,10 @@ def cmd_delegate(args: argparse.Namespace) -> int:
     prompt_file = run_dir / f"DELEGATE-{job_id}.md"
     prompt_file.write_text(prompt_text, encoding="utf-8")
     session_name = args.name or f"{manifest.get('slug')}: {label or track or args.role_name}"
+
+    if not args.dry_run and not harness_bin(to_harness):
+        print(json.dumps({"ok": False, "error": f"{to_harness} CLI not found"}, file=sys.stderr, ensure_ascii=False))
+        return 1
 
     provider_summary, runtime_info = _resolve_provider_runtime_for_job(
         manifest,
@@ -4120,7 +4132,7 @@ def cmd_delegate(args: argparse.Namespace) -> int:
             "ultracode": use_ultracode,
             "prompt_file": str(prompt_file),
             "dialogue_md": str(run_dir / DIALOGUE_FILE),
-            "watch_cmd": f'python3 -B "{Path(__file__).resolve()}" watch --repo "{repo}" --job-id "{job_id}" --json',
+            "watch_cmd": f'python3 -B "{Path(__file__).resolve()}" watch --repo "{repo}" --run-id "{run_dir.name}" --job-id "{job_id}" --json',
             "wait_protocol": (
                 "Run watch_cmd (or watch_wave_cmd) as a background shell command "
                 "and end your turn to wait for exit notification; "
@@ -4128,7 +4140,7 @@ def cmd_delegate(args: argparse.Namespace) -> int:
             ),
         }
         if wave:
-            out["watch_wave_cmd"] = f'python3 -B "{Path(__file__).resolve()}" watch --repo "{repo}" --wave "{wave}" --json'
+            out["watch_wave_cmd"] = f'python3 -B "{Path(__file__).resolve()}" watch --repo "{repo}" --run-id "{run_dir.name}" --wave "{wave}" --json'
         if to_harness == "claude":
             out["bg_id"] = job_meta.get("bg_id", "")
             out["session_id"] = job_meta.get("session_id", "")
@@ -4150,6 +4162,7 @@ def cmd_delegate(args: argparse.Namespace) -> int:
     returncode = 1
     stdout_text = ""
     stderr_text = ""
+    worker_still_running = False
     try:
         if use_tmux:
             spec_payload = {
@@ -4182,6 +4195,7 @@ def cmd_delegate(args: argparse.Namespace) -> int:
                 pid_file=pid_file,
                 wait_for_child_pid=True,
             )
+            worker_still_running = True
             job_meta = {
                 "job_id": job_id,
                 "wave": wave,
@@ -4196,6 +4210,7 @@ def cmd_delegate(args: argparse.Namespace) -> int:
                 "model": display_model,
                 "provider_id": (provider_summary or {}).get("id") or "",
                 "provider_name": (provider_summary or {}).get("name") or "",
+                "runtime_dir": str(runtime_info.get("runtime_dir") or ""),
                 "stdout_jsonl": str(stdout_log),
                 "last_msg_file": str(last_msg_file),
                 "prompt_file": str(prompt_file),
@@ -4221,6 +4236,7 @@ def cmd_delegate(args: argparse.Namespace) -> int:
             if exit_data is None:
                 print(json.dumps({"ok": False, "dispatched": True, "background": False, "job_id": job_id, "error": f"delegate timeout after {args.timeout}s"}, ensure_ascii=False))
                 return 1
+            worker_still_running = False
             returncode = int(exit_data.get("exit_code", 1))
             stdout_text = stdout_log.read_text(encoding="utf-8", errors="replace") if stdout_log.exists() else ""
             stderr_log = stdout_log.with_suffix(".stderr.log")
@@ -4245,10 +4261,10 @@ def cmd_delegate(args: argparse.Namespace) -> int:
             stdout_text = proc.stdout
             stderr_text = proc.stderr
     finally:
-        if runtime_info.get("runtime_dir"):
+        if runtime_info.get("runtime_dir") and not worker_still_running:
             try:
                 pf.cleanup_runtime_dir(runtime_info["runtime_dir"])
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
     reply_text, new_sid = extract_reply_and_session(to_harness, stdout_text, reply_file=last_msg_file)
@@ -4948,7 +4964,7 @@ def _execute_failover(
             "checkpoint_md": str(checkpoint_md_path),
         },
     )
-    return {
+    out_fo: dict[str, Any] = {
         "ok": True,
         "old_job_id": old_job_id,
         "new_job": new_job,
@@ -4961,12 +4977,15 @@ def _execute_failover(
         "failover_count": new_failover_count,
         "tmux_target": (spawned.get("tmux_info") or {}).get("tmux_target") or "",
         "dialogue_md": str(run_dir / DIALOGUE_FILE),
-        "watch_cmd": f'python3 -B "{Path(__file__).resolve()}" watch --repo "{repo}" --job-id "{new_job["job_id"]}" --json',
+        "watch_cmd": f'python3 -B "{Path(__file__).resolve()}" watch --repo "{repo}" --run-id "{run_dir.name}" --job-id "{new_job["job_id"]}" --json',
         "wait_protocol": (
             "Run watch_cmd as a background shell command and end your turn to wait for exit notification; "
             "do NOT set schedule timers, sleep, or poll."
         ),
     }
+    if new_job.get("wave"):
+        out_fo["watch_wave_cmd"] = f'python3 -B "{Path(__file__).resolve()}" watch --repo "{repo}" --run-id "{run_dir.name}" --wave "{new_job["wave"]}" --json'
+    return out_fo
 
 
 def cmd_failover(args: argparse.Namespace) -> int:
@@ -5918,6 +5937,7 @@ def _update_job_terminal_state(
     sid: str,
     log_path: Path | None,
     exit_code: int | None = None,
+    keep_runtime: bool = False,
 ) -> None:
     """Update a job entry in manifest.json when it reaches terminal state."""
     if not run_dir or not job_id:
@@ -5935,17 +5955,32 @@ def _update_job_terminal_state(
                     j["stdout_jsonl"] = str(log_path)
                 if exit_code is not None:
                     j["exit_code"] = exit_code
-                if reason in ("COMPLETED", "PROCESS_EXITED_FAILED", "BLOCKED_OR_FAILED") and j.get("runtime_dir"):
-                    rt_to_clean = str(j["runtime_dir"])
-                    j["runtime_dir"] = ""
+                if (
+                    reason in ("COMPLETED", "PROCESS_EXITED_FAILED", "BLOCKED_OR_FAILED")
+                    and not keep_runtime
+                    and j.get("runtime_dir")
+                ):
+                    pid = int(j.get("pid") or 0)
+                    if not (pid > 0 and is_pid_alive(pid)):
+                        rt_to_clean = str(j["runtime_dir"])
                 break
         save_manifest(run_dir, manifest)
         render_dialogue(repo, run_dir)
     if rt_to_clean:
+        cleaned = False
         try:
             pf.cleanup_runtime_dir(rt_to_clean)
-        except OSError:
-            pass
+            cleaned = not Path(rt_to_clean).exists()
+        except (OSError, ValueError):
+            cleaned = False
+        if cleaned:
+            with _manifest_lock(run_dir):
+                m2 = load_manifest(run_dir)
+                for j2 in m2.get("jobs") or []:
+                    if isinstance(j2, dict) and j2.get("job_id") == job_id:
+                        j2["runtime_dir"] = ""
+                        break
+                save_manifest(run_dir, m2)
 
 
 def _emit_watch_result(
@@ -6099,6 +6134,18 @@ class _WatchTarget:
                     return cur_sid, jl, {"role": self.harness, "timestamp": now_iso(), "text": txt}
         return cur_sid, chosen_path, None
 
+    def _wait_for_exit_file(self, max_wait: float) -> dict[str, Any] | None:
+        if not self.job_meta or not self.job_meta.get("exit_file"):
+            return None
+        deadline = time.monotonic() + max(max_wait, 0.0)
+        while True:
+            ex = _is_job_exit_recorded(self.job_meta)
+            if ex is not None:
+                return ex
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.05)
+
     def _terminal_from_exit_file(
         self,
         ex: dict[str, Any],
@@ -6192,6 +6239,9 @@ class _WatchTarget:
                     return self.terminal
 
                 if rollout_info.get("has_task_complete") and tc_epoch >= self.effective_since and not pid_alive:
+                    ex = self._wait_for_exit_file(min(max(self.settle_sec, 1.5), 2.0))
+                    if ex is not None:
+                        return self._terminal_from_exit_file(ex, log_path, already_settled=True)
                     if self.settle_sec > 0:
                         time.sleep(self.settle_sec)
                     refreshed_path = find_codex_rollout(self.workdir, self.sid or None) or log_path
@@ -6211,11 +6261,13 @@ class _WatchTarget:
             if self.tracked_pid and not pid_alive and (
                 self.ever_saw_pid_alive or (self.job_meta and self.job_meta.get("stdout_jsonl") and not self.job_meta.get("attach_bg_id"))
             ):
-                flush_wait = min(max(self.settle_sec, 0.5), 2.0)
-                time.sleep(flush_wait)
-                ex = _is_job_exit_recorded(self.job_meta) if self.job_meta else None
-                if ex is not None:
-                    return self._terminal_from_exit_file(ex, log_path, already_settled=True)
+                if self.job_meta and self.job_meta.get("exit_file"):
+                    ex = self._wait_for_exit_file(min(max(self.settle_sec, 1.5), 2.5))
+                    if ex is not None:
+                        return self._terminal_from_exit_file(ex, log_path, already_settled=True)
+                else:
+                    flush_wait = min(max(self.settle_sec, 0.5), 2.0)
+                    time.sleep(flush_wait)
                 _, flush_path, _ = _discover_fresh_log("codex", self.workdir, self.sid, self.effective_since, latest_job=self.job_meta)
                 flush_path = flush_path or log_path
                 flush_info = parse_codex_rollout_tail(flush_path, 5, min_offset=self._log_min_offset(flush_path)) if (flush_path and flush_path.exists()) else None
@@ -6290,6 +6342,9 @@ class _WatchTarget:
                 and not agent_busy
                 and not pid_alive
             ):
+                ex = self._wait_for_exit_file(min(max(self.settle_sec, 1.5), 2.0))
+                if ex is not None:
+                    return self._terminal_from_exit_file(ex, log_path, already_settled=True)
                 if self.settle_sec > 0:
                     time.sleep(self.settle_sec)
                 re_agents = query_claude_agents(self.workdir)
@@ -6313,11 +6368,13 @@ class _WatchTarget:
             if self.tracked_pid and not pid_alive and (
                 self.ever_saw_pid_alive or (self.job_meta and self.job_meta.get("stdout_jsonl") and not self.job_meta.get("attach_bg_id"))
             ):
-                flush_wait = min(max(self.settle_sec, 0.5), 2.0)
-                time.sleep(flush_wait)
-                ex = _is_job_exit_recorded(self.job_meta) if self.job_meta else None
-                if ex is not None:
-                    return self._terminal_from_exit_file(ex, log_path, already_settled=True)
+                if self.job_meta and self.job_meta.get("exit_file"):
+                    ex = self._wait_for_exit_file(min(max(self.settle_sec, 1.5), 2.5))
+                    if ex is not None:
+                        return self._terminal_from_exit_file(ex, log_path, already_settled=True)
+                else:
+                    flush_wait = min(max(self.settle_sec, 0.5), 2.0)
+                    time.sleep(flush_wait)
                 f_sid, flush_path, _ = _discover_fresh_log("claude", self.workdir, self.sid, self.effective_since, latest_job=self.job_meta, bg_id=self.bg_id)
                 if f_sid:
                     self.sid = f_sid
@@ -6360,8 +6417,7 @@ class _WatchTarget:
                 self.ever_saw_pid_alive or (self.job_meta and self.job_meta.get("stdout_jsonl") and not self.job_meta.get("attach_bg_id"))
             ):
                 if self.job_meta and self.job_meta.get("exit_file"):
-                    time.sleep(min(max(self.settle_sec, 0.5), 2.0))
-                    ex = _is_job_exit_recorded(self.job_meta)
+                    ex = self._wait_for_exit_file(min(max(self.settle_sec, 1.5), 2.5))
                     if ex is not None:
                         return self._terminal_from_exit_file(ex, log_path, already_settled=True)
                 self.terminal = {
@@ -6690,6 +6746,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     sid=res["sid"],
                     log_path=res["log_path"],
                     exit_code=res.get("proc_exit_code"),
+                    keep_runtime=bool(
+                        res["reason"] == "BLOCKED_OR_FAILED"
+                        and (res.get("diagnostic") or {}).get("agent_entry", {}).get("state") == "blocked"
+                    ),
                 )
                 synced_j = False
                 if args.sync_ledger and res["reason"] == "COMPLETED" and run_dir is not None:
@@ -6887,6 +6947,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     sid=res["sid"],
                     log_path=res["log_path"],
                     exit_code=res.get("proc_exit_code"),
+                    keep_runtime=bool(
+                        res["reason"] == "BLOCKED_OR_FAILED"
+                        and (res.get("diagnostic") or {}).get("agent_entry", {}).get("state") == "blocked"
+                    ),
                 )
             model = (
                 str(latest_job.get("model") or "")

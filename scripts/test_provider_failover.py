@@ -753,6 +753,7 @@ class ProviderFailoverTests(unittest.TestCase):
             self.assertEqual(fo_cx["recovery_mode"], "checkpoint_handoff")
             self.assertTrue(fo_cx["downgraded_from_resume"])
             self.assertIn("watch_cmd", fo_cx)
+            self.assertIn("--run-id", fo_cx["watch_cmd"])
             self.assertIn("do NOT set schedule timers", fo_cx["wait_protocol"])
             new_rt_dir = Path(fo_cx["new_job"]["runtime_dir"])
             self.assertTrue(new_rt_dir.exists())
