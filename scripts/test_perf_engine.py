@@ -1026,7 +1026,7 @@ class PerfEngineTests(unittest.TestCase):
             )
             os.chmod(str(mock_acpx), 0o755)
             acpx_res = acp_mod.run_acpx_turn(
-                str(mock_acpx), "codex", td_p, "hello", readonly=False, timeout=0.45
+                str(mock_acpx), "codex", td_p, "hello", readonly=False, timeout=1.0
             )
             self.assertFalse(acpx_res["ok"])
             self.assertTrue(acpx_res.get("timed_out"))
