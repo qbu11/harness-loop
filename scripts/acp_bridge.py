@@ -131,13 +131,13 @@ def _parse_active_socket_line(raw_line: str) -> tuple[Path, list[Path]] | None:
             sidecars.append(Path(val) if isinstance(val, str) and os.path.isabs(val) else fallback)
         return sp, sidecars
 
-    # Legacy `sock|token` format (handle even if paths contain `|` via `.sock|/` boundary)
+    # Legacy `sock|token` format (handle even if paths contain `|` via `.sock|/` + `.token` boundary)
     if "|" in line:
         sock_sep = line.find(".sock|/")
         if sock_sep >= 0:
             p0 = line[: sock_sep + 5]
             p1 = line[sock_sep + 6 :]
-            if os.path.isabs(p0) and os.path.isabs(p1):
+            if os.path.isabs(p0) and os.path.isabs(p1) and p1.endswith(".token"):
                 sp = Path(p0)
                 _, _, def_pid, def_lock = _endpoint_sidecars(sp)
                 return sp, [Path(p1), def_pid, def_lock]
@@ -547,8 +547,8 @@ class ACPClient:
         if self.proc is None or self.proc.stdin is None:
             raise RuntimeError("ACP process stdin unavailable")
         raw_bytes = (_dumps_jsonl(obj) + "\n").encode("utf-8")
-        deadline = time.monotonic() + max(float(timeout), 0.1)
-        acquired = self._write_lock.acquire(timeout=max(min(float(timeout), 2.0), 0.1))
+        deadline = time.monotonic() + max(float(timeout), 0.01)
+        acquired = self._write_lock.acquire(timeout=max(min(float(timeout), 2.0), 0.01))
         if not acquired:
             raise TimeoutError(f"ACP stdin write lock busy after {timeout}s")
         try:
@@ -746,14 +746,14 @@ class ACPClient:
     def call(self, method: str, params: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
         if self.proc is None:
             self.start()
-        call_deadline = time.monotonic() + max(float(timeout), 0.1)
+        call_deadline = time.monotonic() + max(float(timeout), 0.01)
         with self._pending_lock:
             rid = self._next_id
             self._next_id += 1
             q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
             self._pending[rid] = q
         try:
-            send_budget = min(max(call_deadline - time.monotonic(), 0.05), 15.0)
+            send_budget = min(max(call_deadline - time.monotonic(), 0.01), 15.0)
             self._send_json(
                 {"jsonrpc": "2.0", "id": rid, "method": method, "params": params},
                 timeout=send_budget,
@@ -1098,10 +1098,11 @@ def run_acpx_turn(
     can_sig = threading.current_thread() is threading.main_thread()
     interrupted_sig = 0
     if can_sig:
+        # Pure flag handler (never raises inside subprocess.Popen!) so proc is ALWAYS bound and cleaned up!
         def _on_sig(signum: int, _frame: Any) -> None:
             nonlocal interrupted_sig
-            interrupted_sig = signum
-            raise KeyboardInterrupt(f"signal {signum}")
+            if interrupted_sig == 0:
+                interrupted_sig = signum
 
         prev_sigterm = signal.signal(signal.SIGTERM, _on_sig)
         prev_sigint = signal.signal(signal.SIGINT, _on_sig)
@@ -1113,48 +1114,53 @@ def run_acpx_turn(
     timed_out = False
     deadline = time.monotonic() + max(float(timeout), 0.1)
     try:
-        proc = subprocess.Popen(
-            argv,
-            cwd=str(workdir),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-        pgid = int(proc.pid)
+        if not interrupted_sig:
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(workdir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            pgid = int(proc.pid)
 
-        def _read_out() -> None:
-            assert proc is not None and proc.stdout is not None
-            for line in _iter_pipe_lines_interruptible(proc.stdout, stop_readers):
-                stdout_lines.append(line)
-                s = line.strip()
-                if s.startswith("{"):
-                    try:
-                        obj = json.loads(s)
-                        if isinstance(obj, dict):
-                            sv = obj.get("sessionId") or obj.get("session_id")
-                            if isinstance(sv, str) and sv.strip():
-                                _emit_sid_once(sv.strip())
-                    except json.JSONDecodeError:
-                        pass
+            def _read_out() -> None:
+                assert proc is not None and proc.stdout is not None
+                for line in _iter_pipe_lines_interruptible(proc.stdout, stop_readers):
+                    stdout_lines.append(line)
+                    s = line.strip()
+                    if s.startswith("{"):
+                        try:
+                            obj = json.loads(s)
+                            if isinstance(obj, dict):
+                                sv = obj.get("sessionId") or obj.get("session_id")
+                                if isinstance(sv, str) and sv.strip():
+                                    _emit_sid_once(sv.strip())
+                        except json.JSONDecodeError:
+                            pass
 
-        def _read_err() -> None:
-            assert proc is not None and proc.stderr is not None
-            for line in _iter_pipe_lines_interruptible(proc.stderr, stop_readers):
-                stderr_lines.append(line)
+            def _read_err() -> None:
+                assert proc is not None and proc.stderr is not None
+                for line in _iter_pipe_lines_interruptible(proc.stderr, stop_readers):
+                    stderr_lines.append(line)
 
-        t_out = threading.Thread(target=_read_out, daemon=True)
-        t_err = threading.Thread(target=_read_err, daemon=True)
-        t_out.start()
-        t_err.start()
+            th_out = threading.Thread(target=_read_out, daemon=True)
+            th_err = threading.Thread(target=_read_err, daemon=True)
+            th_out.start()
+            t_out = th_out
+            th_err.start()
+            t_err = th_err
 
-        while proc.poll() is None:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                timed_out = True
-                break
-            time.sleep(min(rem, 0.05))
+            while proc.poll() is None:
+                if interrupted_sig:
+                    break
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    timed_out = True
+                    break
+                time.sleep(min(rem, 0.05))
     except KeyboardInterrupt:
         if interrupted_sig == 0:
             interrupted_sig = signal.SIGINT
@@ -1166,20 +1172,20 @@ def run_acpx_turn(
             if proc.poll() is None or timed_out or interrupted_sig:
                 # 0.75s TERM grace lets `acpx` forward cancellation & clean up its own child PGID before SIGKILL!
                 _terminate_process_group(proc, grace_sec=0.75, pgid_hint=pgid, total_budget_sec=1.05)
-                if t_out is not None:
+                if t_out is not None and t_out.is_alive():
                     t_out.join(timeout=0.1)
-                if t_err is not None:
+                if t_err is not None and t_err.is_alive():
                     t_err.join(timeout=0.1)
             else:
-                if t_out is not None:
+                if t_out is not None and t_out.is_alive():
                     t_out.join(timeout=0.2)
-                if t_err is not None:
+                if t_err is not None and t_err.is_alive():
                     t_err.join(timeout=0.2)
                 if (t_out is not None and t_out.is_alive()) or (t_err is not None and t_err.is_alive()) or _pgid_alive(pgid):
                     _terminate_process_group(proc, grace_sec=0.75, pgid_hint=pgid, total_budget_sec=1.05)
-                    if t_out is not None:
+                    if t_out is not None and t_out.is_alive():
                         t_out.join(timeout=0.1)
-                    if t_err is not None:
+                    if t_err is not None and t_err.is_alive():
                         t_err.join(timeout=0.1)
             stop_readers.set()
             for th, st in ((t_out, proc.stdout), (t_err, proc.stderr)):
@@ -1531,8 +1537,8 @@ def run_acp_turn(
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             signal.signal(signal.SIGINT, signal.SIG_IGN)
         client.close(
-            grace_sec=0.3 if interrupted else 0.75,
-            total_budget_sec=0.55 if interrupted else 1.2,
+            grace_sec=0.3 if interrupted else 0.35,
+            total_budget_sec=0.55 if interrupted else 0.65,
         )
         if can_sig:
             if prev_sigterm is not None:

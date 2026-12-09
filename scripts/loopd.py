@@ -100,7 +100,7 @@ def _atomic_write_private_text(path: Path, text: str) -> None:
     fd = os.open(str(tmp), flags, 0o600)
     try:
         try:
-            os.write(fd, text.encode("utf-8"))
+            _write_all_fd(fd, text.encode("utf-8"))
         finally:
             os.close(fd)
         os.replace(str(tmp), str(path))
@@ -792,6 +792,8 @@ class LoopDaemon:
         except FileExistsError:
             lock_fd = os.open(str(self.lock_path), os.O_RDWR | nofollow)
         st_lk = None
+        lock_acquired = False
+        adopted_empty_lock = False
         try:
             st_lk = os.fstat(lock_fd)
             if not stat.S_ISREG(st_lk.st_mode) or st_lk.st_uid != os.getuid():
@@ -800,6 +802,7 @@ class LoopDaemon:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as exc:
                 raise RuntimeError(f"Another loopd instance already owns {self.sock_path}") from exc
+            lock_acquired = True
             if require_ownership:
                 if created_lock:
                     os.fchmod(lock_fd, 0o600)
@@ -815,11 +818,17 @@ class LoopDaemon:
                             )
                     else:
                         # Adopt empty 0-byte stale `.lock` from an earlier daemon version without risking user data loss.
+                        adopted_empty_lock = True
                         os.fchmod(lock_fd, 0o600)
                         os.lseek(lock_fd, 0, os.SEEK_SET)
                         _write_all_fd(lock_fd, f"{_LOCK_MAGIC_PREFIX}{sock_real_expected}\n".encode("utf-8"))
         except BaseException:
-            if created_lock and st_lk is not None and os.path.lexists(str(self.lock_path)):
+            if adopted_empty_lock:
+                try:
+                    os.ftruncate(lock_fd, 0)
+                except OSError:
+                    pass
+            if created_lock and lock_acquired and st_lk is not None and os.path.lexists(str(self.lock_path)):
                 try:
                     st_lk_err = os.lstat(str(self.lock_path))
                     if (int(st_lk_err.st_dev), int(st_lk_err.st_ino)) == (int(st_lk.st_dev), int(st_lk.st_ino)):
