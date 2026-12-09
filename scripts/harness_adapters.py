@@ -186,6 +186,9 @@ def _build_acp_wrapper_argv(
         argv.extend(["--reasoning-effort", reasoning_effort])
     if transport == "acpx" and spec.acpx_agent_name:
         argv.extend(["--acpx-agent", spec.acpx_agent_name])
+        acpx_abs = hreg.detect_acpx_binary()
+        if acpx_abs:
+            argv.extend(["--acpx-bin", acpx_abs])
     return argv
 
 

@@ -1215,4 +1215,5 @@ def sync_official_acp_registry(
 
 
 def detect_acpx_binary() -> str | None:
-    return shutil.which("acpx")
+    found = shutil.which("acpx")
+    return os.path.abspath(found) if found else None

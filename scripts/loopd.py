@@ -113,15 +113,49 @@ def _atomic_write_private_text(path: Path, text: str) -> None:
         raise
 
 
+_PID_MAGIC_PREFIX = "# harness-loop-loopd-pid:"
+_TOKEN_MAGIC_PREFIX = "# harness-loop-loopd-token:"
+
+
 def _read_owned_token(sock_path: Path) -> str:
     tp = get_daemon_token_path(sock_path)
     try:
         st = os.lstat(str(tp))
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
             return ""
-        return tp.read_text(encoding="utf-8").strip()
+        lines = [l.strip() for l in tp.read_text(encoding="utf-8").splitlines() if l.strip()]
+        if not lines:
+            return ""
+        if lines[0].startswith(_TOKEN_MAGIC_PREFIX):
+            return lines[1] if len(lines) >= 2 else ""
+        return lines[0]
     except (OSError, UnicodeDecodeError):
         return ""
+
+
+def _read_owned_pid(pid_path: Path) -> int | None:
+    try:
+        st = os.lstat(str(pid_path))
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            return None
+        lines = [l.strip() for l in pid_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        if not lines:
+            return None
+        raw_pid = lines[1] if (lines[0].startswith(_PID_MAGIC_PREFIX) and len(lines) >= 2) else lines[0]
+        return int(raw_pid)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+
+
+def _sidecar_is_owned_by_loopd(path: Path, expected_magic_prefix: str, sock_real: str) -> bool:
+    try:
+        st = os.lstat(str(path))
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            return False
+        first_line = path.read_text(encoding="utf-8").splitlines()[0].strip()
+        return first_line == f"{expected_magic_prefix}{sock_real}"
+    except (OSError, IndexError, UnicodeDecodeError):
+        return False
 
 
 def _verify_socket_endpoint_owned(sock_path: Path) -> bool:
@@ -616,23 +650,35 @@ class LoopDaemon:
                 except OSError:
                     pass
 
-    def _register_active_socket_dir(self, add: bool) -> None:
-        """Record/remove custom socket parent dir in canonical 0600 registry so Seatbelt/ACP blocks it too."""
+    def _register_active_socket_endpoint(self, add: bool) -> None:
+        """Record/remove exact `(sock_real|token_real)` in canonical 0600 registry so Seatbelt/ACP blocks ONLY this endpoint."""
         canon_dir = get_daemon_dir()
-        sock_parent_real = os.path.realpath(str(self.sock_path.parent))
-        if sock_parent_real == os.path.realpath(str(canon_dir)):
+        sock_real = os.path.realpath(str(self.sock_path))
+        tok_real = os.path.realpath(str(self.token_path))
+        if os.path.realpath(str(self.sock_path.parent)) == os.path.realpath(str(canon_dir)):
             return
         reg_file = canon_dir / "active_sockets.txt"
+        reg_lock = canon_dir / ".active_sockets.lock"
+        entry = f"{sock_real}|{tok_real}"
+        lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         try:
-            existing: list[str] = []
-            if reg_file.is_file() and not os.path.islink(str(reg_file)):
-                existing = [l.strip() for l in reg_file.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
-            if add:
-                if sock_parent_real not in existing:
-                    existing.append(sock_parent_real)
-            else:
-                existing = [x for x in existing if x != sock_parent_real]
-            _atomic_write_private_text(reg_file, ("\n".join(existing) + "\n") if existing else "")
+            lfd = os.open(str(reg_lock), lock_flags, 0o600)
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_EX)
+                existing: list[str] = []
+                if reg_file.is_file() and not os.path.islink(str(reg_file)):
+                    existing = [l.strip() for l in reg_file.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
+                if add:
+                    if entry not in existing:
+                        existing.append(entry)
+                else:
+                    existing = [x for x in existing if x != entry]
+                _atomic_write_private_text(reg_file, ("\n".join(existing) + "\n") if existing else "")
+            finally:
+                try:
+                    fcntl.flock(lfd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lfd)
         except OSError:
             pass
 
@@ -656,15 +702,19 @@ class LoopDaemon:
             if not stat.S_ISSOCK(st_ex.st_mode) or st_ex.st_uid != os.getuid():
                 raise RuntimeError(f"Refusing to overwrite non-socket or unowned path: {self.sock_path}")
 
-        # Refuse to clobber unrelated pre-existing sidecar files outside canonical daemon dir!
-        for sidecar in (self.pid_path, self.token_path):
+        sock_real_expected = os.path.join(os.path.realpath(str(parent)), self.sock_path.name)
+        # Refuse to overwrite ANY pre-existing sidecar outside canonical dir unless its exact magic header proves loopd ownership!
+        for sidecar, magic_pfx in (
+            (self.pid_path, _PID_MAGIC_PREFIX),
+            (self.token_path, _TOKEN_MAGIC_PREFIX),
+        ):
             if os.path.lexists(str(sidecar)):
                 st_sc = os.lstat(str(sidecar))
                 if not stat.S_ISREG(st_sc.st_mode) or st_sc.st_uid != os.getuid():
                     raise RuntimeError(f"Refusing to overwrite symlinked or unowned sidecar: {sidecar}")
-                if (not in_canon_dir) and (not os.path.lexists(str(self.lock_path))):
+                if (not in_canon_dir) and (not _sidecar_is_owned_by_loopd(sidecar, magic_pfx, sock_real_expected)):
                     raise RuntimeError(
-                        f"Refusing to overwrite unrelated pre-existing sidecar {sidecar} on fresh custom socket"
+                        f"Refusing to overwrite unrelated pre-existing file {sidecar} (missing loopd ownership header)"
                     )
 
         # Exclusive non-blocking endpoint lock prevents concurrent daemons from clobbering each other's socket!
@@ -702,13 +752,14 @@ class LoopDaemon:
             srv.listen(32)
             srv.settimeout(0.5)
 
-            _atomic_write_private_text(self.token_path, f"{self.auth_token}\n")
+            sock_real_bound = os.path.realpath(str(self.sock_path))
+            _atomic_write_private_text(self.token_path, f"{_TOKEN_MAGIC_PREFIX}{sock_real_bound}\n{self.auth_token}\n")
             st_tk = os.lstat(str(self.token_path))
             self._wrote_token_id = (int(st_tk.st_dev), int(st_tk.st_ino))
-            _atomic_write_private_text(self.pid_path, f"{os.getpid()}\n")
+            _atomic_write_private_text(self.pid_path, f"{_PID_MAGIC_PREFIX}{sock_real_bound}\n{os.getpid()}\n")
             st_pd = os.lstat(str(self.pid_path))
             self._wrote_pid_id = (int(st_pd.st_dev), int(st_pd.st_ino))
-            self._register_active_socket_dir(add=True)
+            self._register_active_socket_endpoint(add=True)
 
             def _on_term(_signum: int, _frame: Any) -> None:
                 self._stop_event.set()
@@ -751,7 +802,7 @@ class LoopDaemon:
                             os.unlink(str(p))
                     except OSError:
                         pass
-            self._register_active_socket_dir(add=False)
+            self._register_active_socket_endpoint(add=False)
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
             except OSError:
@@ -885,15 +936,13 @@ def stop_daemon(*, sock_path: Path | None = None) -> dict[str, Any]:
             time.sleep(0.02)
         return {"ok": True, "stopped": True, "pid": resp.get("pid")}
     pid_p = get_daemon_pid_path(sp)
-    try:
-        st = os.lstat(str(pid_p))
-        if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
-            pid = int(pid_p.read_text(encoding="utf-8").strip())
-            if _pid_matches_loopd_socket(pid, sp):
-                os.kill(pid, signal.SIGTERM)
-                return {"ok": True, "stopped": True, "pid": pid}
-    except (OSError, ValueError, UnicodeDecodeError):
-        pass
+    pid = _read_owned_pid(pid_p)
+    if pid is not None and _pid_matches_loopd_socket(pid, sp):
+        try:
+            os.kill(pid, signal.SIGTERM)
+            return {"ok": True, "stopped": True, "pid": pid}
+        except OSError:
+            pass
     return {"ok": True, "stopped": False, "detail": "not_running"}
 
 

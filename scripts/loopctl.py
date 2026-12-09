@@ -258,7 +258,7 @@ def _locate_bin(fallback_name: str, *candidates: Path) -> str | None:
     except OSError:
         found = None
     if found:
-        return found
+        return os.path.abspath(found)
     for candidate in candidates:
         if not candidate:
             continue
@@ -6276,11 +6276,13 @@ def _build_codex_exec_argv(
             sandbox,
             "resume",
             "--json",
-            "-o",
-            out_target,
+        ]
+        if out_target:
+            argv.extend(["-o", out_target])
+        argv.extend([
             "-c",
             f'sandbox_mode="{sandbox}"',
-        ]
+        ])
         if model:
             argv.extend(["-m", model])
         if effort:
@@ -6289,7 +6291,9 @@ def _build_codex_exec_argv(
             argv.append("--")
         argv.extend([session_id, prompt_text])
         return argv
-    argv = [binary, "exec", "-C", str(repo), "-s", sandbox, "--json", "-o", out_target]
+    argv = [binary, "exec", "-C", str(repo), "-s", sandbox, "--json"]
+    if out_target:
+        argv.extend(["-o", out_target])
     if model:
         argv.extend(["-m", model])
     if effort:
@@ -6317,6 +6321,7 @@ def build_consult_argv(
     allow_cooperative_readonly: bool = False,
     extra_deny_write_paths: list[Path] | None = None,
     extra_deny_read_paths: list[Path] | None = None,
+    omit_codex_reply_file: bool = False,
 ) -> list[str]:
     """Construct read-only consultation CLI or ACP argv for any registered harness."""
     h = str(to_harness or "").strip().lower()
@@ -6377,8 +6382,10 @@ def build_consult_argv(
         argv.append(prompt_text)
         return argv
 
-    # codex read-only
-    out_target = str(reply_file) if reply_file else f"/tmp/codex-consult-reply-{os.getpid()}-{secrets.token_hex(4)}.md"
+    # codex read-only (when omit_codex_reply_file=True in blind-in-memory fanout, stream exclusively via stdout pipe!)
+    out_target = "" if omit_codex_reply_file else (
+        str(reply_file) if reply_file else f"/tmp/codex-consult-reply-{os.getpid()}-{secrets.token_hex(4)}.md"
+    )
     return _build_codex_exec_argv(
         binary,
         repo,
@@ -10512,18 +10519,11 @@ def cmd_fanout(args: argparse.Namespace) -> int:
     loopctl_py = str(Path(__file__).resolve())
     prompt_file_arg = str(Path(args.prompt_file).resolve()) if (getattr(args, "prompt_file", "") or "").strip() else ""
 
-    # Blind-isolation barrier (#7): record the shared prompt ONCE before any target starts,
-    # isolate every target in its own private 0700 temp scratch dir (denied via Seatbelt & ACP to sibling workers),
-    # and commit `cross_feedback` + session provenance ONLY AFTER ALL targets finish!
-    blind_dirs_by_target: dict[str, Path] = {}
+    # Zero-disk-artifact blind-isolation barrier (#7): record the shared prompt ONCE before any target starts,
+    # execute every sibling strictly in memory over anonymous kernel pipes (`--blind-in-memory`, ZERO temp/scratch
+    # or ledger files anywhere on disk during execution!), and commit `cross_feedback` + session provenance ONLY
+    # AFTER ALL targets exit!
     if not dry_run:
-        for t_id in targets:
-            td_one = Path(tempfile.mkdtemp(prefix=f"hl-blind-{t_id}-"))
-            try:
-                os.chmod(str(td_one), 0o700)
-            except OSError:
-                pass
-            blind_dirs_by_target[t_id] = td_one
         append_event(
             repo,
             run_dir,
@@ -10541,8 +10541,6 @@ def cmd_fanout(args: argparse.Namespace) -> int:
 
     def _run_one(target: str) -> dict[str, Any]:
         t0 = time.monotonic()
-        target_scratch = blind_dirs_by_target.get(target)
-        sibling_dirs = [p for k, p in blind_dirs_by_target.items() if k != target]
         cmd = [
             sys.executable,
             loopctl_py,
@@ -10561,16 +10559,11 @@ def cmd_fanout(args: argparse.Namespace) -> int:
             req_transport,
             "--timeout",
             str(timeout_sec),
+            "--no-tmux",
             "--json",
         ]
-        if target_scratch is not None:
-            cmd.extend(["--blind-scratch-dir", str(target_scratch)])
-        for sib_p in sibling_dirs:
-            cmd.extend(["--blind-deny-dir", str(sib_p)])
-        if use_tmux_arg is True:
-            cmd.append("--tmux")
-        else:
-            cmd.append("--no-tmux")
+        if not dry_run:
+            cmd.append("--blind-in-memory")
         if prompt_file_arg:
             cmd.extend(["--prompt-file", prompt_file_arg])
         else:
@@ -10604,25 +10597,38 @@ def cmd_fanout(args: argparse.Namespace) -> int:
         try:
             stdout_s, stderr_s = proc.communicate(timeout=timeout_sec + 30)
         except subprocess.TimeoutExpired:
-            # Send SIGTERM first so child `consult`'s _SyncSignalGuard stops its `_run-job` worker cleanly!
+            # Send SIGTERM first so child `consult` extracts any partial session ID & stops worker PGID cleanly!
             try:
                 os.kill(proc.pid, signal.SIGTERM)
             except OSError:
                 pass
+            out_to = ""
+            err_to = ""
             try:
-                proc.wait(timeout=4.0)
+                out_to, err_to = proc.communicate(timeout=4.0)
             except subprocess.TimeoutExpired:
                 acp_mod._terminate_process_group(proc, grace_sec=1.0, pgid_hint=pgid)
-            for st in (proc.stdout, proc.stderr):
-                if st is not None:
+                try:
+                    out_to, err_to = proc.communicate(timeout=1.0)
+                except Exception:
+                    pass
+            parsed_to: dict[str, Any] = {}
+            for raw_s in (out_to, err_to):
+                s = (raw_s or "").strip()
+                if s.startswith("{"):
                     try:
-                        st.close()
-                    except OSError:
+                        obj = json.loads(s)
+                        if isinstance(obj, dict):
+                            parsed_to = obj
+                            break
+                    except json.JSONDecodeError:
                         pass
             return {
                 "ok": False,
                 "to": target,
                 "returncode": 124,
+                "session_id": str(parsed_to.get("session_id") or ""),
+                "job_id": str(parsed_to.get("job_id") or ""),
                 "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
                 "error": f"fanout target timed out after {timeout_sec}s",
             }
@@ -10663,36 +10669,31 @@ def cmd_fanout(args: argparse.Namespace) -> int:
             )[:500]
         return res
 
-    try:
-        fanout_res = perf_mod.run_parallel_fanout(targets, _run_one, max_concurrency=concurrency)
-        # Post-barrier atomic ledger commit: publish all sibling replies ONLY AFTER every blind target has exited!
-        if not dry_run:
-            for r in fanout_res.get("results") or []:
-                r_sid = str(r.get("session_id") or "").strip()
-                r_to = str(r.get("to") or "").strip()
-                r_jid = str(r.get("job_id") or "").strip()
-                if r_sid and r_to:
-                    _record_consult_session_provenance(run_dir, r_sid, harness=r_to, job_id=r_jid)
-                if r.get("ok") and r_to:
-                    append_event(
-                        repo,
-                        run_dir,
-                        role=r_to,
-                        event="cross_feedback",
-                        summary=f"{r_to} 返回只读盲审意见（回复给 {args.from_role}）",
-                        body=str(r.get("reply") or ""),
-                        extra={
-                            "target": args.from_role,
-                            "model": str(r.get("model") or ""),
-                            "session_id": r_sid,
-                            "job_id": r_jid,
-                            "blind_isolated": True,
-                        },
-                    )
-    finally:
-        for td_one in blind_dirs_by_target.values():
-            if td_one.exists():
-                shutil.rmtree(str(td_one), ignore_errors=True)
+    fanout_res = perf_mod.run_parallel_fanout(targets, _run_one, max_concurrency=concurrency)
+    # Post-barrier atomic ledger commit: publish all sibling replies & provenance ONLY AFTER every blind target has exited!
+    if not dry_run:
+        for r in fanout_res.get("results") or []:
+            r_sid = str(r.get("session_id") or "").strip()
+            r_to = str(r.get("to") or "").strip()
+            r_jid = str(r.get("job_id") or "").strip()
+            if r_sid and r_to:
+                _record_consult_session_provenance(run_dir, r_sid, harness=r_to, job_id=r_jid)
+            if r.get("ok") and r_to:
+                append_event(
+                    repo,
+                    run_dir,
+                    role=r_to,
+                    event="cross_feedback",
+                    summary=f"{r_to} 返回只读盲审意见（回复给 {args.from_role}）",
+                    body=str(r.get("reply") or ""),
+                    extra={
+                        "target": args.from_role,
+                        "model": str(r.get("model") or ""),
+                        "session_id": r_sid,
+                        "job_id": r_jid,
+                        "blind_isolated": True,
+                    },
+                )
 
     fanout_res["from"] = args.from_role
     fanout_res["dry_run"] = dry_run
@@ -10791,6 +10792,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
     ts_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
     rand4 = secrets.token_hex(2)
     job_id = f"consult-{args.to}-{ts_tag}-{rand4}"
+    blind_in_memory = bool(getattr(args, "blind_in_memory", False))
     blind_scratch_raw = (getattr(args, "blind_scratch_dir", "") or "").strip()
     blind_scratch_dir = Path(blind_scratch_raw).resolve() if blind_scratch_raw else None
     jobs_dir = blind_scratch_dir if blind_scratch_dir is not None else (run_dir / JOBS_DIR)
@@ -10842,7 +10844,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
             raise ValueError("Claude CC Switch `--provider` isolation requires `--transport native_cli` (not acp/acpx)")
         raw_reply_file = (
             pf.get_private_reply_path(str(manifest.get("run_id") or run_dir.name), job_id, "reply.raw.tmp")
-            if (not args.dry_run and args.to == "codex")
+            if (not args.dry_run and not blind_in_memory and args.to == "codex")
             else None
         )
         cli_model = model if (args.model or not provider_summary) else ""
@@ -10857,7 +10859,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
             prompt_text,
             model=cli_model,
             session_id=sid,
-            reply_file=reply_file if (args.dry_run or raw_reply_file is None) else raw_reply_file,
+            reply_file=None if blind_in_memory else (reply_file if (args.dry_run or raw_reply_file is None) else raw_reply_file),
             reasoning_effort=reasoning_effort,
             claude_settings_file=str(runtime_info.get("settings_file") or ""),
             timeout=int(args.timeout),
@@ -10867,6 +10869,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
             allow_cooperative_readonly=allow_coop_ro,
             extra_deny_write_paths=blind_deny_paths or None,
             extra_deny_read_paths=blind_deny_paths or None,
+            omit_codex_reply_file=blind_in_memory,
         )
     except BaseException:
         if not args.dry_run:
@@ -10907,6 +10910,121 @@ def cmd_consult(args: argparse.Namespace) -> int:
             "dialogue_md": str(run_dir / DIALOGUE_FILE),
         }
         print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    # Zero-disk-artifact blind-in-memory execution path (used by `cmd_fanout` for 100% OS-level sibling isolation):
+    # Captures stdout/stderr strictly via anonymous kernel pipes (ZERO files on disk for any sibling to read/modify)
+    # and preserves partial session provenance even on timeout or SIGTERM!
+    if blind_in_memory:
+        env_unset_b = list(dict.fromkeys([str(k) for k in (runtime_info.get("env_unset") or ())] + list(acp_mod.GIT_INJECTION_ENV_VARS)))
+        env_unset_pfx_b = [str(p) for p in (runtime_info.get("env_unset_prefixes") or ())]
+        env_ov_b: dict[str, str] = {str(k): str(v) for k, v in (runtime_info.get("env_overrides") or {}).items()}
+        env_ov_b["HARNESS_LOOP_DEPTH"] = next_env["HARNESS_LOOP_DEPTH"]
+        env_ov_b["AGY_LOOP_DEPTH"] = next_env["AGY_LOOP_DEPTH"]
+        proc_env_b = _apply_provider_env(
+            next_env,
+            env_unset=env_unset_b,
+            env_unset_prefixes=env_unset_pfx_b,
+            env_overrides=env_ov_b,
+        )
+        out_chunks: list[bytes] = []
+        err_chunks: list[bytes] = []
+        proc_b: subprocess.Popen[bytes] | None = None
+        rc_b = 1
+        timed_out_b = False
+        int_sig_b = 0
+        try:
+            with _SyncSignalGuard() as sig_b:
+                proc_b = subprocess.Popen(
+                    argv,
+                    cwd=str(workdir),
+                    env=proc_env_b,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+                pgid_b = int(proc_b.pid)
+
+                def _drain(stream: Any, dest: list[bytes]) -> None:
+                    try:
+                        while True:
+                            chunk = stream.read(8192)
+                            if not chunk:
+                                break
+                            dest.append(chunk)
+                    except OSError:
+                        pass
+
+                t_out = threading.Thread(target=_drain, args=(proc_b.stdout, out_chunks), daemon=True)
+                t_err = threading.Thread(target=_drain, args=(proc_b.stderr, err_chunks), daemon=True)
+                t_out.start()
+                t_err.start()
+                dl_b = time.monotonic() + max(int(args.timeout), 1)
+                with perf_mod.KQueueWaiter() as kqw:
+                    while proc_b.poll() is None:
+                        if sig_b.signum:
+                            int_sig_b = sig_b.signum
+                            break
+                        rem_b = dl_b - time.monotonic()
+                        if rem_b <= 0:
+                            timed_out_b = True
+                            break
+                        kqw.wait(min(rem_b, 0.2), pids=[proc_b.pid])
+                if proc_b.poll() is None or timed_out_b or int_sig_b:
+                    acp_mod._terminate_process_group(proc_b, grace_sec=0.8, pgid_hint=pgid_b)
+                t_out.join(timeout=1.0)
+                t_err.join(timeout=1.0)
+                for st_b in (proc_b.stdout, proc_b.stderr):
+                    if st_b is not None:
+                        try:
+                            st_b.close()
+                        except OSError:
+                            pass
+                rc_b = int(proc_b.returncode if proc_b.returncode is not None else 1)
+        finally:
+            _cleanup_consult_prelaunch_artifacts()
+
+        so_b = b"".join(out_chunks).decode("utf-8", errors="replace")
+        se_b = b"".join(err_chunks).decode("utf-8", errors="replace")
+        rep_b, sid_b = extract_reply_and_session(args.to, so_b, reply_file=None)
+        if int_sig_b:
+            print(json.dumps({"ok": False, "job_id": job_id, "session_id": sid_b, "interrupted_signal": int_sig_b}, ensure_ascii=False))
+            return 128 + int_sig_b
+        if timed_out_b:
+            print(json.dumps({"ok": False, "job_id": job_id, "session_id": sid_b, "error": f"consult timeout after {args.timeout}s"}, ensure_ascii=False))
+            return 1
+        if rc_b != 0:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "job_id": job_id,
+                        "session_id": sid_b,
+                        "returncode": rc_b,
+                        "stderr": pf.redact_secret_like_strings(se_b.strip()),
+                        "error_output": pf.redact_secret_like_strings(rep_b),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 1
+        out_b = {
+            "ok": True,
+            "job_id": job_id,
+            "from": args.from_role,
+            "to": args.to,
+            "transport": eff_transport,
+            "readonly_enforcement": ro_enforcement,
+            "workdir": str(workdir),
+            "model": display_model,
+            "reasoning_effort": reasoning_effort,
+            "session_id": sid_b,
+            "reply": rep_b,
+            "dialogue_md": str(run_dir / DIALOGUE_FILE),
+        }
+        print(json.dumps(out_b, ensure_ascii=False, indent=2) if args.json else rep_b)
         return 0
 
     # Invariant (#4): determine write-session provenance BEFORE launch so BOTH pooled and normal consults
@@ -11294,16 +11412,40 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 poll_interval=0.15 if use_tmux else 0.08,
                 sig_guard=sig_guard,
             )
+            def _capture_partial_consult_sid() -> str:
+                """Extract & record any newly created consult session ID from partial stdout_log on timeout/interrupt."""
+                ok_p, raw_p = _safe_read_job_artifact_text(stdout_log)
+                if not ok_p or not raw_p:
+                    return ""
+                _, psid = extract_reply_and_session(args.to, raw_p, reply_file=None)
+                if psid and (not sid or psid != sid):
+                    if blind_scratch_dir is None:
+                        _record_consult_session_provenance(run_dir, psid, harness=args.to, job_id=job_id)
+                    return psid
+                return ""
+
             if int_sig:
                 if int_stopped:
                     _publish_redacted_reply_file(raw_reply_file, reply_file)
+                partial_sid_i = _capture_partial_consult_sid()
                 worker_still_running = not int_stopped
                 job_meta["status"] = "STOPPED" if int_stopped else "STOP_FAILED"
                 job_meta["finished_at"] = now_iso()
                 _rec_consult_job(
                     job_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
                 )
-                print(json.dumps({"ok": False, "job_id": job_id, "stopped": int_stopped, "interrupted_signal": int_sig}, ensure_ascii=False))
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "job_id": job_id,
+                            "session_id": partial_sid_i,
+                            "stopped": int_stopped,
+                            "interrupted_signal": int_sig,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
                 return 128 + int_sig
             if exit_data is None:
                 stop_ok, _, _ = _stop_job_worker_checked(job_meta, args.to, workdir, sid)
@@ -11314,6 +11456,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
                         pass
                 if stop_ok:
                     _publish_redacted_reply_file(raw_reply_file, reply_file)
+                partial_sid_t = _capture_partial_consult_sid()
                 worker_still_running = not stop_ok
                 is_to = time.monotonic() >= deadline
                 job_meta["status"] = "TIMEOUT" if is_to else "PROCESS_EXITED_FAILED"
@@ -11322,7 +11465,19 @@ def cmd_consult(args: argparse.Namespace) -> int:
                     job_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
                 )
                 err_msg = f"consult timeout after {args.timeout}s" if is_to else "consult wrapper exited without exit_file"
-                print(json.dumps({"ok": False, "job_id": job_id, "tmux_target": tmux_info.get("tmux_target"), "stopped": stop_ok, "error": err_msg}, ensure_ascii=False))
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "job_id": job_id,
+                            "session_id": partial_sid_t,
+                            "tmux_target": tmux_info.get("tmux_target"),
+                            "stopped": stop_ok,
+                            "error": err_msg,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
                 return 1
             if consult_wrapper_proc is not None:
                 try:
@@ -20188,6 +20343,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cons.add_argument("--summary", default="")
     p_cons.add_argument("--timeout", type=int, default=300)
     _add_tmux_args(p_cons)
+    p_cons.add_argument("--blind-in-memory", action="store_true", help=argparse.SUPPRESS)
     p_cons.add_argument("--blind-scratch-dir", default="", help=argparse.SUPPRESS)
     p_cons.add_argument("--blind-deny-dir", action="append", default=[], help=argparse.SUPPRESS)
     p_cons.add_argument("--allow-nested", action="store_true")

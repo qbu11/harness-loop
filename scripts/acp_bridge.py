@@ -96,9 +96,16 @@ def _collect_git_paths_for_dir(target_dir: Path) -> list[Path]:
     return out
 
 
-def _collect_daemon_dirs() -> list[Path]:
-    """Return user-private loopd daemon directories (default + registered custom sockets) to block in Seatbelt & ACP."""
-    dirs: list[Path] = []
+def _collect_daemon_endpoints() -> tuple[list[Path], list[Path], list[Path]]:
+    """Return `(canon_daemon_dirs, exact_sock_paths, exact_token_paths)` to protect in Seatbelt & ACP.
+
+    Canonical cache daemon dirs are denied by `subpath`, whereas custom `--socket` endpoints are denied
+    by exact `literal` path so sibling sockets in the same directory stay protected independently and
+    putting a custom socket near a repo NEVER blocks reading unrelated repo files!
+    """
+    canon_dirs: list[Path] = []
+    exact_socks: list[Path] = []
+    exact_tokens: list[Path] = []
     cache_roots: list[Path] = []
     cache_env = (os.environ.get("HARNESS_LOOP_CACHE_DIR") or "").strip()
     if cache_env:
@@ -106,21 +113,24 @@ def _collect_daemon_dirs() -> list[Path]:
     cache_roots.append(Path.home() / ".cache" / "harness-loop")
     for cr in cache_roots:
         dd = cr / "daemon"
-        dirs.append(dd)
+        canon_dirs.append(dd)
         reg_file = dd / "active_sockets.txt"
         try:
             st = os.lstat(str(reg_file))
             if (st.st_mode & 0o170000) == 0o100000 and st.st_uid == os.getuid():
                 for line in reg_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                    p = line.strip()
-                    if p and os.path.isabs(p):
-                        dirs.append(Path(p))
+                    parts = [x.strip() for x in line.split("|")]
+                    if len(parts) >= 2 and os.path.isabs(parts[0]) and os.path.isabs(parts[1]):
+                        exact_socks.append(Path(parts[0]))
+                        exact_tokens.append(Path(parts[1]))
         except OSError:
             pass
     sock_env = (os.environ.get("HARNESS_LOOP_DAEMON_SOCK") or "").strip()
     if sock_env:
-        dirs.append(Path(sock_env).expanduser().parent)
-    return dirs
+        sp = Path(sock_env).expanduser()
+        exact_socks.append(sp)
+        exact_tokens.append(sp.parent / f"{sp.stem}.token")
+    return canon_dirs, exact_socks, exact_tokens
 
 
 def build_readonly_sbpl_profile(
@@ -130,14 +140,18 @@ def build_readonly_sbpl_profile(
     extra_deny_read_paths: list[Path] | None = None,
 ) -> str:
     """Build a macOS Seatbelt (SBPL) profile denying all writes to target repo/workdir & sensitive dirs,
-    and denying read/write/Unix-socket access to the local `loopd` daemon directory.
+    and denying read/write/Unix-socket access to canonical daemon dirs & registered custom `loopd` endpoints.
     """
     deny_write: list[str] = []
     seen_w: set[str] = set()
     deny_read: list[str] = []
     seen_r: set[str] = set()
-    deny_unix: list[str] = []
-    seen_u: set[str] = set()
+    deny_unix_sub: list[str] = []
+    seen_us: set[str] = set()
+    deny_lit_rw: list[str] = []
+    seen_lrw: set[str] = set()
+    deny_lit_unix: list[str] = []
+    seen_lu: set[str] = set()
 
     def _add_unique(p: Path, target: list[str], seen: set[str]) -> None:
         for cand in (str(p), os.path.realpath(str(p))):
@@ -157,11 +171,17 @@ def build_readonly_sbpl_profile(
         if sensitive.exists():
             _add_unique(sensitive, deny_write, seen_w)
 
-    # Block sandboxed processes from reading daemon auth tokens or connecting to loopd Unix sockets!
-    for ddir in _collect_daemon_dirs():
+    # Block canonical daemon dirs by subpath and custom sockets/tokens by exact literal path!
+    canon_dirs, exact_socks, exact_tokens = _collect_daemon_endpoints()
+    for ddir in canon_dirs:
         _add_unique(ddir, deny_write, seen_w)
         _add_unique(ddir, deny_read, seen_r)
-        _add_unique(ddir, deny_unix, seen_u)
+        _add_unique(ddir, deny_unix_sub, seen_us)
+    for sp in exact_socks:
+        _add_unique(sp, deny_lit_rw, seen_lrw)
+        _add_unique(sp, deny_lit_unix, seen_lu)
+    for tp in exact_tokens:
+        _add_unique(tp, deny_lit_rw, seen_lrw)
 
     for rp in extra_deny_read_paths or ():
         _add_unique(rp, deny_read, seen_r)
@@ -176,9 +196,16 @@ def build_readonly_sbpl_profile(
     for rp in deny_read:
         esc = _sbpl_escape(rp)
         lines.append(f'(deny file-read* (subpath "{esc}"))')
-    for up in deny_unix:
+    for up in deny_unix_sub:
         esc = _sbpl_escape(up)
         lines.append(f'(deny network-outbound (remote unix-socket (subpath "{esc}")))')
+    for lp in deny_lit_rw:
+        esc = _sbpl_escape(lp)
+        lines.append(f'(deny file-read* (literal "{esc}"))')
+        lines.append(f'(deny file-write* (literal "{esc}"))')
+    for lup in deny_lit_unix:
+        esc = _sbpl_escape(lup)
+        lines.append(f'(deny network-outbound (remote unix-socket (literal "{esc}")))')
     return "\n".join(lines) + "\n"
 
 
@@ -343,9 +370,13 @@ class ACPClient:
         self.on_update = on_update
         self.enforcement_mode = "write"
         self._pgid = 0
-        self._deny_read_real: tuple[str, ...] = tuple(
+        canon_dirs, exact_socks, exact_tokens = _collect_daemon_endpoints()
+        self._deny_read_subpaths: tuple[str, ...] = tuple(
             os.path.realpath(str(p)).rstrip("/") or "/"
-            for p in [*_collect_daemon_dirs(), *(extra_deny_read_paths or ())]
+            for p in [*canon_dirs, *(extra_deny_read_paths or ())]
+        )
+        self._deny_read_literals: frozenset[str] = frozenset(
+            os.path.realpath(str(p)) for p in [*exact_socks, *exact_tokens]
         )
 
         if self.readonly and use_sandbox:
@@ -551,9 +582,11 @@ class ACPClient:
                 t_real_str = os.path.realpath(str(target))
                 if self.readonly and wd_real not in (target, *target.parents):
                     raise PermissionError(f"Read outside workdir denied: {target}")
-                for d_block in self._deny_read_real:
+                for d_block in self._deny_read_subpaths:
                     if t_real_str == d_block or t_real_str.startswith(d_block + "/"):
                         raise PermissionError(f"Read of protected path denied: {target}")
+                if t_real_str in self._deny_read_literals:
+                    raise PermissionError(f"Read of daemon credential/endpoint denied: {target}")
                 if target.suffix in (".token", ".sock", ".lock") and (
                     (target.parent / f"{target.stem}.sock").exists()
                     or (target.parent / f"{target.stem}.token").exists()
@@ -641,10 +674,10 @@ class ACPClient:
         res = resp.get("result")
         return res if isinstance(res, dict) else {"value": res}
 
-    def notify(self, method: str, params: dict[str, Any]) -> None:
+    def notify(self, method: str, params: dict[str, Any], *, timeout: float = 1.0) -> None:
         if self.is_alive():
             try:
-                self._send_json({"jsonrpc": "2.0", "method": method, "params": params}, timeout=1.5)
+                self._send_json({"jsonrpc": "2.0", "method": method, "params": params}, timeout=timeout)
             except (OSError, TimeoutError):
                 pass
 
@@ -777,11 +810,11 @@ class ACPClient:
             out["error"] = f"acp_stop_reason:{stop_reason}"
         return out
 
-    def cancel(self) -> None:
+    def cancel(self, *, timeout: float = 0.25) -> None:
         if self.session_id and self.is_alive():
-            self.notify("session/cancel", {"sessionId": self.session_id})
+            self.notify("session/cancel", {"sessionId": self.session_id}, timeout=timeout)
 
-    def close(self) -> None:
+    def close(self, *, grace_sec: float = 1.2) -> None:
         self._closed = True
         if self.proc is not None:
             proc = self.proc
@@ -791,10 +824,10 @@ class ACPClient:
                     proc.stdin.close()
             except OSError:
                 pass
-            _terminate_process_group(proc, grace_sec=1.5, pgid_hint=self._pgid)
+            _terminate_process_group(proc, grace_sec=grace_sec, pgid_hint=self._pgid)
             for th in (self._reader_thread, self._stderr_thread):
                 if th is not None and th.is_alive() and th is not threading.current_thread():
-                    th.join(timeout=1.0)
+                    th.join(timeout=0.3)
             for stream in (proc.stdout, proc.stderr):
                 if stream is not None:
                     try:
@@ -1074,10 +1107,22 @@ class ACPPool:
             res = client.prompt(prompt_text, timeout=timeout)
             res["pool_reused"] = reused
             return res
+        except Exception as exc:
+            # Preserve any newly opened session ID so callers still record consult provenance on timeout/error!
+            opened_sid = client.session_id
+            with self._lock:
+                self._entries.pop(key, None)
+            client.close(grace_sec=0.5)
+            return {
+                "ok": False,
+                "session_id": opened_sid or session_id,
+                "error": str(exc),
+                "pool_reused": reused,
+            }
         except BaseException:
             with self._lock:
                 self._entries.pop(key, None)
-            client.close()
+            client.close(grace_sec=0.5)
             raise
         finally:
             should_close = False
@@ -1162,6 +1207,7 @@ def run_acp_turn(
         prev_sigterm = signal.signal(signal.SIGTERM, _on_sig)
         prev_sigint = signal.signal(signal.SIGINT, _on_sig)
 
+    interrupted = False
     try:
         client.start()
         client.initialize(timeout=min(timeout, 25.0))
@@ -1189,13 +1235,21 @@ def run_acp_turn(
             )
         return res
     except KeyboardInterrupt:
+        interrupted = True
+        # Mask further SIGTERM/SIGINT during bounded PGID teardown (<0.7s total, well within outer 2s wrapper kill!)
+        if can_sig:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
-            client.cancel()
+            client.cancel(timeout=0.15)
         except Exception:
             pass
         raise
     finally:
-        client.close()
+        if can_sig:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        client.close(grace_sec=0.45 if interrupted else 1.0)
         if can_sig:
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
@@ -1219,6 +1273,7 @@ def _cli_main() -> int:
     parser.add_argument("--probe-only", action="store_true")
     parser.add_argument("--stream-jsonl", action="store_true")
     parser.add_argument("--acpx-agent", default="")
+    parser.add_argument("--acpx-bin", default="")
     parser.add_argument("--cmd-json", default="", help="JSON array of ACP server argv")
     parser.add_argument("cmd", nargs=argparse.REMAINDER, help="ACP server argv after `--`")
     args = parser.parse_args()
@@ -1244,8 +1299,9 @@ def _cli_main() -> int:
 
     prompt_text = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else args.prompt
     if args.acpx_agent:
-        acpx_bin = shutil.which("acpx")
-        if acpx_bin:
+        acpx_raw = (args.acpx_bin or "").strip() or (shutil.which("acpx") or "")
+        acpx_bin = os.path.abspath(acpx_raw) if acpx_raw else ""
+        if acpx_bin and os.path.isfile(acpx_bin) and os.access(acpx_bin, os.X_OK):
             if args.model or args.reasoning_effort:
                 raise ValueError("`acpx` transport does not support --model or --reasoning-effort overrides; use `--transport acp` or `--transport native_cli`")
             res = run_acpx_turn(

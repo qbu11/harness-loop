@@ -701,6 +701,52 @@ class PerfEngineTests(unittest.TestCase):
             finally:
                 ld.stop_daemon(sock_path=sock2)
 
+            # R3-6: Pre-existing `.lock` + unrelated `.pid` MUST NOT be overwritten on custom socket!
+            cdir = td_p / "custom_sock_dir"
+            cdir.mkdir()
+            csock = cdir / "app.sock"
+            (cdir / "app.lock").write_text("", encoding="utf-8")
+            (cdir / "app.pid").write_text("UNRELATED_USER_DATA\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "ownership header"):
+                ld.LoopDaemon(csock, idle_timeout=15.0).serve_forever()
+            self.assertEqual((cdir / "app.pid").read_text(encoding="utf-8"), "UNRELATED_USER_DATA\n")
+
+            # R3-5: Blind fanout timeout preserves partial created session_id provenance!
+            slow_sid_bin = td_p / "slow_sid_bin"
+            slow_sid_bin.mkdir()
+            slow_exe = slow_sid_bin / "slow_h"
+            slow_exe.write_text(
+                "#!/usr/bin/env python3\nimport json, sys, time\n"
+                "sys.stdout.write(json.dumps({'type':'init','session_id':'ro-timeout-sid-777'}) + '\\n')\n"
+                "sys.stdout.flush()\n"
+                "time.sleep(10)\n",
+                encoding="utf-8",
+            )
+            slow_exe.chmod(0o755)
+            scfg = td_p / "scfg.json"
+            scfg.write_text(
+                json.dumps({"harnesses": {
+                    "slow_h": {"executables": ["slow_h"], "readonly_tier": "cli_enforced", "transports": ["native_cli"], "custom_consult_argv": ["{prompt}"]},
+                }}),
+                encoding="utf-8",
+            )
+            env_s = dict(os.environ)
+            env_s["HARNESS_LOOP_USER_CONFIG"] = str(scfg)
+            env_s["PATH"] = f"{slow_sid_bin}:{env_s.get('PATH', '')}"
+            env_s["HARNESS_LOOP_CACHE_DIR"] = str(td_p / "s_cache")
+            fp_to = subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "fanout",
+                    "--repo", str(repo), "--from", "agy", "--to", "slow_h",
+                    "--timeout", "1", "--prompt", "hi", "--no-tmux", "--json",
+                ],
+                env=env_s, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(fp_to.returncode, 0)
+            to_data = json.loads(fp_to.stdout)
+            self.assertEqual(to_data["results"][0]["session_id"], "ro-timeout-sid-777")
+            self.assertTrue(lc._is_consult_session_id(run_dir, lc.load_manifest(run_dir), "ro-timeout-sid-777"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
