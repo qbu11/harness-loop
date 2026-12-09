@@ -244,16 +244,20 @@ def build_consult_invocation(
         )
 
     if hid == "kimi":
-        raw_argv = [binary, "-p", prompt_text, "--output-format", "stream-json", "--plan"]
+        # kimi 2.x forbids combining `-p` with `--plan`; wrap non-interactive consult in macOS sandbox-exec!
+        raw_argv = [binary, "-p", prompt_text, "--output-format", "stream-json"]
         if model:
             raw_argv.extend(["-m", model])
         if session_id:
             raw_argv.extend(["-S", session_id])
+        wrapped, enf = acp.wrap_readonly_sandbox_argv(
+            raw_argv, workdir, allow_cooperative_readonly=allow_cooperative_readonly
+        )
         return InvocationPlan(
             harness=hid,
             transport="native_cli",
-            argv=raw_argv,
-            readonly_enforcement="cli_enforced",
+            argv=wrapped,
+            readonly_enforcement=enf,
             env_unset=list(acp.GIT_INJECTION_ENV_VARS),
             binary_path=binary,
             fallback_note=fb_note,

@@ -143,8 +143,18 @@ class LoopDaemon:
         self.cache_misses = 0
         self._stop_event = threading.Event()
         self._cache_lock = threading.Lock()
-        self._cache: dict[str, tuple[str, Any]] = {}  # key -> (fingerprint, payload)
+        self._cache: dict[str, tuple[str, Any, bytes]] = {}  # key -> (fingerprint, payload, preencoded_line)
         self.acp_pool = acp_mod.ACPPool(idle_ttl_sec=180.0, max_workers=4)
+
+    def _get_cached_bytes(self, key: str, fp: str, *, fresh: bool) -> bytes | None:
+        if fresh:
+            return None
+        with self._cache_lock:
+            entry = self._cache.get(key)
+            if entry is not None and entry[0] == fp:
+                self.cache_hits += 1
+                return entry[2]
+        return None
 
     def _get_cached(self, key: str, fp: str, *, fresh: bool) -> tuple[bool, Any]:
         if fresh:
@@ -156,12 +166,14 @@ class LoopDaemon:
                 return True, entry[1]
         return False, None
 
-    def _put_cached(self, key: str, fp: str, val: Any) -> None:
+    def _put_cached(self, key: str, fp: str, val: Any) -> bytes:
+        encoded = (json.dumps(val, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         with self._cache_lock:
             if len(self._cache) > 256:
                 self._cache.clear()
-            self._cache[key] = (fp, val)
+            self._cache[key] = (fp, val, encoded)
             self.cache_misses += 1
+        return encoded
 
     def _handle_status(self, args: dict[str, Any], *, fresh: bool) -> dict[str, Any]:
         repo = Path(str(args.get("repo") or ".")).resolve()
@@ -179,9 +191,9 @@ class LoopDaemon:
             f"c={int(compact)}:s={since}",
         ])
         ck = f"status:{run_dir}:{compact}:{since}"
-        hit, val = self._get_cached(ck, fp, fresh=fresh)
-        if hit:
-            return val
+        hit_b = self._get_cached_bytes(ck, fp, fresh=fresh)
+        if hit_b is not None:
+            return hit_b
 
         manifest = json.loads(m_path.read_text(encoding="utf-8"))
         events = _load_events_fast(e_path)
@@ -215,8 +227,7 @@ class LoopDaemon:
                 "last_event": events[-1] if events else None,
                 "exit_policy": ep_mod.ensure_exit_policy(manifest),
             }
-        self._put_cached(ck, fp, out)
-        return out
+        return self._put_cached(ck, fp, out)
 
     def _harnesses_fingerprint(self, repo_arg: str | None, *, trust_repo: bool, include_presets: bool) -> str:
         parts = [
@@ -252,15 +263,14 @@ class LoopDaemon:
         compact = bool(args.get("compact", False))
         fp = self._harnesses_fingerprint(repo_arg, trust_repo=trust_repo, include_presets=include_presets)
         ck = f"hlist:{repo_arg}:{trust_repo}:{include_presets}:{installed_only}:{compact}"
-        hit, val = self._get_cached(ck, fp, fresh=fresh)
-        if hit:
-            return val
+        hit_b = self._get_cached_bytes(ck, fp, fresh=fresh)
+        if hit_b is not None:
+            return hit_b
         rows = hreg.probe_harnesses(repo=repo_arg, trust_repo=trust_repo, include_presets=include_presets, fresh=fresh)
         if installed_only:
             rows = [r for r in rows if r.get("installed")]
         out = perf.format_compact_harnesses(rows) if compact else {"ok": True, "count": len(rows), "harnesses": rows}
-        self._put_cached(ck, fp, out)
-        return out
+        return self._put_cached(ck, fp, out)
 
     def _handle_doctor(self, args: dict[str, Any], *, fresh: bool) -> dict[str, Any]:
         mismatch = self._check_client_path(args)
@@ -271,9 +281,9 @@ class LoopDaemon:
         compact = bool(args.get("compact", False))
         fp = self._harnesses_fingerprint(repo_arg, trust_repo=trust_repo, include_presets=True)
         ck = f"doctor:{repo_arg}:{trust_repo}:{compact}"
-        hit, val = self._get_cached(ck, fp, fresh=fresh)
-        if hit:
-            return val
+        hit_b = self._get_cached_bytes(ck, fp, fresh=fresh)
+        if hit_b is not None:
+            return hit_b
         rows = hreg.probe_harnesses(repo=repo_arg, trust_repo=trust_repo, include_presets=True, fresh=fresh)
         installed = [r["id"] for r in rows if r.get("installed")]
         if compact:
@@ -309,8 +319,7 @@ class LoopDaemon:
                 "sandbox_exec": acp_mod.sandbox_exec_available(),
                 "acpx_installed": bool(hreg.detect_acpx_binary()),
             }
-        self._put_cached(ck, fp, out)
-        return out
+        return self._put_cached(ck, fp, out)
 
     def _handle_view_events(self, args: dict[str, Any], *, fresh: bool) -> dict[str, Any]:
         repo = Path(str(args.get("repo") or ".")).resolve()
@@ -322,13 +331,12 @@ class LoopDaemon:
         e_path = run_dir / "events.jsonl"
         fp = f"{_stat_sig(e_path)}:s={since}:l={last_n}"
         ck = f"view_ev:{run_dir}:{since}:{last_n}"
-        hit, val = self._get_cached(ck, fp, fresh=fresh)
-        if hit:
-            return val
+        hit_b = self._get_cached_bytes(ck, fp, fresh=fresh)
+        if hit_b is not None:
+            return hit_b
         events = _load_events_fast(e_path)
         out = perf.format_compact_events(events, since_cursor=since, limit=last_n)
-        self._put_cached(ck, fp, out)
-        return out
+        return self._put_cached(ck, fp, out)
 
     def _handle_dry_run(self, kind: str, args: dict[str, Any]) -> dict[str, Any]:
         mismatch = self._check_client_path(args)
@@ -358,7 +366,11 @@ class LoopDaemon:
                 elif to_h == "claude":
                     argv = [binary, "-p", "--permission-mode", "plan", "--output-format", "stream-json", "--verbose", prompt]
                 else:
-                    argv = [binary, "-p", "--mode", "plan", "--sandbox", "--output-format", "stream-json", prompt]
+                    argv = [binary, "--mode", "plan", "--sandbox", "--output-format", "stream-json"]
+                    if prompt.startswith("-"):
+                        argv.append(f"--print={prompt}")
+                    else:
+                        argv.extend(["-p", prompt])
                 return {"ok": True, "dry_run": True, "to": to_h, "transport": "native_cli", "readonly_enforcement": "cli_enforced", "argv": argv}
             plan = hadapt.build_consult_invocation(
                 spec,
@@ -468,7 +480,10 @@ class LoopDaemon:
                 resp = self.dispatch(req)
             except Exception as exc:
                 resp = {"ok": False, "error": str(exc)}
-            payload = (json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            if isinstance(resp, bytes):
+                payload = resp
+            else:
+                payload = (json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
             conn.sendall(payload)
         except OSError:
             pass

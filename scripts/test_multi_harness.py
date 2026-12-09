@@ -215,10 +215,14 @@ class MultiHarnessRegistryAndACPTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reasoning-effort"):
                 hadapt.build_consult_invocation(reg["gemini"], "/usr/bin/gemini", wd, "hi", reasoning_effort="high")
 
-            # Kimi consult & delegate + fail-fast on reasoning-effort
-            p_kimi = hadapt.build_consult_invocation(reg["kimi"], "/usr/bin/kimi", wd, "hi", session_id="k-1")
-            self.assertIn("--plan", p_kimi.argv)
+            # Kimi consult & delegate + fail-fast on reasoning-effort (kimi 2.x forbids combining -p with --plan)
+            p_kimi = hadapt.build_consult_invocation(
+                reg["kimi"], "/usr/bin/kimi", wd, "hi", session_id="k-1", allow_cooperative_readonly=True
+            )
+            self.assertNotIn("--plan", p_kimi.argv)
             self.assertIn("-S", p_kimi.argv)
+            if acp.sandbox_exec_available():
+                self.assertEqual(p_kimi.readonly_enforcement, "macos_sandbox_exec")
             with self.assertRaisesRegex(ValueError, "reasoning-effort"):
                 hadapt.build_consult_invocation(reg["kimi"], "/usr/bin/kimi", wd, "hi", reasoning_effort="xhigh")
 
@@ -387,6 +391,29 @@ class MultiHarnessRegistryAndACPTests(unittest.TestCase):
                 out = json.loads(p.stdout)
                 self.assertTrue(out["dry_run"])
                 self.assertEqual(out["to"], h_id)
+
+            # Verify real CLI contract regressions caught in live E2E:
+            # 1) agy `-p` consumes the immediately following arg as prompt (and handles `-`-prefixed prompts via `--print=`)
+            agy_c = loopctl.build_consult_argv("agy", repo, "review diff")
+            self.assertEqual(agy_c[-2:], ["-p", "review diff"])
+            agy_dash = loopctl.build_consult_argv("agy", repo, "-leading-dash")
+            self.assertEqual(agy_dash[-1], "--print=-leading-dash")
+            agy_d = loopctl.build_delegate_argv("agy", repo, "implement feature")
+            self.assertEqual(agy_d[-2:], ["-p", "implement feature"])
+            agy_stream = json.dumps({
+                "event": "result",
+                "result": {"conversation_id": "conv-1234", "status": "SUCCESS", "response": "AGY_OK\n"},
+            })
+            r_agy, sid_agy = loopctl.extract_reply_and_session("agy", agy_stream)
+            self.assertEqual(r_agy, "AGY_OK")
+            self.assertEqual(sid_agy, "conv-1234")
+
+            # 2) kimi forbids combining `-p` with `--plan`; consult must omit `--plan` and use sandbox-exec
+            kimi_spec = hreg.resolve_harness_spec("kimi")
+            kimi_plan = hadapt.build_consult_invocation(kimi_spec, "/usr/bin/kimi", repo, "audit")
+            self.assertNotIn("--plan", kimi_plan.argv)
+            if acp.sandbox_exec_available():
+                self.assertEqual(kimi_plan.readonly_enforcement, "macos_sandbox_exec")
 
             # Binary identity disambiguation: fake `agent` printing `grok 1.0.77` MUST NOT match `cursor`!
             fake_bin_dir = root / "fakebin"

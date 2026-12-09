@@ -6321,7 +6321,8 @@ def build_consult_argv(
     binary = harness_bin(h) or h
     if h == "agy":
         # Read-only consult strictly uses --mode plan --sandbox and NEVER passes --dangerously-skip-permissions
-        argv = [binary, "-p", "--mode", "plan", "--sandbox", "--output-format", "stream-json"]
+        # Note: agy CLI `-p`/`--print` consumes the next argument as the prompt value!
+        argv = [binary, "--mode", "plan", "--sandbox", "--output-format", "stream-json"]
         if timeout and timeout > 0:
             argv.extend(["--print-timeout", f"{int(timeout)}s"])
         if model:
@@ -6331,8 +6332,9 @@ def build_consult_argv(
         if session_id:
             argv.extend(["--conversation", session_id])
         if prompt_text.startswith("-"):
-            argv.append("--")
-        argv.append(prompt_text)
+            argv.append(f"--print={prompt_text}")
+        else:
+            argv.extend(["-p", prompt_text])
         return argv
 
     if to_harness == "claude":
@@ -6440,7 +6442,8 @@ def build_delegate_argv(
         )
 
     # agy non-interactive write execution requires --dangerously-skip-permissions to avoid tool approval hangs
-    argv = [binary, "-p", "--mode", "accept-edits", "--dangerously-skip-permissions", "--output-format", "stream-json"]
+    # Note: agy CLI `-p`/`--print` consumes the next argument as the prompt value!
+    argv = [binary, "--mode", "accept-edits", "--dangerously-skip-permissions", "--output-format", "stream-json"]
     if timeout and timeout > 0:
         argv.extend(["--print-timeout", f"{int(timeout)}s"])
     if model:
@@ -6450,8 +6453,9 @@ def build_delegate_argv(
     if session_id:
         argv.extend(["--conversation", session_id])
     if prompt_text.startswith("-"):
-        argv.append("--")
-    argv.append(prompt_text)
+        argv.append(f"--print={prompt_text}")
+    else:
+        argv.extend(["-p", prompt_text])
     return argv
 
 
@@ -6496,18 +6500,35 @@ def extract_reply_and_session(
 
     stripped = stdout_text.strip()
     if stripped:
-        # 1. Try single JSON object first (legacy --output-format json)
+        # 1. Try single JSON object first (legacy --output-format json or single-line AGY result event)
         try:
             obj = json.loads(stripped)
             if isinstance(obj, dict):
-                sid = str(obj.get("session_id") or obj.get("conversation_id") or obj.get("id") or "")
-                reply = str(
-                    obj.get("result")
-                    or obj.get("response")
-                    or obj.get("text")
-                    or obj.get("content")
-                    or stripped
-                ).strip()
+                raw_res = obj.get("result")
+                if isinstance(raw_res, dict):
+                    sid = str(
+                        raw_res.get("conversation_id")
+                        or raw_res.get("session_id")
+                        or obj.get("session_id")
+                        or obj.get("conversation_id")
+                        or obj.get("id")
+                        or ""
+                    )
+                    reply = str(
+                        raw_res.get("response")
+                        or raw_res.get("text")
+                        or raw_res.get("result")
+                        or stripped
+                    ).strip()
+                else:
+                    sid = str(obj.get("session_id") or obj.get("conversation_id") or obj.get("id") or "")
+                    reply = str(
+                        raw_res
+                        or obj.get("response")
+                        or obj.get("text")
+                        or obj.get("content")
+                        or stripped
+                    ).strip()
                 return pf.redact_secret_like_strings(reply), sid
         except json.JSONDecodeError:
             pass
@@ -6530,9 +6551,15 @@ def extract_reply_and_session(
             ev_sid = ev.get("session_id") or ev.get("conversation_id")
             if ev_sid:
                 sid = str(ev_sid)
-            etype = str(ev.get("type") or "")
+            etype = str(ev.get("type") or ev.get("event") or "")
             if etype == "result":
-                res_txt = str(ev.get("result") or ev.get("response") or ev.get("text") or "").strip()
+                raw_res = ev.get("result")
+                if isinstance(raw_res, dict):
+                    if raw_res.get("conversation_id") and not sid:
+                        sid = str(raw_res["conversation_id"])
+                    res_txt = str(raw_res.get("response") or raw_res.get("text") or raw_res.get("result") or "").strip()
+                else:
+                    res_txt = str(raw_res or ev.get("response") or ev.get("text") or "").strip()
                 if res_txt:
                     stream_reply = res_txt
             elif etype == "assistant":
@@ -6541,7 +6568,11 @@ def extract_reply_and_session(
                 if t_txt:
                     last_assistant_text = t_txt
             elif ev.get("result") or ev.get("response") or ev.get("text"):
-                cand_txt = str(ev.get("result") or ev.get("response") or ev.get("text") or "").strip()
+                raw_cand = ev.get("result")
+                if isinstance(raw_cand, dict):
+                    cand_txt = str(raw_cand.get("response") or raw_cand.get("text") or "").strip()
+                else:
+                    cand_txt = str(raw_cand or ev.get("response") or ev.get("text") or "").strip()
                 if cand_txt:
                     last_assistant_text = cand_txt
         if parsed_any and (stream_reply or last_assistant_text):
