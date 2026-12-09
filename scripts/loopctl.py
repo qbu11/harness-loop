@@ -10997,7 +10997,8 @@ def cmd_consult(args: argparse.Namespace) -> int:
                             break
                         kqw.wait(min(rem_b, 0.2), pids=[proc_b.pid])
                 if proc_b.poll() is None or timed_out_b or int_sig_b:
-                    acp_mod._terminate_process_group(proc_b, grace_sec=0.35, pgid_hint=pgid_b, total_budget_sec=0.65)
+                    # 1.3s TERM grace strictly exceeds inner ACP/acpx bridge teardown (~0.7-1.05s) so child PGIDs are never orphaned!
+                    acp_mod._terminate_process_group(proc_b, grace_sec=1.3, pgid_hint=pgid_b, total_budget_sec=1.7)
                     t_out.join(timeout=0.1)
                     t_err.join(timeout=0.1)
                 else:
@@ -11005,7 +11006,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
                     t_out.join(timeout=0.2)
                     t_err.join(timeout=0.2)
                     if t_out.is_alive() or t_err.is_alive() or acp_mod._pgid_alive(pgid_b):
-                        acp_mod._terminate_process_group(proc_b, grace_sec=0.35, pgid_hint=pgid_b, total_budget_sec=0.65)
+                        acp_mod._terminate_process_group(proc_b, grace_sec=1.3, pgid_hint=pgid_b, total_budget_sec=1.7)
                         t_out.join(timeout=0.1)
                         t_err.join(timeout=0.1)
                 stop_drain_b.set()

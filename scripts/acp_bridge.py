@@ -131,13 +131,22 @@ def _parse_active_socket_line(raw_line: str) -> tuple[Path, list[Path]] | None:
             sidecars.append(Path(val) if isinstance(val, str) and os.path.isabs(val) else fallback)
         return sp, sidecars
 
-    # Legacy `sock|token` format (only split when exactly 1 `|` separates two absolute paths)
-    if line.count("|") == 1:
-        p0, p1 = line.split("|", 1)
-        if os.path.isabs(p0) and os.path.isabs(p1):
-            sp = Path(p0)
-            _, _, def_pid, def_lock = _endpoint_sidecars(sp)
-            return sp, [Path(p1), def_pid, def_lock]
+    # Legacy `sock|token` format (handle even if paths contain `|` via `.sock|/` boundary)
+    if "|" in line:
+        sock_sep = line.find(".sock|/")
+        if sock_sep >= 0:
+            p0 = line[: sock_sep + 5]
+            p1 = line[sock_sep + 6 :]
+            if os.path.isabs(p0) and os.path.isabs(p1):
+                sp = Path(p0)
+                _, _, def_pid, def_lock = _endpoint_sidecars(sp)
+                return sp, [Path(p1), def_pid, def_lock]
+        if line.count("|") == 1:
+            p0, p1 = line.split("|", 1)
+            if os.path.isabs(p0) and os.path.isabs(p1) and p1.endswith(".token"):
+                sp = Path(p0)
+                _, _, def_pid, def_lock = _endpoint_sidecars(sp)
+                return sp, [Path(p1), def_pid, def_lock]
 
     # Legacy single-path format (rolling upgrade from older running daemon, including paths with spaces or `|`)
     if os.path.isabs(line):
@@ -674,7 +683,14 @@ class ACPClient:
                 for d_block in self._deny_read_subpaths:
                     if t_real_str == d_block or t_real_str.startswith(d_block + "/"):
                         raise PermissionError(f"Read of protected path denied: {target}")
-                if t_real_str in self._deny_read_literals:
+                # Refresh active daemon endpoints dynamically so long-lived pooled workers also block newly started daemons!
+                live_dirs, live_socks, live_sidecars = _collect_daemon_endpoints()
+                for ld_p in live_dirs:
+                    ld_real = os.path.realpath(str(ld_p)).rstrip("/") or "/"
+                    if t_real_str == ld_real or t_real_str.startswith(ld_real + "/"):
+                        raise PermissionError(f"Read of protected path denied: {target}")
+                live_literals = {os.path.realpath(str(p)) for p in (*live_socks, *live_sidecars)}
+                if t_real_str in self._deny_read_literals or t_real_str in live_literals:
                     raise PermissionError(f"Read of daemon credential/endpoint denied: {target}")
                 content = target.read_text(encoding="utf-8", errors="replace")
                 line_start = params.get("line")
@@ -730,22 +746,29 @@ class ACPClient:
     def call(self, method: str, params: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
         if self.proc is None:
             self.start()
+        call_deadline = time.monotonic() + max(float(timeout), 0.1)
         with self._pending_lock:
             rid = self._next_id
             self._next_id += 1
             q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
             self._pending[rid] = q
         try:
+            send_budget = min(max(call_deadline - time.monotonic(), 0.05), 15.0)
             self._send_json(
                 {"jsonrpc": "2.0", "id": rid, "method": method, "params": params},
-                timeout=min(timeout, 15.0),
+                timeout=send_budget,
             )
         except BaseException:
             with self._pending_lock:
                 self._pending.pop(rid, None)
             raise
+        rem_wait = call_deadline - time.monotonic()
+        if rem_wait <= 0:
+            with self._pending_lock:
+                self._pending.pop(rid, None)
+            raise TimeoutError(f"ACP RPC `{method}` timed out after {timeout}s")
         try:
-            resp = q.get(timeout=timeout)
+            resp = q.get(timeout=rem_wait)
         except queue.Empty as exc:
             with self._pending_lock:
                 self._pending.pop(rid, None)
@@ -991,7 +1014,7 @@ def probe_acp_handshake(
 def _parse_acpx_lines(lines: list[str], initial_sid: str = "") -> tuple[str, str, str, str, bool]:
     reply_parts: list[str] = []
     plain_parts: list[str] = []
-    found_sid = initial_sid
+    discovered_sid = ""
     stop_reason = ""
     err_detail = ""
     saw_json = False
@@ -1010,8 +1033,8 @@ def _parse_acpx_lines(lines: list[str], initial_sid: str = "") -> tuple[str, str
         saw_json = True
         if isinstance(obj, dict):
             sid_v = obj.get("sessionId") or obj.get("session_id")
-            if isinstance(sid_v, str) and sid_v.strip() and not found_sid:
-                found_sid = sid_v.strip()
+            if isinstance(sid_v, str) and sid_v.strip():
+                discovered_sid = sid_v.strip()
             sr = obj.get("stopReason") or obj.get("stop_reason")
             if isinstance(sr, str) and sr.strip():
                 stop_reason = sr.strip()
@@ -1024,7 +1047,7 @@ def _parse_acpx_lines(lines: list[str], initial_sid: str = "") -> tuple[str, str
     final_reply = "\n".join(reply_parts).strip()
     if not final_reply and not saw_json:
         final_reply = "\n".join(plain_parts).strip()
-    return final_reply, found_sid, stop_reason, err_detail, saw_json
+    return final_reply, (discovered_sid or initial_sid), stop_reason, err_detail, saw_json
 
 
 def run_acpx_turn(
@@ -1059,16 +1082,6 @@ def run_acpx_turn(
         )
         env = sanitize_readonly_env(env)
 
-    proc = subprocess.Popen(
-        argv,
-        cwd=str(workdir),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
-    pgid = int(proc.pid)
     stop_readers = threading.Event()
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
@@ -1079,31 +1092,6 @@ def run_acpx_turn(
             emitted_sid.append(sid_val)
             sys.stdout.write(_dumps_jsonl({"type": "acp_session", "session_id": sid_val}) + "\n")
             sys.stdout.flush()
-
-    def _read_out() -> None:
-        assert proc.stdout is not None
-        for line in _iter_pipe_lines_interruptible(proc.stdout, stop_readers):
-            stdout_lines.append(line)
-            s = line.strip()
-            if s.startswith("{"):
-                try:
-                    obj = json.loads(s)
-                    if isinstance(obj, dict):
-                        sv = obj.get("sessionId") or obj.get("session_id")
-                        if isinstance(sv, str) and sv.strip():
-                            _emit_sid_once(sv.strip())
-                except json.JSONDecodeError:
-                    pass
-
-    def _read_err() -> None:
-        assert proc.stderr is not None
-        for line in _iter_pipe_lines_interruptible(proc.stderr, stop_readers):
-            stderr_lines.append(line)
-
-    t_out = threading.Thread(target=_read_out, daemon=True)
-    t_err = threading.Thread(target=_read_err, daemon=True)
-    t_out.start()
-    t_err.start()
 
     prev_sigterm = None
     prev_sigint = None
@@ -1118,9 +1106,49 @@ def run_acpx_turn(
         prev_sigterm = signal.signal(signal.SIGTERM, _on_sig)
         prev_sigint = signal.signal(signal.SIGINT, _on_sig)
 
+    proc: subprocess.Popen[bytes] | None = None
+    pgid = 0
+    t_out: threading.Thread | None = None
+    t_err: threading.Thread | None = None
     timed_out = False
     deadline = time.monotonic() + max(float(timeout), 0.1)
     try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(workdir),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        pgid = int(proc.pid)
+
+        def _read_out() -> None:
+            assert proc is not None and proc.stdout is not None
+            for line in _iter_pipe_lines_interruptible(proc.stdout, stop_readers):
+                stdout_lines.append(line)
+                s = line.strip()
+                if s.startswith("{"):
+                    try:
+                        obj = json.loads(s)
+                        if isinstance(obj, dict):
+                            sv = obj.get("sessionId") or obj.get("session_id")
+                            if isinstance(sv, str) and sv.strip():
+                                _emit_sid_once(sv.strip())
+                    except json.JSONDecodeError:
+                        pass
+
+        def _read_err() -> None:
+            assert proc is not None and proc.stderr is not None
+            for line in _iter_pipe_lines_interruptible(proc.stderr, stop_readers):
+                stderr_lines.append(line)
+
+        t_out = threading.Thread(target=_read_out, daemon=True)
+        t_err = threading.Thread(target=_read_err, daemon=True)
+        t_out.start()
+        t_err.start()
+
         while proc.poll() is None:
             rem = deadline - time.monotonic()
             if rem <= 0:
@@ -1134,28 +1162,34 @@ def run_acpx_turn(
         if can_sig:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             signal.signal(signal.SIGINT, signal.SIG_IGN)
-        if proc.poll() is None or timed_out or interrupted_sig:
-            _terminate_process_group(proc, grace_sec=0.35, pgid_hint=pgid, total_budget_sec=0.65)
-            # Drain any final line flushed right before termination before waking select loops.
-            t_out.join(timeout=0.1)
-            t_err.join(timeout=0.1)
-        else:
-            # Give natural pipe EOF a brief moment; reap same-PGID helpers if they still hold pipes open!
-            t_out.join(timeout=0.2)
-            t_err.join(timeout=0.2)
-            if t_out.is_alive() or t_err.is_alive() or _pgid_alive(pgid):
-                _terminate_process_group(proc, grace_sec=0.35, pgid_hint=pgid, total_budget_sec=0.65)
-                t_out.join(timeout=0.1)
-                t_err.join(timeout=0.1)
-        stop_readers.set()
-        for th, st in ((t_out, proc.stdout), (t_err, proc.stderr)):
-            if th.is_alive():
-                th.join(timeout=0.2)
-            if st is not None and not th.is_alive():
-                try:
-                    st.close()
-                except OSError:
-                    pass
+        if proc is not None:
+            if proc.poll() is None or timed_out or interrupted_sig:
+                # 0.75s TERM grace lets `acpx` forward cancellation & clean up its own child PGID before SIGKILL!
+                _terminate_process_group(proc, grace_sec=0.75, pgid_hint=pgid, total_budget_sec=1.05)
+                if t_out is not None:
+                    t_out.join(timeout=0.1)
+                if t_err is not None:
+                    t_err.join(timeout=0.1)
+            else:
+                if t_out is not None:
+                    t_out.join(timeout=0.2)
+                if t_err is not None:
+                    t_err.join(timeout=0.2)
+                if (t_out is not None and t_out.is_alive()) or (t_err is not None and t_err.is_alive()) or _pgid_alive(pgid):
+                    _terminate_process_group(proc, grace_sec=0.75, pgid_hint=pgid, total_budget_sec=1.05)
+                    if t_out is not None:
+                        t_out.join(timeout=0.1)
+                    if t_err is not None:
+                        t_err.join(timeout=0.1)
+            stop_readers.set()
+            for th, st in ((t_out, proc.stdout), (t_err, proc.stderr)):
+                if th is not None and th.is_alive():
+                    th.join(timeout=0.2)
+                if st is not None and (th is None or not th.is_alive()):
+                    try:
+                        st.close()
+                    except OSError:
+                        pass
         if can_sig:
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)

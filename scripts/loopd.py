@@ -166,11 +166,20 @@ def _write_owned_sidecar_exclusively(
         finally:
             os.close(fd)
     else:
+        st_new = os.fstat(fd)
         try:
             os.fchmod(fd, 0o600)
             _write_all_fd(fd, payload)
-            st_new = os.fstat(fd)
             return int(st_new.st_dev), int(st_new.st_ino)
+        except BaseException:
+            # Never leave a half-written newly created sidecar behind on ENOSPC/error!
+            try:
+                st_cur = os.lstat(str(path))
+                if (int(st_cur.st_dev), int(st_cur.st_ino)) == (int(st_new.st_dev), int(st_new.st_ino)):
+                    os.unlink(str(path))
+            except OSError:
+                pass
+            raise
         finally:
             os.close(fd)
 
@@ -750,7 +759,8 @@ class LoopDaemon:
                 finally:
                     os.close(lfd)
         except OSError:
-            pass
+            if add:
+                raise
 
     def serve_forever(self) -> None:
         # Defense in depth: daemon process NEVER inherits repo trust elevation from environment!
@@ -781,6 +791,7 @@ class LoopDaemon:
             created_lock = True
         except FileExistsError:
             lock_fd = os.open(str(self.lock_path), os.O_RDWR | nofollow)
+        st_lk = None
         try:
             st_lk = os.fstat(lock_fd)
             if not stat.S_ISREG(st_lk.st_mode) or st_lk.st_uid != os.getuid():
@@ -796,12 +807,25 @@ class LoopDaemon:
                     _write_all_fd(lock_fd, f"{_LOCK_MAGIC_PREFIX}{sock_real_expected}\n".encode("utf-8"))
                 else:
                     lock_head = os.read(lock_fd, 4096).decode("utf-8", errors="replace")
-                    first_lk = lock_head.splitlines()[0].rstrip("\r") if lock_head.splitlines() else ""
-                    if first_lk != f"{_LOCK_MAGIC_PREFIX}{sock_real_expected}":
-                        raise RuntimeError(
-                            f"Refusing to use unrelated pre-existing lock file {self.lock_path} (missing loopd ownership header)"
-                        )
+                    if lock_head:
+                        first_lk = lock_head.splitlines()[0].rstrip("\r")
+                        if first_lk != f"{_LOCK_MAGIC_PREFIX}{sock_real_expected}":
+                            raise RuntimeError(
+                                f"Refusing to use unrelated pre-existing lock file {self.lock_path} (missing loopd ownership header)"
+                            )
+                    else:
+                        # Adopt empty 0-byte stale `.lock` from an earlier daemon version without risking user data loss.
+                        os.fchmod(lock_fd, 0o600)
+                        os.lseek(lock_fd, 0, os.SEEK_SET)
+                        _write_all_fd(lock_fd, f"{_LOCK_MAGIC_PREFIX}{sock_real_expected}\n".encode("utf-8"))
         except BaseException:
+            if created_lock and st_lk is not None and os.path.lexists(str(self.lock_path)):
+                try:
+                    st_lk_err = os.lstat(str(self.lock_path))
+                    if (int(st_lk_err.st_dev), int(st_lk_err.st_ino)) == (int(st_lk.st_dev), int(st_lk.st_ino)):
+                        os.unlink(str(self.lock_path))
+                except OSError:
+                    pass
             try:
                 os.close(lock_fd)
             except OSError:
@@ -810,6 +834,7 @@ class LoopDaemon:
 
         srv: socket.socket | None = None
         registered_endpoint = False
+        listening = False
         try:
             # Step 2 (under exclusive lock): verify pre-existing socket & sidecars BEFORE binding!
             if os.path.lexists(str(self.sock_path)):
@@ -869,6 +894,7 @@ class LoopDaemon:
             registered_endpoint = True
             srv.listen(32)
             srv.settimeout(0.5)
+            listening = True
 
             def _on_term(_signum: int, _frame: Any) -> None:
                 self._stop_event.set()
@@ -913,7 +939,7 @@ class LoopDaemon:
                         pass
             if registered_endpoint:
                 self._register_active_socket_endpoint(add=False)
-            elif created_lock and os.path.lexists(str(self.lock_path)):
+            if created_lock and (not listening) and os.path.lexists(str(self.lock_path)):
                 try:
                     st_lk_now = os.lstat(str(self.lock_path))
                     if (int(st_lk_now.st_dev), int(st_lk_now.st_ino)) == (int(st_lk.st_dev), int(st_lk.st_ino)):

@@ -804,8 +804,19 @@ class PerfEngineTests(unittest.TestCase):
                 client_ro._handle_server_request(2, "fs/read_text_file", {"path": str(weird_dir / "custom.pid")})
                 self.assertIn("error", sent_msgs[-1])
 
-                # R4-3: Custom socket name INSIDE canonical daemon dir MUST still enforce ownership headers
-                # and leave ZERO leftover `.lock` on refusal!
+                # R5 #1: Long-lived ACPClient dynamically picks up newly registered daemon endpoints after __init__!
+                late_sock = td_p / "late_daemon.sock"
+                late_tok = td_p / "late_daemon.token"
+                late_tok.write_text("LATE_SECRET\n", encoding="utf-8")
+                (canon_dd / "active_sockets.txt").write_text(
+                    line_json + "\n" + json.dumps({"sock": str(late_sock), "token": str(late_tok)}) + "\n",
+                    encoding="utf-8",
+                )
+                client_ro._handle_server_request(3, "fs/read_text_file", {"path": str(late_tok)})
+                self.assertIn("error", sent_msgs[-1])
+
+                # R4-3 & R5 #3: Custom socket inside canon_dir enforces ownership headers on non-empty foreign files,
+                # leaves ZERO leftover `.lock` on refusal, and seamlessly adopts empty 0-byte legacy `.lock` files!
                 canon_custom_sock = canon_dd / "foreign.sock"
                 canon_custom_tok = canon_dd / "foreign.token"
                 canon_custom_tok.write_text("do-not-overwrite\n", encoding="utf-8")
@@ -814,6 +825,25 @@ class PerfEngineTests(unittest.TestCase):
                     d_foreign.serve_forever()
                 self.assertEqual(canon_custom_tok.read_text(encoding="utf-8"), "do-not-overwrite\n")
                 self.assertFalse((canon_dd / "foreign.lock").exists())
+
+                empty_lk_sock = td_p / "legacy_empty.sock"
+                empty_lk_file = td_p / "legacy_empty.lock"
+                empty_lk_file.write_text("", encoding="utf-8")
+                d_legacy = ld.LoopDaemon(empty_lk_sock, idle_timeout=15.0)
+                th_leg = threading.Thread(target=d_legacy.serve_forever, daemon=True)
+                th_leg.start()
+                try:
+                    dl_leg = time.monotonic() + 4.0
+                    pong_leg = None
+                    while time.monotonic() < dl_leg:
+                        pong_leg = ld.query_daemon("ping", sock_path=empty_lk_sock, timeout=0.5)
+                        if pong_leg and pong_leg.get("ok"):
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(pong_leg and pong_leg.get("ok"), "daemon failed to adopt 0-byte legacy .lock")
+                finally:
+                    ld.stop_daemon(sock_path=empty_lk_sock)
+                    th_leg.join(timeout=3.0)
             finally:
                 if old_cache is None:
                     os.environ.pop("HARNESS_LOOP_CACHE_DIR", None)
@@ -1001,6 +1031,19 @@ class PerfEngineTests(unittest.TestCase):
             self.assertFalse(acpx_res["ok"])
             self.assertTrue(acpx_res.get("timed_out"))
             self.assertEqual(acpx_res["session_id"], "acpx-timeout-sid-55")
+
+            # R5 #7: When acpx rotates to a NEW sessionId, newly discovered ID MUST override old initial_sid!
+            _, rot_sid, _, _, _ = acp_mod._parse_acpx_lines(['{"sessionId":"acpx-rotated-99"}'], initial_sid="old-sid-1")
+            self.assertEqual(rot_sid, "acpx-rotated-99")
+
+            # R5 #8: ACPClient.call deducts _send_json latency from q.get() wait budget!
+            c_budget = acp_mod.ACPClient(["/usr/bin/true"], td_p, readonly=False, use_sandbox=False)
+            c_budget.proc = object()  # type: ignore[assignment]
+            c_budget._send_json = lambda obj, timeout=10.0: time.sleep(0.35)  # type: ignore[method-assign]
+            t_b0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                c_budget.call("session/prompt", {}, timeout=0.45)
+            self.assertLess(time.monotonic() - t_b0, 0.65)
 
             # R4-9: ACPPool.run_pooled_turn obeys ONE single end-to-end deadline across initialize + open_session + prompt!
             slow_pool_srv = td_p / "slow_pool_srv.py"
