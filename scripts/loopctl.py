@@ -44,6 +44,8 @@ import exit_policy as ep_mod  # noqa: E402
 import acp_bridge as acp_mod  # noqa: E402
 import harness_registry as hreg  # noqa: E402
 import harness_adapters as hadapt  # noqa: E402
+import perf_engine as perf_mod  # noqa: E402
+import loopd as loopd_mod  # noqa: E402
 
 
 SKILL_NAME = "harness-loop"
@@ -74,6 +76,18 @@ def _validate_harness_arg_type(raw: str) -> str:
             f"Invalid harness id {raw!r}; expected lowercase [a-z0-9][a-z0-9_-]{{0,31}}"
         )
     return val
+
+
+def _validate_harness_or_list_arg_type(raw: str) -> str:
+    parts = [p.strip().lower() for p in str(raw or "").split(",") if p.strip()]
+    if not parts:
+        raise argparse.ArgumentTypeError("Expected at least one harness id")
+    for p in parts:
+        if not hreg.is_valid_harness_id(p):
+            raise argparse.ArgumentTypeError(
+                f"Invalid harness id {p!r}; expected lowercase [a-z0-9][a-z0-9_-]{{0,31}}"
+            )
+    return ",".join(parts)
 
 
 def _validate_role_arg_type(raw: str) -> str:
@@ -1348,10 +1362,35 @@ def _summarize_job_status(job: dict[str, Any]) -> str:
 
 
 def render_dialogue(repo: Path, run_dir: Path) -> Path:
-    """Render DIALOGUE.md and mirror it to <repo>/.agent-loop/LATEST.md."""
+    """Render DIALOGUE.md and mirror it to <repo>/.agent-loop/LATEST.md (dirty-checked)."""
     manifest = load_manifest(run_dir)
+    current_head = perf_mod.fast_git_head_short(repo, fallback_fn=git_head_short)
+    dialogue_path = run_dir / DIALOGUE_FILE
+    latest_md_path = repo / LOOP_DIR_NAME / LATEST_MD_FILE
+    latest_run_file = repo / LOOP_DIR_NAME / LATEST_RUN_FILE
+    is_latest = True
+    if latest_run_file.exists():
+        try:
+            cur_latest = latest_run_file.read_text(encoding="utf-8", errors="replace").strip()
+            if cur_latest and cur_latest != run_dir.name:
+                is_latest = False
+        except OSError:
+            pass
+
+    jobs = [j for j in (manifest.get("jobs") or []) if isinstance(j, dict)]
+    job_status_sigs = [f"{j.get('job_id') or ''}:{_summarize_job_status(j)}" for j in jobs[-20:]]
+    extra_sig = [
+        f"latest={int(is_latest)}",
+        f"tmux={os.environ.get(TMUX_SOCKET_ENV, '').strip()}",
+        *job_status_sigs,
+    ]
+    dialogue_sig = perf_mod.compute_dialogue_inputs_sig(
+        repo, run_dir, manifest, run_dir / EVENTS_FILE, extra_sig_parts=extra_sig
+    )
+    if perf_mod.dialogue_is_clean(run_dir, dialogue_path, latest_md_path, dialogue_sig, require_latest=is_latest):
+        return dialogue_path
+
     events = load_events(run_dir)
-    current_head = git_head_short(repo)
     base_commit = manifest.get("base_commit") or current_head
 
     sessions = manifest["sessions"]
@@ -1520,19 +1559,10 @@ def render_dialogue(repo: Path, run_dir: Path) -> Path:
             lines.append("")
 
     content = "\n".join(lines).rstrip() + "\n"
-    dialogue_path = run_dir / DIALOGUE_FILE
     _atomic_write_text(dialogue_path, content)
-    latest_run_file = repo / LOOP_DIR_NAME / LATEST_RUN_FILE
-    is_latest = True
-    if latest_run_file.exists():
-        try:
-            cur_latest = latest_run_file.read_text(encoding="utf-8", errors="replace").strip()
-            if cur_latest and cur_latest != run_dir.name:
-                is_latest = False
-        except OSError:
-            pass
     if is_latest:
-        _atomic_write_text(repo / LOOP_DIR_NAME / LATEST_MD_FILE, content)
+        _atomic_write_text(latest_md_path, content)
+    perf_mod.write_dialogue_sig(run_dir, dialogue_sig, dialogue_path, latest_md_path, require_latest=is_latest)
     return dialogue_path
 
 
@@ -10310,29 +10340,51 @@ def _wait_for_wrapper_exit_with_signals(
     poll_interval: float = 0.12,
     sig_guard: _SyncSignalGuard | None = None,
 ) -> tuple[dict[str, Any] | None, int, bool]:
-    """Wait for a supervised `_run-job` wrapper while keeping SIGINT/SIGTERM guarded through stop confirmation."""
+    """Wait for a supervised `_run-job` wrapper with kqueue wakeup + SIGINT/SIGTERM stop confirmation."""
     owned_guard = _SyncSignalGuard() if sig_guard is None else None
     guard = owned_guard if owned_guard is not None else sig_guard
     assert guard is not None
     if owned_guard is not None:
         owned_guard.__enter__()
     exit_data: dict[str, Any] | None = None
+    kq_paths: list[Path] = []
+    if job_meta.get("exit_file"):
+        ep = Path(str(job_meta["exit_file"]))
+        kq_paths.append(ep.parent)
+    kq_pids: list[int] = []
+    if wrapper_proc is not None and wrapper_proc.pid > 0:
+        kq_pids.append(int(wrapper_proc.pid))
+    for k in ("wrapper_pid", "pid"):
+        pv = int(job_meta.get(k) or 0)
+        if pv > 0 and pv not in kq_pids:
+            kq_pids.append(pv)
     try:
-        while time.monotonic() < deadline:
-            if guard.signum:
-                break
-            exit_data = _is_job_exit_recorded(job_meta)
-            if exit_data is not None:
-                break
-            if wrapper_proc is not None and wrapper_proc.poll() is not None:
+        with perf_mod.KQueueWaiter() as waiter:
+            while time.monotonic() < deadline:
+                if guard.signum:
+                    break
                 exit_data = _is_job_exit_recorded(job_meta)
-                break
-            try:
-                time.sleep(poll_interval)
-            except KeyboardInterrupt:
-                if not guard.signum:
-                    guard.signum = int(signal.SIGINT)
-                break
+                if exit_data is not None:
+                    break
+                if wrapper_proc is not None and wrapper_proc.poll() is not None:
+                    exit_data = _is_job_exit_recorded(job_meta)
+                    break
+                rem = max(deadline - time.monotonic(), 0.0)
+                if rem <= 0:
+                    break
+                try:
+                    waiter.wait(
+                        min(poll_interval, rem),
+                        paths=kq_paths,
+                        pids=kq_pids,
+                        post_subscribe_ready_fn=lambda: bool(guard.signum)
+                        or (_is_job_exit_recorded(job_meta) is not None)
+                        or (wrapper_proc is not None and wrapper_proc.poll() is not None),
+                    )
+                except KeyboardInterrupt:
+                    if not guard.signum:
+                        guard.signum = int(signal.SIGINT)
+                    break
         if guard.signum:
             # Stop the entire worker group BEFORE restoring signal handlers so a second Ctrl-C never aborts cleanup!
             stop_ok, _, _ = _stop_job_worker_checked(job_meta, harness, workdir, sid)
@@ -10348,7 +10400,190 @@ def _wait_for_wrapper_exit_with_signals(
             owned_guard.__exit__(None, None, None)
 
 
+def cmd_fanout(args: argparse.Namespace) -> int:
+    """Blind-isolated parallel read-only consultation across multiple harnesses."""
+    ok_depth, depth, _next_env = check_recursion_depth(bool(getattr(args, "allow_nested", False)))
+    if not ok_depth:
+        print(
+            json.dumps(
+                {"ok": False, "reason": "max_recursion_depth", "depth": depth},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 2
+
+    if (getattr(args, "session_id", "") or "").strip():
+        raise ValueError("Multi-target fanout prohibits --session-id to enforce blind isolation")
+    if getattr(args, "pool", False):
+        raise ValueError("Multi-target fanout prohibits --pool to enforce blind isolation")
+
+    repo = Path(args.repo).resolve()
+    run_dir = resolve_run_dir(repo, args.run_id)
+    workdir = Path(args.workdir).resolve() if getattr(args, "workdir", "") else repo
+    if not workdir.exists():
+        raise FileNotFoundError(f"Workdir not found: {workdir}")
+
+    prompt_text = read_prompt_or_body(args.prompt, args.prompt_file)
+    if not prompt_text.strip():
+        print(json.dumps({"ok": False, "error": "empty prompt"}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+    raw_targets = [t.strip().lower() for t in str(args.to or "").split(",") if t.strip()]
+    targets = list(dict.fromkeys(raw_targets))
+    if not targets:
+        raise ValueError("fanout requires at least one target harness in --to")
+
+    trust_repo = bool(getattr(args, "trust_repo", False))
+    req_transport = (getattr(args, "transport", "") or "auto").strip().lower()
+    allow_coop_ro = bool(getattr(args, "allow_cooperative_readonly", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    timeout_sec = max(int(getattr(args, "timeout", 300) or 300), 1)
+    concurrency = max(int(getattr(args, "concurrency", 6) or 6), 1)
+    compact = bool(getattr(args, "compact", False))
+    use_tmux_arg = getattr(args, "tmux", None)
+
+    # Validate every target upfront before spawning any subprocess
+    for t_id in targets:
+        hreg.resolve_harness_spec(t_id, repo=repo, trust_repo=trust_repo)
+
+    loopctl_py = str(Path(__file__).resolve())
+    prompt_file_arg = str(Path(args.prompt_file).resolve()) if (getattr(args, "prompt_file", "") or "").strip() else ""
+
+    def _run_one(target: str) -> dict[str, Any]:
+        t0 = time.monotonic()
+        cmd = [
+            sys.executable,
+            loopctl_py,
+            "consult",
+            "--repo",
+            str(repo),
+            "--run-id",
+            run_dir.name,
+            "--workdir",
+            str(workdir),
+            "--from",
+            str(args.from_role),
+            "--to",
+            target,
+            "--transport",
+            req_transport,
+            "--timeout",
+            str(timeout_sec),
+            "--json",
+        ]
+        if use_tmux_arg is True:
+            cmd.append("--tmux")
+        else:
+            cmd.append("--no-tmux")
+        if prompt_file_arg:
+            cmd.extend(["--prompt-file", prompt_file_arg])
+        else:
+            cmd.extend(["--prompt", prompt_text])
+        if trust_repo:
+            cmd.append("--trust-repo")
+        if allow_coop_ro:
+            cmd.append("--allow-cooperative-readonly")
+        if getattr(args, "allow_nested", False):
+            cmd.append("--allow-nested")
+        if getattr(args, "summary", ""):
+            cmd.extend(["--summary", str(args.summary)])
+        if getattr(args, "reasoning_effort", ""):
+            cmd.extend(["--reasoning-effort", str(args.reasoning_effort)])
+        if getattr(args, "model", None):
+            cmd.extend(["--model", str(args.model)])
+        if dry_run:
+            cmd.append("--dry-run")
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec + 30,
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
+            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            parsed: dict[str, Any] = {}
+            for raw_s in (proc.stdout, proc.stderr):
+                s = (raw_s or "").strip()
+                if s.startswith("{"):
+                    try:
+                        obj = json.loads(s)
+                        if isinstance(obj, dict):
+                            parsed = obj
+                            break
+                    except json.JSONDecodeError:
+                        pass
+            ok = proc.returncode == 0 and bool(parsed.get("ok", True))
+            res: dict[str, Any] = {
+                "ok": ok,
+                "to": target,
+                "returncode": proc.returncode,
+                "elapsed_ms": elapsed_ms,
+                "dry_run": dry_run,
+                "job_id": parsed.get("job_id", ""),
+                "transport": parsed.get("transport", req_transport),
+                "readonly_enforcement": parsed.get("readonly_enforcement", ""),
+                "session_id": parsed.get("session_id", ""),
+                "reply": parsed.get("reply", ""),
+            }
+            if dry_run and parsed.get("argv"):
+                res["argv"] = parsed["argv"]
+            if not ok:
+                res["error"] = str(
+                    parsed.get("error")
+                    or parsed.get("stderr")
+                    or (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+                )[:500]
+            return res
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False,
+                "to": target,
+                "returncode": 124,
+                "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                "error": f"fanout target timed out after {timeout_sec}s",
+            }
+
+    fanout_res = perf_mod.run_parallel_fanout(targets, _run_one, max_concurrency=concurrency)
+    fanout_res["from"] = args.from_role
+    fanout_res["dry_run"] = dry_run
+    fanout_res["blind_isolated"] = True
+    fanout_res["dialogue_md"] = str(run_dir / DIALOGUE_FILE)
+
+    if getattr(args, "json", False) or compact:
+        if compact:
+            compact_out = {
+                "ok": fanout_res["ok"],
+                "compact": True,
+                "blind_isolated": True,
+                "wall_ms": fanout_res["wall_ms"],
+                "speedup": fanout_res["parallel_speedup"],
+                "results": [
+                    {
+                        "to": r.get("to", ""),
+                        "ok": bool(r.get("ok")),
+                        "ms": r.get("elapsed_ms", 0),
+                        "tr": r.get("transport", ""),
+                        "ro": r.get("readonly_enforcement", ""),
+                        "reply": str(r.get("reply") or r.get("error") or "")[:240],
+                    }
+                    for r in fanout_res["results"]
+                ],
+            }
+            print(json.dumps(compact_out, ensure_ascii=False, separators=(",", ":")))
+        else:
+            print(json.dumps(fanout_res, ensure_ascii=False, indent=2))
+    else:
+        print(perf_mod.render_fanout_comparison_markdown(fanout_res, compact=compact).rstrip())
+    return 0 if fanout_res["ok"] else 1
+
+
 def cmd_consult(args: argparse.Namespace) -> int:
+    if "," in str(getattr(args, "to", "") or ""):
+        return cmd_fanout(args)
     ok_depth, depth, next_env = check_recursion_depth(args.allow_nested)
     if not ok_depth:
         print(
@@ -10374,10 +10609,20 @@ def cmd_consult(args: argparse.Namespace) -> int:
         return 1
 
     req_transport = (getattr(args, "transport", "") or "").strip().lower()
+    use_pool = bool(getattr(args, "pool", False))
     trust_repo = bool(getattr(args, "trust_repo", False))
     allow_coop_ro = bool(getattr(args, "allow_cooperative_readonly", False))
     to_harness_id = str(args.to or "").strip().lower()
     to_spec = hreg.resolve_harness_spec(to_harness_id, repo=repo, trust_repo=trust_repo)
+    if use_pool:
+        if not (args.session_id or "").strip():
+            raise ValueError("--pool requires an explicit non-empty --session-id (blind calls never share pooled workers)")
+        if "acp" not in to_spec.transports:
+            raise ValueError(f"--pool requires ACP transport, which harness {to_spec.id!r} does not support")
+        if req_transport in ("", "auto"):
+            req_transport = "acp"
+        elif req_transport != "acp":
+            raise ValueError(f"--pool requires --transport acp (got {req_transport!r})")
     eff_transport, transport_fb = hadapt.validate_harness_options(
         to_spec,
         mode="consult",
@@ -10498,10 +10743,73 @@ def cmd_consult(args: argparse.Namespace) -> int:
             "provider": provider_summary,
             "reasoning_effort": reasoning_effort,
             "session_id": sid,
+            "pooled": use_pool,
             "argv": argv,
             "dialogue_md": str(run_dir / DIALOGUE_FILE),
         }
         print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    # Opt-in warm ACP worker pool via `loopd` (strictly requires explicit --session-id, never for blind calls)
+    if use_pool:
+        _cleanup_consult_prelaunch_artifacts()
+        append_event(
+            repo,
+            run_dir,
+            role=args.from_role,
+            event="cross_consult",
+            summary=args.summary or f"{args.from_role} 向 {args.to} 发起只读评审/咨询 (ACP Pool)",
+            body=prompt_text,
+            extra={"target": args.to, "model": display_model, "workdir": str(workdir), "job_id": job_id, "pooled": True},
+        )
+        loopd_mod.start_daemon_background()
+        pool_resp = loopd_mod.query_daemon(
+            "acp_pool_turn",
+            {
+                "repo": str(repo),
+                "workdir": str(workdir),
+                "harness": args.to,
+                "session_id": sid,
+                "prompt": prompt_text,
+                "readonly": True,
+                "model": cli_model,
+                "reasoning_effort": reasoning_effort,
+                "timeout": int(args.timeout),
+                "trust_repo": trust_repo,
+                "allow_cooperative_readonly": allow_coop_ro,
+            },
+            timeout=float(args.timeout) + 15.0,
+        )
+        if not pool_resp or not pool_resp.get("ok"):
+            err_p = (pool_resp or {}).get("error") or "loopd acp_pool_turn failed"
+            print(json.dumps({"ok": False, "job_id": job_id, "pooled": True, "error": err_p}, ensure_ascii=False, indent=2))
+            return 1
+        reply_p = str(pool_resp.get("reply") or "")
+        final_sid_p = str(pool_resp.get("session_id") or sid)
+        append_event(
+            repo,
+            run_dir,
+            role=args.to,
+            event="cross_feedback",
+            summary=f"{args.to} 返回只读评审意见（ACP Pool, reused={pool_resp.get('pool_reused')}）",
+            body=reply_p,
+            extra={"target": args.from_role, "session_id": final_sid_p, "job_id": job_id, "pooled": True},
+        )
+        out_p = {
+            "ok": True,
+            "job_id": job_id,
+            "from": args.from_role,
+            "to": args.to,
+            "transport": "acp",
+            "readonly_enforcement": pool_resp.get("enforcement_mode", ro_enforcement),
+            "pooled": True,
+            "pool_reused": bool(pool_resp.get("pool_reused")),
+            "workdir": str(workdir),
+            "session_id": final_sid_p,
+            "reply": reply_p,
+            "dialogue_md": str(run_dir / DIALOGUE_FILE),
+        }
+        print(json.dumps(out_p, ensure_ascii=False, indent=2) if args.json else reply_p)
         return 0
 
     # Invariant (#4): determine write-session provenance BEFORE launch so early exits (SIGINT/TIMEOUT/error)
@@ -10992,6 +11300,8 @@ def cmd_consult(args: argparse.Namespace) -> int:
         "job_id": job_id,
         "from": args.from_role,
         "to": args.to,
+        "transport": eff_transport,
+        "readonly_enforcement": ro_enforcement,
         "workdir": str(workdir),
         "model": display_model,
         "provider": provider_summary,
@@ -15677,6 +15987,14 @@ def cmd_view(args: argparse.Namespace) -> int:
         run_dir = resolve_run_dir(repo, args.run_id)
         manifest = load_manifest(run_dir)
 
+    if (getattr(args, "compact", False) or (getattr(args, "since", "") or "").strip()) and not job_id and args.target in ("all", "dialogue"):
+        with _manifest_lock(run_dir, readonly=True):
+            events = load_events(run_dir)
+        since_idx = perf_mod.parse_since_cursor(getattr(args, "since", ""))
+        out_ev = perf_mod.format_compact_events(events, since_cursor=since_idx, limit=args.last)
+        print(json.dumps(out_ev, ensure_ascii=False, separators=(",", ":")))
+        return 0
+
     if job_id:
         job = _find_job_in_manifest(manifest, job_id)
         if not job:
@@ -15735,7 +16053,7 @@ def cmd_view(args: argparse.Namespace) -> int:
             roster_parts.append(f"track:{t_name}={t_spec['harness']}{':' + t_spec['model'] if t_spec.get('model') else ''}")
 
     print(f"=== Run 概览 · {manifest.get('run_id')} ({manifest.get('slug')}) ===")
-    print(f"阶段: {manifest.get('phase')} | 结论: {manifest.get('verdict')} | 轮次: {manifest.get('round', 0)} | Git: {manifest.get('base_commit')} -> {git_head_short(repo)}")
+    print(f"阶段: {manifest.get('phase')} | 结论: {manifest.get('verdict')} | 轮次: {manifest.get('round', 0)} | Git: {manifest.get('base_commit')} -> {perf_mod.fast_git_head_short(repo, fallback_fn=git_head_short)}")
     print(f"分工: {' · '.join(roster_parts)}")
     print("\n=== 终端直达命令 ===")
     if cmds.get("tmux", {}).get("attach"):
@@ -16562,7 +16880,12 @@ class _WatchTarget:
         self.last_git_check_mono = 0.0
         self.last_size = -1
         self.last_event_ts = ""
-        self.last_git_sig = (git_head_short(workdir), tuple(git_status_short(workdir)))
+        self.last_git_sig = (perf_mod.fast_git_head_short(workdir, fallback_fn=git_head_short), tuple(git_status_short(workdir)))
+        self._stdout_cursor: perf_mod.IncrementalFileCursor | None = (
+            perf_mod.IncrementalFileCursor(Path(str(job_meta["stdout_jsonl"])))
+            if (job_meta and job_meta.get("stdout_jsonl"))
+            else None
+        )
         self.terminal: dict[str, Any] | None = None
 
     def _clamped_wait(self, requested: float) -> float:
@@ -16666,13 +16989,23 @@ class _WatchTarget:
             return None
         bounded = self._clamped_wait(max_wait)
         deadline = time.monotonic() + bounded
-        while True:
-            ex = _is_job_exit_recorded(self.job_meta)
-            if ex is not None:
-                return ex
-            if time.monotonic() >= deadline:
-                return None
-            time.sleep(0.05)
+        ex_p = Path(str(self.job_meta["exit_file"]))
+        watch_paths = [ex_p.parent]
+        watch_pids = [p for p in (int(self.job_meta.get("wrapper_pid") or 0), self.tracked_pid) if p > 0]
+        with perf_mod.KQueueWaiter() as waiter:
+            while True:
+                ex = _is_job_exit_recorded(self.job_meta)
+                if ex is not None:
+                    return ex
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return None
+                waiter.wait(
+                    min(rem, 0.25),
+                    paths=watch_paths,
+                    pids=watch_pids,
+                    post_subscribe_ready_fn=lambda: _is_job_exit_recorded(self.job_meta) is not None,
+                )
 
     def _terminal_from_exit_file(
         self,
@@ -16683,6 +17016,16 @@ class _WatchTarget:
     ) -> dict[str, Any]:
         rc = int(ex.get("exit_code", 1))
         clean_ok = _exit_data_is_clean_completed(ex)
+        pre_msg: dict[str, Any] | None = None
+        if clean_ok and not already_settled and ex.get("group_stopped") is True:
+            # Fast path: supervised wrapper flushes stdout_jsonl & reply_file BEFORE atomically replacing
+            # exit_file. If the completion message is already cleanly present, skip the blind settle sleep!
+            p_sid, p_lp, p_msg = self._extract_job_completion_msg(log_path)
+            if p_msg is not None:
+                self.sid = p_sid
+                log_path = p_lp
+                pre_msg = p_msg
+                already_settled = True
         if self.settle_sec > 0 and clean_ok and not already_settled:
             wait_s = self._clamped_wait(min(self.settle_sec, 0.5))
             if wait_s > 0:
@@ -16695,7 +17038,10 @@ class _WatchTarget:
             if ref_path:
                 log_path = ref_path
         if clean_ok:
-            self.sid, log_path, final_msg = self._extract_job_completion_msg(log_path)
+            if pre_msg is not None:
+                final_msg = pre_msg
+            else:
+                self.sid, log_path, final_msg = self._extract_job_completion_msg(log_path)
             self.terminal = {
                 "reason": "COMPLETED",
                 "exit_code": 0,
@@ -17298,7 +17644,7 @@ class _WatchTarget:
             activity_detected = True
         if now_mono - self.last_git_check_mono >= 1.0:
             self.last_git_check_mono = now_mono
-            cur_git_sig = (git_head_short(self.workdir), tuple(git_status_short(self.workdir)))
+            cur_git_sig = (perf_mod.fast_git_head_short(self.workdir, fallback_fn=git_head_short), tuple(git_status_short(self.workdir)))
             if cur_git_sig != self.last_git_sig:
                 self.last_git_sig = cur_git_sig
                 activity_detected = True
@@ -17671,6 +18017,47 @@ def _apply_authoritative_watch_terminal(
     return out
 
 
+def _collect_watch_kqueue_targets(
+    trackers: list[_WatchTarget],
+    run_dir: Path | None,
+) -> tuple[list[Path], list[int]]:
+    """Gather directories/files and PIDs for instant kqueue wakeup in cmd_watch."""
+    paths: list[Path] = []
+    seen_p: set[str] = set()
+    pids: list[int] = []
+    seen_pid: set[int] = set()
+
+    def _add_path(p: Path | None) -> None:
+        if p is None:
+            return
+        s = str(p)
+        if s not in seen_p and p.exists():
+            seen_p.add(s)
+            paths.append(p)
+
+    def _add_pid(v: int) -> None:
+        if v > 0 and v not in seen_pid:
+            seen_pid.add(v)
+            pids.append(v)
+
+    if run_dir is not None:
+        _add_path(run_dir / MANIFEST_FILE)
+        _add_path(run_dir / JOBS_DIR)
+    for tr in trackers:
+        jm = tr.job_meta or {}
+        if jm.get("exit_file"):
+            ep = Path(str(jm["exit_file"]))
+            _add_path(ep.parent)
+            _add_path(ep)
+        if jm.get("stdout_jsonl"):
+            _add_path(Path(str(jm["stdout_jsonl"])))
+        if jm.get("pid_file"):
+            _add_path(Path(str(jm["pid_file"])))
+        _add_pid(int(tr.tracked_pid or 0))
+        _add_pid(int(jm.get("wrapper_pid") or 0))
+    return paths, pids
+
+
 def cmd_watch(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     run_dir, manifest = _try_load_run(repo, args.run_id)
@@ -17721,111 +18108,122 @@ def cmd_watch(args: argparse.Namespace) -> int:
         wave_failover_history: list[dict[str, Any]] = []
         wave_failover_exhausted = False
 
-        while True:
-            all_done = True
-            for idx_t, tr in enumerate(list(trackers)):
-                if tr.job_id in results_by_id:
-                    continue
-                res = tr.poll_once()
-                if res is None:
-                    all_done = False
-                    continue
-
-                elapsed_j = round(time.monotonic() - tr.start_mono, 2)
-                commits_j = _repo_commits(tr.workdir)
-                if res["reason"] != "COMPLETED" and getattr(args, "auto_failover", False):
-                    next_tr, is_exh = _attempt_watch_failover(
-                        repo=repo,
-                        run_dir=run_dir,
-                        tracker=tr,
-                        res=res,
-                        commits_since_base=commits_j,
-                        args=args,
-                        failover_history=wave_failover_history,
-                    )
-                    if next_tr is not None:
-                        trackers[idx_t] = next_tr
+        with perf_mod.KQueueWaiter() as kq_waiter:
+            while True:
+                all_done = True
+                for idx_t, tr in enumerate(list(trackers)):
+                    if tr.job_id in results_by_id:
+                        continue
+                    res = tr.poll_once()
+                    if res is None:
                         all_done = False
                         continue
-                    if is_exh:
-                        wave_failover_exhausted = True
 
-                upd_wave = _update_job_terminal_state(
-                    repo,
-                    run_dir,
-                    tr.job_id,
-                    reason=res["reason"],
-                    sid=res["sid"],
-                    log_path=res["log_path"],
-                    exit_code=res.get("proc_exit_code"),
-                    last_msg=res.get("last_msg"),
-                    keep_runtime=bool(
-                        res["reason"] == "BLOCKED_OR_FAILED"
-                        and (
-                            (res.get("diagnostic") or {}).get("agent_entry", {}).get("state") == "blocked"
-                            or (res.get("diagnostic") or {}).get("reason") == "unverified_claude_bg_launch_identity"
+                    elapsed_j = round(time.monotonic() - tr.start_mono, 2)
+                    commits_j = _repo_commits(tr.workdir)
+                    if res["reason"] != "COMPLETED" and getattr(args, "auto_failover", False):
+                        next_tr, is_exh = _attempt_watch_failover(
+                            repo=repo,
+                            run_dir=run_dir,
+                            tracker=tr,
+                            res=res,
+                            commits_since_base=commits_j,
+                            args=args,
+                            failover_history=wave_failover_history,
                         )
-                    ),
-                )
-                if res["reason"] == "COMPLETED" and not upd_wave.get("finalized", True):
-                    # Invariant (#3): cmux job could not yet confirm idle/claim release; retry while time remains
-                    # or leave for TIMEOUT handling (NEVER falsely emit COMPLETED while writer lock is still held!).
-                    tr.terminal = None
-                    if time.monotonic() < overall_deadline:
-                        all_done = False
-                    continue
-                res = _apply_authoritative_watch_terminal(
-                    res, upd_wave, repo=repo, manifest=(load_manifest(run_dir) if run_dir else manifest)
-                )
-                synced_j = False
-                is_consult_j = bool(
-                    ((tr.job_meta or {}).get("mode") == "consult") or str(tr.job_id or "").startswith("consult-")
-                )
-                if args.sync_ledger and not is_consult_j and res["reason"] == "COMPLETED" and run_dir is not None:
-                    synced_j = _sync_watch_delivery(
+                        if next_tr is not None:
+                            trackers[idx_t] = next_tr
+                            all_done = False
+                            continue
+                        if is_exh:
+                            wave_failover_exhausted = True
+
+                    upd_wave = _update_job_terminal_state(
                         repo,
                         run_dir,
-                        tr.harness,
+                        tr.job_id,
+                        reason=res["reason"],
                         sid=res["sid"],
-                        model=tr.model,
                         log_path=res["log_path"],
-                        last_msg=res["last_msg"],
-                        commits_since_base=commits_j,
-                        workdir=tr.workdir,
-                        job_id=tr.job_id,
+                        exit_code=res.get("proc_exit_code"),
+                        last_msg=res.get("last_msg"),
+                        keep_runtime=bool(
+                            res["reason"] == "BLOCKED_OR_FAILED"
+                            and (
+                                (res.get("diagnostic") or {}).get("agent_entry", {}).get("state") == "blocked"
+                                or (res.get("diagnostic") or {}).get("reason") == "unverified_claude_bg_launch_identity"
+                            )
+                        ),
                     )
-                    if not synced_j and tr.job_id:
-                        cur_jw_after = _find_job_in_manifest(load_manifest(run_dir), tr.job_id)
-                        if cur_jw_after is not None:
-                            st_w_after = str(cur_jw_after.get("status") or "").upper()
-                            if st_w_after and st_w_after != "COMPLETED":
-                                res = _apply_authoritative_watch_terminal(res, {"finalized": True, "effective_reason": st_w_after})
-                results_by_id[tr.job_id] = {
-                    "job_id": tr.job_id,
-                    "harness": tr.harness,
-                    "workdir": str(tr.workdir),
-                    "reason": res["reason"],
-                    "exit_code": res["exit_code"],
-                    "session_id": res["sid"],
-                    "elapsed_sec": elapsed_j,
-                    "synced_to_ledger": synced_j,
-                    "commits_since_base": commits_j,
-                    "last_assistant_message": pf.redact_secrets_in_obj(res["last_msg"]),
-                    "diagnostic": pf.redact_secrets_in_obj(res["diagnostic"]),
-                }
-                print(
-                    f"[wave-watch] {tr.job_id} ({tr.harness}) -> {res['reason']} ({elapsed_j}s)",
-                    file=sys.stderr,
-                )
-                if getattr(args, "fail_fast", False) and res["reason"] != "COMPLETED":
-                    all_done = True
-                    break
+                    if res["reason"] == "COMPLETED" and not upd_wave.get("finalized", True):
+                        # Invariant (#3): cmux job could not yet confirm idle/claim release; retry while time remains
+                        # or leave for TIMEOUT handling (NEVER falsely emit COMPLETED while writer lock is still held!).
+                        tr.terminal = None
+                        if time.monotonic() < overall_deadline:
+                            all_done = False
+                        continue
+                    res = _apply_authoritative_watch_terminal(
+                        res, upd_wave, repo=repo, manifest=(load_manifest(run_dir) if run_dir else manifest)
+                    )
+                    synced_j = False
+                    is_consult_j = bool(
+                        ((tr.job_meta or {}).get("mode") == "consult") or str(tr.job_id or "").startswith("consult-")
+                    )
+                    if args.sync_ledger and not is_consult_j and res["reason"] == "COMPLETED" and run_dir is not None:
+                        synced_j = _sync_watch_delivery(
+                            repo,
+                            run_dir,
+                            tr.harness,
+                            sid=res["sid"],
+                            model=tr.model,
+                            log_path=res["log_path"],
+                            last_msg=res["last_msg"],
+                            commits_since_base=commits_j,
+                            workdir=tr.workdir,
+                            job_id=tr.job_id,
+                        )
+                        if not synced_j and tr.job_id:
+                            cur_jw_after = _find_job_in_manifest(load_manifest(run_dir), tr.job_id)
+                            if cur_jw_after is not None:
+                                st_w_after = str(cur_jw_after.get("status") or "").upper()
+                                if st_w_after and st_w_after != "COMPLETED":
+                                    res = _apply_authoritative_watch_terminal(res, {"finalized": True, "effective_reason": st_w_after})
+                    results_by_id[tr.job_id] = {
+                        "job_id": tr.job_id,
+                        "harness": tr.harness,
+                        "workdir": str(tr.workdir),
+                        "reason": res["reason"],
+                        "exit_code": res["exit_code"],
+                        "session_id": res["sid"],
+                        "elapsed_sec": elapsed_j,
+                        "synced_to_ledger": synced_j,
+                        "commits_since_base": commits_j,
+                        "last_assistant_message": pf.redact_secrets_in_obj(res["last_msg"]),
+                        "diagnostic": pf.redact_secrets_in_obj(res["diagnostic"]),
+                    }
+                    print(
+                        f"[wave-watch] {tr.job_id} ({tr.harness}) -> {res['reason']} ({elapsed_j}s)",
+                        file=sys.stderr,
+                    )
+                    if getattr(args, "fail_fast", False) and res["reason"] != "COMPLETED":
+                        all_done = True
+                        break
 
-            if all_done or len(results_by_id) >= len(trackers):
-                break
-            if time.monotonic() >= overall_deadline:
-                break
-            time.sleep(poll_interval)
+                if all_done or len(results_by_id) >= len(trackers):
+                    break
+                rem_w = overall_deadline - time.monotonic()
+                if rem_w <= 0:
+                    break
+                active_trs = [t for t in trackers if t.job_id not in results_by_id]
+                kq_paths, kq_pids = _collect_watch_kqueue_targets(active_trs, run_dir)
+                kq_waiter.wait(
+                    min(poll_interval, rem_w),
+                    paths=kq_paths,
+                    pids=kq_pids,
+                    post_subscribe_ready_fn=lambda: any(
+                        t.job_meta and _is_job_exit_recorded(t.job_meta) is not None for t in active_trs
+                    ),
+                )
 
         for tr in trackers:
             if tr.job_id not in results_by_id:
@@ -17981,162 +18379,173 @@ def cmd_watch(args: argparse.Namespace) -> int:
     failover_exhausted = False
     single_start_mono = tracker.start_mono
 
-    while True:
-        res = tracker.poll_once()
-        if res is not None:
-            commits_since_base = _repo_commits(workdir)
-            if res["reason"] != "COMPLETED" and getattr(args, "auto_failover", False):
-                next_tracker, is_exh = _attempt_watch_failover(
+    with perf_mod.KQueueWaiter() as kq_single:
+        while True:
+            res = tracker.poll_once()
+            if res is not None:
+                commits_since_base = _repo_commits(workdir)
+                if res["reason"] != "COMPLETED" and getattr(args, "auto_failover", False):
+                    next_tracker, is_exh = _attempt_watch_failover(
+                        repo=repo,
+                        run_dir=run_dir,
+                        tracker=tracker,
+                        res=res,
+                        commits_since_base=commits_since_base,
+                        args=args,
+                        failover_history=failover_history,
+                    )
+                    if next_tracker is not None:
+                        tracker = next_tracker
+                        latest_job = tracker.job_meta
+                        workdir = tracker.workdir
+                        continue
+                    if is_exh:
+                        failover_exhausted = True
+
+                if latest_job and latest_job.get("job_id"):
+                    upd_single = _update_job_terminal_state(
+                        repo,
+                        run_dir,
+                        str(latest_job["job_id"]),
+                        reason=res["reason"],
+                        sid=res["sid"],
+                        log_path=res["log_path"],
+                        exit_code=res.get("proc_exit_code"),
+                        last_msg=res.get("last_msg"),
+                        keep_runtime=bool(
+                            res["reason"] == "BLOCKED_OR_FAILED"
+                            and (
+                                (res.get("diagnostic") or {}).get("agent_entry", {}).get("state") == "blocked"
+                                or (res.get("diagnostic") or {}).get("reason") == "unverified_claude_bg_launch_identity"
+                            )
+                        ),
+                    )
+                    if res["reason"] == "COMPLETED" and not upd_single.get("finalized", True):
+                        # Invariant (#3): cmux job could not yet confirm idle/claim release; retry while time remains
+                        # or exit TIMEOUT with job in `COMPLETING` (NEVER return COMPLETED while holding writer lock!).
+                        if time.monotonic() < overall_deadline:
+                            tracker.terminal = None
+                            time.sleep(min(poll_interval, max(0.05, overall_deadline - time.monotonic())))
+                            continue
+                        res = dict(res)
+                        res["reason"] = "TIMEOUT"
+                        res["exit_code"] = 124
+                        res["diagnostic"] = {
+                            "detail": (
+                                "cmux completion could not confirm session idle/claim release "
+                                f"(worker_liveness={upd_single.get('worker_liveness')})"
+                            )
+                        }
+                    else:
+                        res = _apply_authoritative_watch_terminal(
+                            res, upd_single, repo=repo, manifest=(load_manifest(run_dir) if run_dir else manifest)
+                        )
+                model = (
+                    str(latest_job.get("model") or "")
+                    if latest_job
+                    else ""
+                ) or (
+                    str(manifest.get("sessions", {}).get(harness, {}).get("model") or "")
+                    or str((manifest.get("roster") or {}).get("executor", {}).get("model") or "")
+                    if manifest else ""
+                )
+                synced = False
+                is_consult_single = bool(
+                    ((latest_job or {}).get("mode") == "consult") or str(tracker.job_id or "").startswith("consult-")
+                )
+                if args.sync_ledger and not is_consult_single and res["reason"] == "COMPLETED" and run_dir is not None:
+                    synced = _sync_watch_delivery(
+                        repo,
+                        run_dir,
+                        harness,
+                        sid=res["sid"],
+                        model=model,
+                        log_path=res["log_path"],
+                        last_msg=res["last_msg"],
+                        commits_since_base=commits_since_base,
+                        workdir=workdir,
+                        job_id=tracker.job_id,
+                    )
+                    if not synced and tracker.job_id:
+                        cur_j_after = _find_job_in_manifest(load_manifest(run_dir), tracker.job_id)
+                        if cur_j_after is not None:
+                            st_after = str(cur_j_after.get("status") or "").upper()
+                            if st_after and st_after != "COMPLETED":
+                                res = _apply_authoritative_watch_terminal(res, {"finalized": True, "effective_reason": st_after})
+                cp_file = str((latest_job or {}).get("checkpoint_file") or "")
+                if not cp_file and failover_history:
+                    cp_file = str(failover_history[-1].get("checkpoint_md") or "")
+                return _emit_watch_result(
+                    reason=res["reason"],
+                    exit_code=res["exit_code"],
+                    harness=harness,
                     repo=repo,
                     run_dir=run_dir,
-                    tracker=tracker,
-                    res=res,
+                    manifest=manifest,
+                    sid=res["sid"],
+                    elapsed_sec=time.monotonic() - single_start_mono,
+                    synced=synced,
                     commits_since_base=commits_since_base,
-                    args=args,
-                    failover_history=failover_history,
-                )
-                if next_tracker is not None:
-                    tracker = next_tracker
-                    latest_job = tracker.job_meta
-                    workdir = tracker.workdir
-                    continue
-                if is_exh:
-                    failover_exhausted = True
-
-            if latest_job and latest_job.get("job_id"):
-                upd_single = _update_job_terminal_state(
-                    repo,
-                    run_dir,
-                    str(latest_job["job_id"]),
-                    reason=res["reason"],
-                    sid=res["sid"],
-                    log_path=res["log_path"],
-                    exit_code=res.get("proc_exit_code"),
-                    last_msg=res.get("last_msg"),
-                    keep_runtime=bool(
-                        res["reason"] == "BLOCKED_OR_FAILED"
-                        and (
-                            (res.get("diagnostic") or {}).get("agent_entry", {}).get("state") == "blocked"
-                            or (res.get("diagnostic") or {}).get("reason") == "unverified_claude_bg_launch_identity"
-                        )
-                    ),
-                )
-                if res["reason"] == "COMPLETED" and not upd_single.get("finalized", True):
-                    # Invariant (#3): cmux job could not yet confirm idle/claim release; retry while time remains
-                    # or exit TIMEOUT with job in `COMPLETING` (NEVER return COMPLETED while holding writer lock!).
-                    if time.monotonic() < overall_deadline:
-                        tracker.terminal = None
-                        time.sleep(min(poll_interval, max(0.05, overall_deadline - time.monotonic())))
-                        continue
-                    res = dict(res)
-                    res["reason"] = "TIMEOUT"
-                    res["exit_code"] = 124
-                    res["diagnostic"] = {
-                        "detail": (
-                            "cmux completion could not confirm session idle/claim release "
-                            f"(worker_liveness={upd_single.get('worker_liveness')})"
-                        )
-                    }
-                else:
-                    res = _apply_authoritative_watch_terminal(
-                        res, upd_single, repo=repo, manifest=(load_manifest(run_dir) if run_dir else manifest)
-                    )
-            model = (
-                str(latest_job.get("model") or "")
-                if latest_job
-                else ""
-            ) or (
-                str(manifest.get("sessions", {}).get(harness, {}).get("model") or "")
-                or str((manifest.get("roster") or {}).get("executor", {}).get("model") or "")
-                if manifest else ""
-            )
-            synced = False
-            is_consult_single = bool(
-                ((latest_job or {}).get("mode") == "consult") or str(tracker.job_id or "").startswith("consult-")
-            )
-            if args.sync_ledger and not is_consult_single and res["reason"] == "COMPLETED" and run_dir is not None:
-                synced = _sync_watch_delivery(
-                    repo,
-                    run_dir,
-                    harness,
-                    sid=res["sid"],
-                    model=model,
-                    log_path=res["log_path"],
                     last_msg=res["last_msg"],
+                    diagnostic=res["diagnostic"],
+                    as_json=bool(args.json),
+                    workdir=workdir,
+                    job_id=tracker.job_id,
+                    failover_history=failover_history,
+                    failover_exhausted=failover_exhausted,
+                    checkpoint_file=cp_file,
+                )
+
+            if time.monotonic() >= overall_deadline:
+                commits_since_base = _repo_commits(workdir)
+                to_res: dict[str, Any] = {
+                    "reason": "TIMEOUT",
+                    "exit_code": 124,
+                    "diagnostic": {
+                        "pid": tracker.tracked_pid,
+                        "pid_alive": is_pid_alive(tracker.tracked_pid) if tracker.tracked_pid else False,
+                        "last_event_ts": tracker.last_event_ts,
+                    },
+                }
+                if latest_job and latest_job.get("job_id"):
+                    upd_to_s = _update_job_terminal_state(
+                        repo,
+                        run_dir,
+                        str(latest_job["job_id"]),
+                        reason="TIMEOUT",
+                        sid=tracker.sid,
+                        log_path=None,
+                        keep_runtime=True,
+                    )
+                    to_res = _apply_authoritative_watch_terminal(to_res, upd_to_s)
+                return _emit_watch_result(
+                    reason=to_res["reason"],
+                    exit_code=to_res["exit_code"],
+                    harness=harness,
+                    repo=repo,
+                    run_dir=run_dir,
+                    manifest=manifest,
+                    sid=tracker.sid,
+                    elapsed_sec=time.monotonic() - tracker.start_mono,
+                    synced=False,
                     commits_since_base=commits_since_base,
+                    last_msg=None,
+                    diagnostic=to_res.get("diagnostic"),
+                    as_json=bool(args.json),
                     workdir=workdir,
                     job_id=tracker.job_id,
                 )
-                if not synced and tracker.job_id:
-                    cur_j_after = _find_job_in_manifest(load_manifest(run_dir), tracker.job_id)
-                    if cur_j_after is not None:
-                        st_after = str(cur_j_after.get("status") or "").upper()
-                        if st_after and st_after != "COMPLETED":
-                            res = _apply_authoritative_watch_terminal(res, {"finalized": True, "effective_reason": st_after})
-            cp_file = str((latest_job or {}).get("checkpoint_file") or "")
-            if not cp_file and failover_history:
-                cp_file = str(failover_history[-1].get("checkpoint_md") or "")
-            return _emit_watch_result(
-                reason=res["reason"],
-                exit_code=res["exit_code"],
-                harness=harness,
-                repo=repo,
-                run_dir=run_dir,
-                manifest=manifest,
-                sid=res["sid"],
-                elapsed_sec=time.monotonic() - single_start_mono,
-                synced=synced,
-                commits_since_base=commits_since_base,
-                last_msg=res["last_msg"],
-                diagnostic=res["diagnostic"],
-                as_json=bool(args.json),
-                workdir=workdir,
-                job_id=tracker.job_id,
-                failover_history=failover_history,
-                failover_exhausted=failover_exhausted,
-                checkpoint_file=cp_file,
-            )
-
-        if time.monotonic() >= overall_deadline:
-            commits_since_base = _repo_commits(workdir)
-            to_res: dict[str, Any] = {
-                "reason": "TIMEOUT",
-                "exit_code": 124,
-                "diagnostic": {
-                    "pid": tracker.tracked_pid,
-                    "pid_alive": is_pid_alive(tracker.tracked_pid) if tracker.tracked_pid else False,
-                    "last_event_ts": tracker.last_event_ts,
-                },
-            }
-            if latest_job and latest_job.get("job_id"):
-                upd_to_s = _update_job_terminal_state(
-                    repo,
-                    run_dir,
-                    str(latest_job["job_id"]),
-                    reason="TIMEOUT",
-                    sid=tracker.sid,
-                    log_path=None,
-                    keep_runtime=True,
+            rem_s = max(overall_deadline - time.monotonic(), 0.0)
+            if rem_s > 0:
+                kq_p, kq_id = _collect_watch_kqueue_targets([tracker], run_dir)
+                kq_single.wait(
+                    min(poll_interval, rem_s),
+                    paths=kq_p,
+                    pids=kq_id,
+                    post_subscribe_ready_fn=lambda: bool(
+                        tracker.job_meta and _is_job_exit_recorded(tracker.job_meta) is not None
+                    ),
                 )
-                to_res = _apply_authoritative_watch_terminal(to_res, upd_to_s)
-            return _emit_watch_result(
-                reason=to_res["reason"],
-                exit_code=to_res["exit_code"],
-                harness=harness,
-                repo=repo,
-                run_dir=run_dir,
-                manifest=manifest,
-                sid=tracker.sid,
-                elapsed_sec=time.monotonic() - tracker.start_mono,
-                synced=False,
-                commits_since_base=commits_since_base,
-                last_msg=None,
-                diagnostic=to_res.get("diagnostic"),
-                as_json=bool(args.json),
-                workdir=workdir,
-                job_id=tracker.job_id,
-            )
-        time.sleep(poll_interval)
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -18147,7 +18556,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     with _manifest_lock(run_dir, readonly=True):
         manifest = load_manifest(run_dir)
         events = load_events(run_dir)
-        cur_head = git_head_short(repo)
+        cur_head = perf_mod.fast_git_head_short(repo, fallback_fn=git_head_short)
+    if getattr(args, "compact", False) or (getattr(args, "since", "") or "").strip():
+        since_idx = perf_mod.parse_since_cursor(getattr(args, "since", ""))
+        compact_out = perf_mod.format_compact_status(manifest, events, cur_head=cur_head, since_cursor=since_idx)
+        print(json.dumps(compact_out, ensure_ascii=False, separators=(",", ":")))
+        return 0
     out = {
         "run_id": manifest.get("run_id"),
         "slug": manifest.get("slug"),
@@ -19201,6 +19615,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         },
     }
 
+    if getattr(args, "compact", False):
+        compact_doc = {
+            "ok": True,
+            "compact": True,
+            "installed_harnesses": installed_harnesses,
+            "acp_harnesses": [p["id"] for p in harness_probes if p.get("installed") and p.get("acp_supported")],
+            "sandbox_exec": acp_mod.sandbox_exec_available(),
+            "acpx": bool(hreg.detect_acpx_binary()),
+        }
+        print(json.dumps(compact_doc, ensure_ascii=False, separators=(",", ":")))
+        return 0
+
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
@@ -19238,6 +19664,9 @@ def cmd_harnesses_list(args: argparse.Namespace) -> int:
     )
     if getattr(args, "installed_only", False):
         rows = [r for r in rows if r.get("installed")]
+    if getattr(args, "compact", False):
+        print(json.dumps(perf_mod.format_compact_harnesses(rows), ensure_ascii=False, separators=(",", ":")))
+        return 0
     if args.json:
         print(json.dumps({"ok": True, "count": len(rows), "harnesses": rows}, ensure_ascii=False, indent=2))
         return 0
@@ -19300,6 +19729,72 @@ def cmd_harnesses_sync_registry(args: argparse.Namespace) -> int:
     url = str(getattr(args, "url", "") or "").strip() or hreg.OFFICIAL_ACP_REGISTRY_URL
     res = hreg.sync_official_acp_registry(url=url)
     print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_loopd(args: argparse.Namespace) -> int:
+    sock = Path(args.socket).expanduser().resolve() if (getattr(args, "socket", "") or "").strip() else loopd_mod.get_daemon_socket_path()
+    action = str(args.loopd_cmd or "").strip()
+    if action == "start":
+        res = loopd_mod.start_daemon_background(idle_timeout=float(args.idle_timeout), sock_path=sock)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    if action == "stop":
+        res = loopd_mod.stop_daemon(sock_path=sock)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    res = loopd_mod.daemon_status(sock_path=sock)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_build_fast(args: argparse.Namespace) -> int:
+    import compileall
+
+    scripts_dir = Path(__file__).resolve().parent
+    src_c = scripts_dir / "fast_client.c"
+    bin_dir = scripts_dir / "bin"
+    out_bin = bin_dir / "loopctl-fast"
+    cc_bin = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+    pyc_ok = bool(compileall.compile_dir(str(scripts_dir), maxlevels=1, quiet=1))
+    if not cc_bin:
+        out = {
+            "ok": False,
+            "compiled_c": False,
+            "pyc_compiled": pyc_ok,
+            "error": "No C compiler (cc/clang/gcc) found in PATH; falling back to Python CLI",
+        }
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 1
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [cc_bin, "-O2", "-Wall", "-Wextra", "-o", str(out_bin), str(src_c)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        out = {
+            "ok": False,
+            "compiled_c": False,
+            "pyc_compiled": pyc_ok,
+            "compiler": cc_bin,
+            "stderr": (proc.stderr or "").strip(),
+        }
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 1
+    try:
+        os.chmod(str(out_bin), 0o755)
+    except OSError:
+        pass
+    out = {
+        "ok": True,
+        "compiled_c": True,
+        "pyc_compiled": pyc_ok,
+        "compiler": cc_bin,
+        "binary": str(out_bin),
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -19429,13 +19924,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--json", action="store_true")
     p_send.set_defaults(func=cmd_send_cc)
 
-    p_cons = sub.add_parser("consult", help="Cross-harness read-only consultation/review")
+    p_cons = sub.add_parser("consult", help="Cross-harness read-only consultation/review (supports comma-separated --to fanout)")
     p_cons.add_argument("--repo", default=".")
     p_cons.add_argument("--workdir", default="")
     p_cons.add_argument("--run-id", default=None)
     p_cons.add_argument("--from", dest="from_role", type=_validate_role_arg_type, required=True)
-    p_cons.add_argument("--to", type=_validate_harness_arg_type, required=True)
+    p_cons.add_argument("--to", type=_validate_harness_or_list_arg_type, required=True)
     p_cons.add_argument("--transport", choices=("auto", "native_cli", "acp", "acpx"), default="auto", help="Execution transport (auto|native_cli|acp|acpx)")
+    p_cons.add_argument("--pool", action="store_true", help="Opt-in warm ACPPool via loopd (requires explicit --session-id)")
+    p_cons.add_argument("--concurrency", type=int, default=6, help="Max concurrency when --to lists multiple comma-separated harnesses")
+    p_cons.add_argument("--compact", action="store_true", help="Compact JSON output for multi-target fanout")
     p_cons.add_argument("--trust-repo", action="store_true", help="Allow executing repo-defined custom harnesses in .agent-loop/harnesses.json")
     p_cons.add_argument("--allow-cooperative-readonly", action="store_true", help="Explicitly allow cooperative-only read-only consult if OS sandbox-exec is unavailable")
     p_cons.add_argument("--provider", default="", help="Optional CC Switch provider selector (ID or name)")
@@ -19457,6 +19955,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_cons.add_argument("--dry-run", action="store_true")
     p_cons.add_argument("--json", action="store_true")
     p_cons.set_defaults(func=cmd_consult)
+
+    p_fan = sub.add_parser("fanout", help="Parallel blind-isolated read-only consultation across multiple harnesses")
+    p_fan.add_argument("--repo", default=".")
+    p_fan.add_argument("--workdir", default="")
+    p_fan.add_argument("--run-id", default=None)
+    p_fan.add_argument("--from", dest="from_role", type=_validate_role_arg_type, required=True)
+    p_fan.add_argument("--to", type=_validate_harness_or_list_arg_type, required=True, help="Comma-separated target harness IDs")
+    p_fan.add_argument("--transport", choices=("auto", "native_cli", "acp", "acpx"), default="auto")
+    p_fan.add_argument("--concurrency", type=int, default=6)
+    p_fan.add_argument("--trust-repo", action="store_true")
+    p_fan.add_argument("--allow-cooperative-readonly", action="store_true")
+    p_fan.add_argument("--model", default=None)
+    p_fan.add_argument("--reasoning-effort", choices=CODEX_REASONING_EFFORTS, default="")
+    p_fan.add_argument("--prompt", default="")
+    p_fan.add_argument("--prompt-file", default="")
+    p_fan.add_argument("--summary", default="")
+    p_fan.add_argument("--timeout", type=int, default=300)
+    _add_tmux_args(p_fan)
+    p_fan.add_argument("--allow-nested", action="store_true")
+    p_fan.add_argument("--dry-run", action="store_true")
+    p_fan.add_argument("--compact", action="store_true")
+    p_fan.add_argument("--json", action="store_true")
+    p_fan.set_defaults(func=cmd_fanout)
 
     p_del = sub.add_parser("delegate", help="Cross-harness write/execution delegation")
     p_del.add_argument("--repo", default=".")
@@ -19553,6 +20074,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_view.add_argument("--target", choices=("all", "dialogue", "claude", "codex", "agy"), default="all")
     p_view.add_argument("--last", type=int, default=10)
     p_view.add_argument("--full", action="store_true")
+    p_view.add_argument("--compact", action="store_true", help="Token-minimal delta JSON output")
+    p_view.add_argument("--since", default="", help="Incremental event cursor (integer index or `ev:<N>`)")
+    p_view.add_argument("--json", action="store_true")
     p_view.set_defaults(func=cmd_view)
 
     p_watch = sub.add_parser("watch", help="Zero-token local monitor waiting for single job or parallel wave completion")
@@ -19681,6 +20205,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_stat = sub.add_parser("status", help="Show current loop run status and traceable links")
     p_stat.add_argument("--repo", default=".")
     p_stat.add_argument("--run-id", default=None)
+    p_stat.add_argument("--compact", action="store_true", help="Token-minimal delta JSON output (10x-30x smaller)")
+    p_stat.add_argument("--since", default="", help="Incremental event cursor (integer index or `ev:<N>`)")
     p_stat.add_argument("--json", action="store_true")
     p_stat.set_defaults(func=cmd_status)
 
@@ -19742,6 +20268,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hlist.add_argument("--installed-only", action="store_true")
     p_hlist.add_argument("--builtin-only", action="store_true")
     p_hlist.add_argument("--fresh", action="store_true")
+    p_hlist.add_argument("--compact", action="store_true")
     p_hlist.add_argument("--json", action="store_true")
     p_hlist.set_defaults(func=cmd_harnesses_list)
 
@@ -19770,8 +20297,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--repo", default=None)
     p_doc.add_argument("--trust-repo", action="store_true")
     p_doc.add_argument("--fresh", action="store_true", help="Bypass binary-fingerprint probe cache")
+    p_doc.add_argument("--compact", action="store_true", help="Token-minimal JSON summary")
     p_doc.add_argument("--json", action="store_true")
     p_doc.set_defaults(func=cmd_doctor)
+
+    p_ld = sub.add_parser("loopd", help="Manage stateless fingerprint-validated read-only query daemon (`loopd`)")
+    ld_sub = p_ld.add_subparsers(dest="loopd_cmd", required=True)
+    p_lds = ld_sub.add_parser("start", help="Start read-only `loopd` background daemon")
+    p_lds.add_argument("--socket", default="")
+    p_lds.add_argument("--idle-timeout", type=float, default=loopd_mod.DEFAULT_IDLE_TIMEOUT)
+    p_lds.add_argument("--json", action="store_true")
+    p_lds.set_defaults(func=cmd_loopd)
+    p_ldp = ld_sub.add_parser("stop", help="Stop running `loopd` daemon")
+    p_ldp.add_argument("--socket", default="")
+    p_ldp.add_argument("--json", action="store_true")
+    p_ldp.set_defaults(func=cmd_loopd)
+    p_ldt = ld_sub.add_parser("status", help="Show `loopd` daemon status and cache metrics")
+    p_ldt.add_argument("--socket", default="")
+    p_ldt.add_argument("--json", action="store_true")
+    p_ldt.set_defaults(func=cmd_loopd)
+
+    p_bf = sub.add_parser("build-fast", help="Compile zero-dep C thin client (`scripts/bin/loopctl-fast`) and Python bytecode")
+    p_bf.add_argument("--json", action="store_true")
+    p_bf.set_defaults(func=cmd_build_fast)
 
     return parser
 

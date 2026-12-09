@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+"""Unit & real-behavior integration tests for Phase 3 (100x speed & efficiency engine)."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import loopctl as lc  # noqa: E402
+import loopd as ld  # noqa: E402
+import perf_engine as perf  # noqa: E402
+
+
+def _git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+class PerfEngineTests(unittest.TestCase):
+    def test_01_fast_git_snapshot_equivalence_across_git_states(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hl-gitfast-") as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.email", "test@example.com")
+            _git(repo, "config", "user.name", "Test")
+
+            # 1. Unborn branch (zero commits)
+            snap0 = perf.fast_git_snapshot(repo)
+            self.assertTrue(snap0["ok"])
+            self.assertEqual(snap0["head_short"], "NO_COMMITS")
+            self.assertEqual(snap0["branch"], "main")
+
+            # 2. Normal commit
+            (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+            _git(repo, "add", "a.txt")
+            _git(repo, "commit", "-m", "init")
+            real_full = _git(repo, "rev-parse", "HEAD")
+            snap1 = perf.fast_git_snapshot(repo)
+            self.assertTrue(snap1["ok"])
+            self.assertEqual(snap1["head_full"], real_full)
+            self.assertEqual(snap1["head_short"], real_full[:7])
+            self.assertEqual(snap1["branch"], "main")
+
+            # 3. Branch switch + second commit
+            _git(repo, "checkout", "-b", "feat/fast")
+            (repo / "b.txt").write_text("v2\n", encoding="utf-8")
+            _git(repo, "add", "b.txt")
+            _git(repo, "commit", "-m", "second")
+            real_full2 = _git(repo, "rev-parse", "HEAD")
+            snap2 = perf.fast_git_snapshot(repo)
+            self.assertEqual(snap2["head_full"], real_full2)
+            self.assertEqual(snap2["branch"], "feat/fast")
+
+            # 4. Packed refs (`git gc` removes loose refs)
+            _git(repo, "gc", "--aggressive")
+            snap_packed = perf.fast_git_snapshot(repo)
+            self.assertTrue(snap_packed["ok"])
+            self.assertEqual(snap_packed["head_full"], real_full2)
+
+            # 5. Linked worktree (`.git` file + `commondir`)
+            wt = Path(td) / "wt1"
+            _git(repo, "worktree", "add", "-b", "wt-branch", str(wt))
+            wt_real = _git(wt, "rev-parse", "HEAD")
+            snap_wt = perf.fast_git_snapshot(wt)
+            self.assertTrue(snap_wt["ok"])
+            self.assertEqual(snap_wt["head_full"], wt_real)
+            self.assertEqual(snap_wt["branch"], "wt-branch")
+
+            # 6. Detached HEAD
+            _git(repo, "checkout", "--detach", real_full)
+            snap_det = perf.fast_git_snapshot(repo)
+            self.assertTrue(snap_det["ok"])
+            self.assertEqual(snap_det["head_full"], real_full)
+            self.assertEqual(snap_det["branch"], "HEAD")
+
+            # 7. Reftable sentinel forces clean fallback (`ok=False`)
+            rt_dir = repo / ".git" / "reftable"
+            rt_dir.mkdir(exist_ok=True)
+            (repo / ".git" / "HEAD").write_text("ref: refs/heads/.invalid\n", encoding="utf-8")
+            snap_rt = perf.fast_git_snapshot(repo)
+            self.assertFalse(snap_rt["ok"])
+
+    def test_02_kqueue_waiter_instant_wakeup_vnode_and_proc(self) -> None:
+        if not perf.kqueue_available():
+            self.skipTest("kqueue not available on this OS")
+
+        with tempfile.TemporaryDirectory(prefix="hl-kq-") as td:
+            d = Path(td)
+            target = d / "job.exit.json"
+
+            def _writer() -> None:
+                time.sleep(0.06)
+                tmp = d / "job.exit.json.tmp"
+                tmp.write_text('{"exit_code":0}\n', encoding="utf-8")
+                os.replace(tmp, target)
+
+            t = threading.Thread(target=_writer, daemon=True)
+            t.start()
+            t0 = time.monotonic()
+            with perf.KQueueWaiter() as w:
+                while not target.exists():
+                    w.wait(5.0, paths=[d], post_subscribe_ready_fn=lambda: target.exists())
+            elapsed = time.monotonic() - t0
+            t.join(timeout=1.0)
+            self.assertLess(elapsed, 0.4, f"kqueue VNODE wakeup took {elapsed:.3f}s (expected <0.4s vs 5s timeout)")
+
+            # Process exit wakeup (EVFILT_PROC)
+            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.06)"])
+            t0 = time.monotonic()
+            with perf.KQueueWaiter() as w:
+                trigs = w.wait(5.0, pids=[proc.pid])
+            elapsed_p = time.monotonic() - t0
+            proc.wait(timeout=2.0)
+            self.assertTrue(trigs, "expected proc_exit trigger")
+            self.assertLess(elapsed_p, 0.4, f"kqueue PROC wakeup took {elapsed_p:.3f}s")
+
+    def test_03_incremental_cursor_savings_rotation_and_truncation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hl-cur-") as td:
+            log_p = Path(td) / "stream.jsonl"
+            cur = perf.IncrementalFileCursor(log_p)
+            line_payload = json.dumps({"event": "tick", "pad": "x" * 2048})
+            total_lines = 0
+            naive_bytes = 0
+
+            # Append 40 chunks (5 lines per chunk -> ~400KB total; naive re-read = ~8.2MB)
+            for chunk_idx in range(40):
+                with log_p.open("ab") as fh:
+                    for i in range(5):
+                        fh.write((line_payload + "\n").encode("utf-8"))
+                naive_bytes += log_p.stat().st_size
+                got = cur.read_new_lines()
+                self.assertEqual(len(got), 5)
+                total_lines += len(got)
+
+            self.assertEqual(total_lines, 200)
+            self.assertEqual(cur.total_bytes_read, log_p.stat().st_size)
+            self.assertGreater(naive_bytes / max(cur.total_bytes_read, 1), 15.0)
+
+            # Partial trailing line buffering
+            with log_p.open("ab") as fh:
+                fh.write(b'{"partial":')
+            self.assertEqual(cur.read_new_lines(), [])
+            with log_p.open("ab") as fh:
+                fh.write(b'true}\n')
+            self.assertEqual(cur.read_new_lines(), ['{"partial":true}'])
+
+            # Atomic rotation (os.replace -> new inode)
+            rot = Path(td) / "stream.jsonl.new"
+            rot.write_text('{"rotated":1}\n', encoding="utf-8")
+            os.replace(rot, log_p)
+            self.assertEqual(cur.read_new_lines(), ['{"rotated":1}'])
+
+            # In-place truncation (size < offset)
+            log_p.write_text('{"t":2}\n', encoding="utf-8")
+            self.assertEqual(cur.read_new_lines(), ['{"t":2}'])
+
+    def test_04_dirty_checked_render_dialogue_and_compact_delta(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hl-diag-") as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.email", "t@example.com")
+            _git(repo, "config", "user.name", "T")
+            (repo / "f.txt").write_text("hello\n", encoding="utf-8")
+            _git(repo, "add", "f.txt")
+            _git(repo, "commit", "-m", "init")
+
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "init", "--repo", str(repo), "--slug", "perf-test", "--json"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            init_data = json.loads(proc.stdout)
+            run_dir = Path(init_data["run_dir"])
+            dlg = run_dir / "DIALOGUE.md"
+            self.assertTrue(dlg.exists())
+
+            # First explicit render creates `.dialogue.sig`; second render must skip disk write!
+            lc.render_dialogue(repo, run_dir)
+            st1 = dlg.stat()
+            lc.render_dialogue(repo, run_dir)
+            st2 = dlg.stat()
+            self.assertEqual(st1.st_ino, st2.st_ino)
+            self.assertEqual(st1.st_mtime_ns, st2.st_mtime_ns)
+
+            # Append 20 events -> invalidates dirty guard and tests compact delta savings!
+            for idx in range(20):
+                lc.append_event(
+                    repo,
+                    run_dir,
+                    role="agy",
+                    event="note",
+                    summary=f"milestone event {idx}",
+                    body="detailed analysis payload " * 12,
+                )
+            st3 = dlg.stat()
+            self.assertNotEqual((st1.st_ino, st1.st_size), (st3.st_ino, st3.st_size))
+
+            full_p = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "status", "--repo", str(repo), "--json"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            comp_p = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "status", "--repo", str(repo), "--compact", "--since", "ev:19"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            comp_obj = json.loads(comp_p.stdout)
+            self.assertTrue(comp_obj["compact"])
+            self.assertEqual(comp_obj["cursor"], f"ev:{json.loads(full_p.stdout)['event_count']}")
+            self.assertLess(len(comp_p.stdout), len(full_p.stdout) / 4.0)
+
+            view_p = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "view", "--repo", str(repo), "--compact", "--since", "ev:19"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            view_obj = json.loads(view_p.stdout)
+            self.assertEqual(len(view_obj["events"]), view_obj["total_events"] - 19)
+
+    def test_05_loopd_and_compiled_loopctl_fast_end_to_end(self) -> None:
+        fast_bin = SCRIPTS_DIR / "bin" / "loopctl-fast"
+        if not fast_bin.exists():
+            subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "build-fast", "--json"],
+                check=True,
+                capture_output=True,
+            )
+        self.assertTrue(fast_bin.exists())
+
+        with tempfile.TemporaryDirectory(prefix="hl-daemon-") as td:
+            td_p = Path(td)
+            repo = td_p / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.email", "t@example.com")
+            _git(repo, "config", "user.name", "T")
+            (repo / "x.txt").write_text("1\n", encoding="utf-8")
+            _git(repo, "add", "x.txt")
+            _git(repo, "commit", "-m", "init")
+            subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "init", "--repo", str(repo), "--slug", "daemon-t", "--json"],
+                check=True,
+                capture_output=True,
+            )
+
+            sock = td_p / "loopd.sock"
+            env = dict(os.environ)
+            env[ld.DAEMON_SOCK_ENV] = str(sock)
+
+            # 1. With daemon stopped, loopctl-fast transparently falls back to Python
+            fb = subprocess.run(
+                [str(fast_bin), "status", "--repo", str(repo), "--compact"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertTrue(json.loads(fb.stdout)["compact"])
+
+            # 2. Start isolated daemon
+            st_res = ld.start_daemon_background(idle_timeout=60.0, sock_path=sock)
+            self.assertTrue(st_res.get("ok"), st_res)
+            try:
+                # Warm once, then measure fast path latency
+                subprocess.run([str(fast_bin), "status", "--repo", str(repo), "--json"], env=env, check=True, capture_output=True)
+                t0 = time.monotonic()
+                p_fast = subprocess.run(
+                    [str(fast_bin), "status", "--repo", str(repo), "--compact", "--since", "ev:0"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                fast_ms = (time.monotonic() - t0) * 1000.0
+                d1 = json.loads(p_fast.stdout)
+                self.assertTrue(d1["compact"])
+                self.assertLess(fast_ms, 50.0, f"loopctl-fast took {fast_ms:.2f}ms")
+
+                # Relative `--repo .` from repo cwd resolves properly!
+                p_rel = subprocess.run(
+                    [str(fast_bin), "status", "--repo", ".", "--compact"],
+                    cwd=str(repo),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(json.loads(p_rel.stdout)["run_id"], d1["run_id"])
+
+                # Zero staleness: append event & immediately query -> must see new event!
+                run_dir = repo / ".agent-loop" / d1["run_id"]
+                lc.append_event(repo, run_dir, role="agy", event="note", summary="fresh-note-xyz", body="body")
+                p_after = subprocess.run(
+                    [str(fast_bin), "status", "--repo", str(repo), "--compact", "--since", d1["cursor"]],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                d2 = json.loads(p_after.stdout)
+                self.assertTrue(any("fresh-note-xyz" in e["s"] for e in d2["new_events"]))
+
+                # Error path MUST fall back to Python and exit non-zero!
+                p_err = subprocess.run(
+                    [str(fast_bin), "status", "--repo", str(td_p / "nonexistent"), "--json"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(p_err.returncode, 0)
+
+                # Verify daemon served cache hits
+                ping = ld.query_daemon("ping", sock_path=sock)
+                self.assertTrue(ping and ping.get("ok"))
+                self.assertGreaterEqual(int(ping.get("requests_served") or 0), 3)
+            finally:
+                ld.stop_daemon(sock_path=sock)
+                self.assertFalse(sock.exists())
+
+    def test_06_parallel_blind_fanout_and_kqueue_watch_speed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hl-fan-") as td:
+            td_p = Path(td)
+            repo = td_p / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.email", "t@example.com")
+            _git(repo, "config", "user.name", "T")
+            (repo / "f.txt").write_text("ok\n", encoding="utf-8")
+            _git(repo, "add", "f.txt")
+            _git(repo, "commit", "-m", "init")
+
+            # Create two mock slow harnesses (sleep 0.35s each) in isolated user config
+            bin_dir = td_p / "bin"
+            bin_dir.mkdir()
+            for name in ("mock_a", "mock_b"):
+                sc = bin_dir / name
+                sc.write_text(
+                    f"#!/usr/bin/env python3\nimport sys, time\ntime.sleep(0.35)\nprint('{name}:' + sys.argv[-1])\n",
+                    encoding="utf-8",
+                )
+                sc.chmod(0o755)
+
+            cfg_dir = td_p / "cfg"
+            cfg_dir.mkdir()
+            cfg_file = cfg_dir / "harnesses.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "harnesses": {
+                            "mock_a": {
+                                "executables": ["mock_a"],
+                                "readonly_tier": "cli_enforced",
+                                "transports": ["native_cli"],
+                                "default_transport": "native_cli",
+                                "custom_consult_argv": ["{prompt}"],
+                                "custom_delegate_argv": ["{prompt}"],
+                            },
+                            "mock_b": {
+                                "executables": ["mock_b"],
+                                "readonly_tier": "cli_enforced",
+                                "transports": ["native_cli"],
+                                "default_transport": "native_cli",
+                                "custom_consult_argv": ["{prompt}"],
+                                "custom_delegate_argv": ["{prompt}"],
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env = dict(os.environ)
+            env["HARNESS_LOOP_USER_CONFIG"] = str(cfg_file)
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            env["HARNESS_LOOP_CACHE_DIR"] = str(td_p / "cache")
+
+            init_p = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "init", "--repo", str(repo), "--slug", "fan-t", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            run_dir = Path(json.loads(init_p.stdout)["run_dir"])
+
+            # Blind-isolation guardrails
+            bad_sid = subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "consult",
+                    "--repo", str(repo), "--from", "agy", "--to", "mock_a,mock_b",
+                    "--session-id", "sid-1", "--prompt", "hi", "--dry-run",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_sid.returncode, 0)
+
+            bad_pool = subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "consult",
+                    "--repo", str(repo), "--from", "agy", "--to", "gemini",
+                    "--pool", "--prompt", "hi", "--dry-run",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_pool.returncode, 0)
+
+            # Real parallel fanout via `consult --to mock_a,mock_b`
+            fan_p = subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "consult",
+                    "--repo", str(repo), "--from", "agy", "--to", "mock_a,mock_b",
+                    "--prompt", "ping123", "--no-tmux", "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            fan = json.loads(fan_p.stdout)
+            self.assertTrue(fan["ok"])
+            self.assertTrue(fan["blind_isolated"])
+            self.assertEqual(fan["succeeded_count"], 2)
+            self.assertGreater(fan["parallel_speedup"], 1.15)
+            replies = {r["to"]: r["reply"] for r in fan["results"]}
+            self.assertIn("mock_a:ping123", replies["mock_a"])
+            self.assertIn("mock_b:ping123", replies["mock_b"])
+
+            # Real kqueue `watch` wakeup speed vs 5.0s poll interval + 2.0s settle!
+            jobs_dir = run_dir / "jobs"
+            jobs_dir.mkdir(exist_ok=True)
+            ex_file = jobs_dir / "j-kq.exit.json"
+            jl_file = jobs_dir / "j-kq.jsonl"
+            m = lc.load_manifest(run_dir)
+            m.setdefault("jobs", []).append(
+                {
+                    "job_id": "j-kq",
+                    "harness": "agy",
+                    "backend": "wrapper",
+                    "mode": "consult",
+                    "workdir": str(repo.resolve()),
+                    "status": "RUNNING",
+                    "stdout_jsonl": str(jl_file.resolve()),
+                    "exit_file": str(ex_file.resolve()),
+                    "started_at": lc.now_iso(),
+                }
+            )
+            lc.save_manifest(run_dir, m)
+
+            def _complete_job() -> None:
+                time.sleep(0.12)
+                jl_file.write_text(json.dumps({"type": "result", "result": "done-fast"}) + "\n", encoding="utf-8")
+                tmp_e = jobs_dir / "j-kq.exit.json.tmp"
+                tmp_e.write_text(json.dumps({"exit_code": 0, "group_stopped": True, "finished_at": lc.now_iso()}), encoding="utf-8")
+                os.replace(tmp_e, ex_file)
+
+            th = threading.Thread(target=_complete_job, daemon=True)
+            th.start()
+            t0 = time.monotonic()
+            wp = subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "watch",
+                    "--repo", str(repo), "--job-id", "j-kq",
+                    "--interval", "5.0", "--settle-seconds", "2.0", "--timeout", "15",
+                    "--no-sync-ledger", "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            w_elapsed = time.monotonic() - t0
+            th.join(timeout=2.0)
+            w_out = json.loads(wp.stdout)
+            self.assertEqual(w_out["reason"], "COMPLETED")
+            # Would have taken ~7.0s (5s interval + 2s settle) without kqueue + instant wrapper exit!
+            self.assertLess(w_elapsed, 1.5, f"kqueue watch took {w_elapsed:.3f}s (expected <1.5s)")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
