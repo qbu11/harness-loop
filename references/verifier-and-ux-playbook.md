@@ -99,7 +99,7 @@ python3 -B ~/.agents/skills/harness-loop/scripts/audit_commits.py \
 - **两级发现标准**：
   - **阻断项（Blocking）**：仅当问题会导致算错钱、数据丢失或损坏、越权或登录鉴权漏洞、对外错发消息或错写关键外部数据、发布或核心链路事故，或破坏显式契约/测试，**且审查者能写清具体触发路径与 `文件:行号`** 时，才判为阻断；
   - **建议项（Advisory）**：依赖多重罕见巧合的极端假设、风格偏好或非关键重构仅记为建议，不挡放行。
-- **最多审 2 轮**：达 `max_rounds`（默认 `2`）仍未过即拦截升级为 `ESCALATED`，由主控端汇总证据与选项交用户拍板。
+- **持续收口至阻断清零**：出现阻断项时按「根因归类 → 确立系统不变量 → 横向盘点同类入口一次收口 → 对抗自检与行为回归」修复并复审直至 `0 BLOCKING`；`--max-rounds` 为自动返工保护护栏，仅当同一类阻断尝试 3 种不同思路仍无进展或涉及产品/不可逆边界决策时转 `ESCALATED` 交用户拍板。
 - **纠错变检查棘轮（Ratchet）**：
   - 用户纠正或审查退回一类错时，在同次修复里尽量把该类规则沉淀为机械检查（类型约束、lint 或守卫测试，报错写明改法），或通过重构接口/目录让错误写法无法成立；确实做不到时再写进文字规则并注明原因；
   - 新增检查时，历史旧违规记入欠账清单只减不增，新代码零容忍；文字规则已被检查完全守住的，删掉冗余文字或仅留一句指向检查；
@@ -123,5 +123,5 @@ python3 -B ~/.agents/skills/harness-loop/scripts/audit_commits.py \
    - 纯 CLI 项目：以真实用户样本完整跑通核心命令行流程并记录响应速度与报错可读性（无前端可交互界面时，若跳过 `ux_walkthrough` 须在 `signoff` 显式传 `--skip-ux`）。
 4. **严格结项门禁（`signoff` → `DONE`）与收尾**：
    - 运行 `loopctl.py record --event ux_walkthrough` 与 `loopctl.py record --event signoff`；
-   - **`signoff` 自动校验三项前置条件**（缺一则拒绝并报错）：① `verdict == PASS`；② 所有 `jobs` 无活跃或未闭环失败项；③ 本轮已记录 `ux_walkthrough`（或显式 `--skip-ux`）。全部通过后自动落为终态 `DONE`；
+   - **`signoff` 自动校验四项前置条件**（缺一则拒绝并报错）：① `verdict == PASS` 且存在绑定当前交付代次（`delivery_generation`）与完整 40 位 `HEAD` 的 `verifier_audit PASS` 事件；② 所有 `jobs` 已入账闭环、无活跃或未确认停机的任务、独立 worktree 已合并；③ `audit_commits.py` 针对同一固定 40 位 `HEAD` 返回 `0 failed`；④ 同代次同完整 40 位 `HEAD` 已记录 `ux_walkthrough`（纯脚本/无界面任务显式传 `--skip-ux`）。全部通过且最终核验时 `HEAD` 与该提交一致后自动落为终态 `DONE`；`signed_off_head_full` 证明的是完成核验的该次提交本身（不因外部 Git 进程随后新增提交而失效），需要核实当前分支最新 tip 是否已签收的下游调用方应比对 `git rev-parse HEAD` 与 `manifest.signed_off_head_full`；
    - 向用户输出：① 门禁实测表；② 真实用户视角体验报告（爽点、轻微卡点与 1–3 条高价值下一步建议）；③ `tmux` / `view` / 各端恢复指令清单；④ 询问是否授权 `git push` 或运行 `loopctl.py tmux stop --all` 清理窗口。

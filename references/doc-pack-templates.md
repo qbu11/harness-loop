@@ -36,7 +36,7 @@
 3. **冻结核心契约与依赖**：禁止私改冻结的状态码/埋点枚举；禁止引入未批准的重型第三方库。
 4. **视觉与术语红线**：<填入顶栏上限、主栏上限、禁词与视觉规范>。
 5. **保护活体服务与隔离端口**：测试通过隔离运行时脚本完成，严禁 `pkill python` 等误杀本机服务；禁止改动保护数据目录。
-6. **命令安全与提交规范**：禁用 `rm`（清理用 `mv ... ~/.Trash/`）；Git 用 `rtk git`；Conventional Commits 中文、无 AI 署名、禁止 `git push`；未指定模型时继承各端全局默认。
+6. **命令安全与提交规范**：禁用 `rm`（清理用 `mv ... ~/.Trash/`）；使用原生 `git`、Conventional Commits 中文、无 AI 署名、禁止 `git push`；未指定模型时继承各端全局默认。
 
 ## 2. Wave 并行拓扑与文件所有权表
 
@@ -81,9 +81,9 @@ ultracode
 5. `docs/HANDOFF-<slug>.md`
 
 ## 2. 执行与安全纪律
-1. **CUI-First**：先完成全部 `P0*` 后端与 CLI 阶段，跑通单测与 CLI 验收并本地 `rtk git commit`，再改前端源码。
+1. **CUI-First**：先完成全部 `P0*` 后端与 CLI 阶段，跑通单测与 CLI 验收并本地 `git commit`，再改前端源码。
 2. **禁止猜改口径**：遇规格歧义或风险点，运行只读咨询：
-   `python3 ~/.agents/skills/harness-loop/scripts/loopctl.py consult --repo "<repo_path>" --from <self> --to <architect|advisor> --prompt "<具体问题>" --json`
+   `python3 -B ~/.agents/skills/harness-loop/scripts/loopctl.py consult --repo "<repo_path>" --from <self> --to <agy|claude|codex> --prompt "<具体问题>" --json`
 3. **红线**：禁用 `rm`（改用 `mv <path> ~/.Trash/`）；不动保护目录；不用 `git push`；提交不加 AI 署名；UI 遵循指定视觉与术语规范。
 
 ## 3. 交付与收口门禁
@@ -124,7 +124,7 @@ ultracode
 - **若使用 Codex `-s workspace-write` 沙箱遇系统限制**：
   1. 沙箱禁止绑定本地端口（如 `127.0.0.1:0`）时：运行 compile/check 与本模块非网络单测（如 `cargo check --tests` + `cargo test -- <module>`），**勿绕过沙箱**；
   2. 沙箱保护 `.git/index.lock` 导致无法 `git commit` 时：保留通过验证的工作区改动并写明待主宿主验证提交。
-- **可独立提交时**：核对 `rtk git status --short` 无越界文件后提交：`rtk git commit -m "<commit_msg>"`。
+- **可独立提交时**：核对 `git status --short` 无越界文件后提交：`git commit -m "<commit_msg>"`。
 
 ## 5. 收口汇报（写给上游或用户）
 仅列出实测事实：分支名、Commit Hash（或「已保存待宿主提交」）、改动文件列表、各验证命令精确通过/失败数、已发现未解决风险。
@@ -171,7 +171,7 @@ Post-Verifier 独立审查发现以下问题，请在 `<workdir>` 逐条修复�
 完成后请执行：
 1. 重跑受影响门禁：<列出精确命令>
 2. 若涉 UI，逐张重看受影响截图：<列出路径>
-3. 核对洁净后本地 `rtk git commit`（无 AI 署名、不 `git push`）
+3. 核对洁净后本地 `git commit`（无 AI 署名、不 `git push`）
 4. 自检并记入台账：
    python3 ~/.agents/skills/harness-loop/scripts/audit_commits.py --repo "<repo_path>" --base "<base_commit>" --stage <cui|full> --json
    python3 ~/.agents/skills/harness-loop/scripts/loopctl.py record --repo "<repo_path>" --role <claude|codex|agy> --event delivery --summary "<返工完成摘要>" --commits "<新增commit>" --body "<逐条修复对照 + 最新门禁数字>" --json

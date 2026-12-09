@@ -9,7 +9,7 @@
 | 层级 | 职责范围 | 典型解决的问题 |
 |---|---|---|
 | **Layer 1：CC Switch 本地代理** | HTTP 请求级瞬断重试与熔断 | 偶发 `429`/`502`/`503` 时底层接口无感重发（需开启本地代理接管） |
-| **Layer 2：`harness-loop` 编排层（本能力）** | **直连热切 + 慢响应人工接管 + 卡死/退出的断点恢复** | ① 直连模式下不改全局配置文件即时换上游；② 主中转响应过慢时**用户指定**切换到官方/另一订阅；③ 断线、超时或被安全规则中断后，按两级策略无缝续传 |
+| **Layer 2：`harness-loop` 编排层（本能力）** | **直连热切 + 慢响应人工接管 + 卡死/退出的断点恢复** | ① 直连模式下不改全局配置文件即时换上游；② 主中转响应过慢时**用户指定**切换到官方/另一订阅；③ 断线、超时或被安全规则中断后，按两级策略尽力断点续传（Tier-1 原生续接，不兼容时降级为有损 `CHECKPOINT-*.md` 交接） |
 
 > **只读直读机制**：`loopctl.py` 直接以 SQLite 只读模式（`mode=ro`）读取 `~/.cc-switch/cc-switch.db`，不改写 CC Switch 数据库，也不依赖本地 CLI 版本。
 
@@ -64,7 +64,7 @@ python3 -B ~/.agents/skills/harness-loop/scripts/loopctl.py providers cleanup --
 
 ## 4. 安全与防死循环边界
 
-1. **绝不触碰全局默认配置**：每次切换只在 `~/.cache/harness-loop/runtime/<slug>/<job_id>/` 生成独立运行配置（目录 `0700`、凭证文件 `0600`），Claude Code 传 `--setting-sources project,local --settings <file>` 并清空子进程继承的冲突环境变量；Codex 切独立 `CODEX_HOME`（仅只读软链 `sessions/`、`AGENTS.md` 等非密文件）。
-2. **仓库与台账零密钥**：`providers list`、`manifest.json`、`events.jsonl`、`DIALOGUE.md`、`LATEST.md` 与 `CHECKPOINT-*.md` 均只留存供应商名称/脱敏 URL，并自动对常见密钥格式（`sk-*`、`Bearer *`）做脱敏拦截。
+1. **绝不触碰全局默认配置**：每次切换只在 `~/.cache/harness-loop/runtime/<run_id>/<job_id>/` 生成独立运行配置（目录 `0700`、凭证文件 `0600`），Claude Code 传 `--setting-sources project,local --settings <file>` 并动态清除子进程继承的冲突 `ANTHROPIC_*` 环境变量；Codex 切独立 `CODEX_HOME`（共享软链 `sessions/`、`AGENTS.md` 等非密文件）；`providers cleanup` 自动跳过所有活跃任务的运行时目录。
+2. **仓库与台账脱敏拦截**：`providers list`、`manifest.json`、`events.jsonl`、`DIALOGUE.md`、`LATEST.md` 与 `CHECKPOINT-*.md` 均只留存供应商名称/脱敏 URL，并在入账与断点生成前自动对常见密钥格式（`sk-*`、`Bearer *`、`*_API_KEY=*` 等）执行脱敏拦截。
 3. **有限重试上限**：`--max-failovers`（默认 `2`）+ `tried_providers` 去重防回环；耗尽后输出 `failover_exhausted: true` 与断点快照路径并停机，不会无限重试。
 4. **门禁兼容**：被替代的旧任务记为终态 `FAILOVER_SWITCHED`，只要新接手任务完成并走通终审，不会阻碍 `signoff`（`DONE`）。

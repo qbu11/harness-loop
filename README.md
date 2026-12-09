@@ -5,7 +5,7 @@
 
 ---
 
-## 一行零配置安装（新电脑直装）
+## 一行零配置安装（macOS / Linux 新电脑直装）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/qbu11/harness-loop/main/install.sh | bash
@@ -13,7 +13,7 @@ curl -fsSL https://raw.githubusercontent.com/qbu11/harness-loop/main/install.sh 
 
 安装脚本自动完成：
 1. 克隆到规范目录 `~/.agents/skills/harness-loop`；
-2. 挂载 **Claude Code**（`~/.claude/skills/`）、**Codex**（`~/.codex/skills/`）与 **Antigravity**（`~/.gemini/config/skills/`）软链；
+2. 挂载 **Claude Code**（`~/.claude/skills/`）、**Codex**（`~/.codex/skills/`）、**Antigravity**（`~/.gemini/config/skills/`）与 **Antigravity CLI**（`~/.gemini/antigravity-cli/skills/`）软链；
 3. 运行 `loopctl.py doctor` 输出各端 CLI、`tmux` 与软链状态。
 
 安装同时为项目写入协作约定：
@@ -38,8 +38,9 @@ curl -fsSL https://raw.githubusercontent.com/qbu11/harness-loop/main/install.sh 
    - 支持 `--claude-id <uuid或8位bg_id>`、`--codex-id <uuid>`、`--agy-id <uuid>`、`--job-id <id>`、`--full`，即使原 Worktree 已删除仍可秒级回放对话。
 5. **多里程碑提交审计（`audit_commits.py --stage cui|full`）**
    - 独立检查每里程碑（`M1`, `M2`...）后端先于前端纪律、工作区洁净、无 AI 署名、无残留失败截图与测试报告新鲜度。
-6. **清晰闭环终止与返工上限硬门禁（`DONE / ESCALATED / ABORTED`）**
-   - `delegate --rework` 默认上限 `2` 轮，超限自动拦截并置 `ESCALATED`；`record --event signoff` 硬校验 `PASS` + 无活跃/失败任务 + `ux_walkthrough` 后才落为 `DONE`，也支持 `escalate` / `abort` 显式停机。
+6. **确定性退出策略、三态熔断器与机器验收合约（`DONE / ESCALATED / ABORTED`）**
+   - 借鉴 Composio Agent Orchestrator、Ralph 与 loop-eng：内置 **6 规则退出决策器**、**三态熔断器（`CLOSED → HALF_OPEN → OPEN`）**、**事件指纹去重（滑动窗）**、**Event Superseding（恢复事件自动清零同类失败计数）** 与 **业务轮次/基础设施重试解耦**（429/网络/failover 计入 `infra_retries`，不消耗业务 `round`；能力边界 0 重试直出 `CAPABILITY_BOUNDARY`）。
+   - 支持 `contract arm / verify` 冻结 SHA-256 哈希锁定的验收命令清单，由控制面亲自执行并写出不可伪造的 `verification_results.json` 与 `evidence/*.log`；`record --event signoff` 硬校验当前交付代次（`delivery_generation`）+ 完整 40 位 `HEAD` 的 `verifier_audit PASS` + `ux_walkthrough` + 机器合约全绿 + 洁净工作区与审计通过后才落为 `DONE`。
    - 支持 Codex `--reasoning-effort <low|medium|high|xhigh>` 审查分级（常规 `high`、高危 `xhigh`）与两级对抗审校标准，只以可复现高危触发路径阻断放行。
 7. **CC Switch 上游故障转移与两级会话断点恢复**
    - 直接以只读 SQLite 读取 `~/.cc-switch/cc-switch.db`，支持用户指定备选供应商链（`providers set-fallback`）、运行中嫌慢手动热切（`failover --to-provider ...`）及 `watch --auto-failover` 自动兜底。
@@ -82,17 +83,20 @@ python3 -B ~/.agents/skills/harness-loop/scripts/loopctl.py view --codex-id <id>
 harness-loop/
 ├── SKILL.md                             # 主规范入口
 ├── agents/openai.yaml                   # Agents UI 元数据
-├── install.sh                           # 跨平台一键安装与软链脚本
+├── install.sh                           # macOS/Linux 一键安装与软链脚本
 ├── references/
 │   ├── cross-harness-mesh.md            # 跨端互调、tmux 编排、赛道模型与沙箱边界
 │   ├── doc-pack-templates.md            # 六件套文档骨架 + 3 套执行提示词 + 返工模板
+│   ├── exit-policy-and-circuit-breaker.md # 退出策略、三态熔断器、Reaction 与机器验收合约
 │   ├── provider-failover.md             # CC Switch 故障转移与两级会话断点恢复手册
 │   └── verifier-and-ux-playbook.md      # tmux/watch 守候 + 四维终审 + 实机用户体验
 └── scripts/
-    ├── loopctl.py                       # 核心引擎（init/delegate/consult/providers/failover/watch/view）
+    ├── loopctl.py                       # 核心引擎（init/delegate/consult/contract/react/evaluate-exit/watch/view）
+    ├── exit_policy.py                   # 三态熔断器、Reaction 指纹去重/覆盖清零与机器合约验证
     ├── provider_failover.py             # 只读 CC Switch 读取、0600 隔离运行时与断点快照构建
     ├── audit_commits.py                 # 多里程碑 CUI-First 与门禁审计
     ├── test_loopctl.py                  # 核心编排隔离单测集
+    ├── test_exit_policy.py              # 退出策略、熔断器与合约防篡改隔离单测集
     └── test_provider_failover.py        # 故障转移与断点恢复隔离单测集
 ```
 
