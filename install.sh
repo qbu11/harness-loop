@@ -263,7 +263,7 @@ else
     # Invariant (#2): extract into private per-PID staging dir; ONLY claim CREATED_CANONICAL_DIR after atomic mv succeeds!
     STAGING_DIR="$AGENTS_SKILLS_DIR/.${SKILL_NAME}.staging.$$.${TS}"
     mkdir -p "$STAGING_DIR"
-    tar --exclude='.git' --exclude='.agent-loop' --exclude='__pycache__' -C "$SRC_ROOT" -cf - . | tar -C "$STAGING_DIR" -xf -
+    tar --exclude='.git' --exclude='.agent-loop' --exclude='__pycache__' --exclude='scripts/bin' -C "$SRC_ROOT" -cf - . | tar -C "$STAGING_DIR" -xf -
     if [ -e "$CANONICAL_DIR" ] || [ -L "$CANONICAL_DIR" ]; then
       local_bak="${CANONICAL_DIR}.bak.${TS}"
       echo "Backing up existing $CANONICAL_DIR -> $local_bak"
@@ -283,12 +283,20 @@ fi
 chmod +x \
   "$CANONICAL_DIR/install.sh" \
   "$CANONICAL_DIR/scripts/loopctl.py" \
+  "$CANONICAL_DIR/scripts/acp_bridge.py" \
+  "$CANONICAL_DIR/scripts/loopd.py" \
+  "$CANONICAL_DIR/scripts/bench_harness_loop.py" \
   "$CANONICAL_DIR/scripts/audit_commits.py" \
-  "$CANONICAL_DIR/scripts/test_loopctl.py" 2>/dev/null || true
+  "$CANONICAL_DIR/scripts/test_loopctl.py" \
+  "$CANONICAL_DIR/scripts/test_multi_harness.py" \
+  "$CANONICAL_DIR/scripts/test_perf_engine.py" 2>/dev/null || true
 
 # Mark installation succeeded only after copy/clone/update AND all symlink mounts succeed
 INSTALL_SUCCESS=1
 release_install_lock
+
+# Best-effort build of zero-dep C thin client (`scripts/bin/loopctl-fast`) + `.pyc` (gracefully skips if `cc` is absent)
+"$PY_BIN" "$CANONICAL_DIR/scripts/loopctl.py" build-fast --json >/dev/null 2>&1 || true
 
 if [ -n "$INIT_AGENTS_DIR" ]; then
   echo ""

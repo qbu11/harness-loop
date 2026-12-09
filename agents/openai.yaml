@@ -2,7 +2,7 @@ interface:
   display_name: "Harness Loop"
   short_description: "Coordinate traceable multi-harness AI coding loops."
   brand_color: "#2D3340"
-  default_prompt: "Use $harness-loop to run or inspect a traceable multi-harness (Antigravity, Claude Code, Codex, and extensible CLI harnesses) architecture, execution, consultation, and verification loop."
+  default_prompt: "Use $harness-loop to run or inspect a traceable multi-harness (Antigravity, Claude Code, Codex, Gemini CLI, OpenCode, Kimi, Grok, ZeroClaw, and ACP v1 harnesses) architecture, parallel blind fanout, execution, and verification loop."
 
 policy:
   allow_implicit_invocation: true

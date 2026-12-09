@@ -1,13 +1,13 @@
 ---
 name: harness-loop
-description: Orchestrates multi-harness AI coding workflows across Antigravity (agy), Claude Code, Codex (incl. GPT-6.2-Sol), and extensible CLI/ACP harnesses with tmux live dashboards, isolated git worktree waves, zero-token monitoring, and bidirectional session traceability. Activate when planning doc packs, running parallel worktrees in tmux, consulting or delegating across harnesses, viewing logs, or auditing multi-milestone CUI-first deliveries.
+description: Orchestrates multi-harness AI coding workflows across 8 built-in harnesses (Antigravity, Claude Code, Codex, Gemini CLI, OpenCode, Kimi, Grok, ZeroClaw) plus extensible CLI/ACP v1 harnesses, with tmux live dashboards, isolated git worktree waves, blind parallel fanout, kqueue/loopd high-speed orchestration, zero-token monitoring, and bidirectional session traceability. Activate when planning doc packs, running parallel worktrees in tmux, consulting or delegating across harnesses, viewing logs, or auditing multi-milestone CUI-first deliveries.
 metadata:
   short-description: Multi-harness tmux loop, worktree waves, and traceable audit
 ---
 
 # 多 Harness 动态闭环与 Tmux 并行编排工作流（`harness-loop`）
 
-本 Skill 用于协调多个 AI 编程 Harness 协同开发——内置 **Antigravity（`agy`）**、**Claude Code（`claude`）** 与 **Codex（`codex`，含 `gpt-6.2-sol`）**，角色花名册、共享台账 `.agent-loop/` 与 `tmux` 编排均与具体 Harness 解耦，可平顺扩展更多 CLI/ACP Harness。
+本 Skill 用于协调多个 AI 编程 Harness 协同开发——内置 8 个本机 Harness：**Antigravity（`agy`）**、**Claude Code（`claude`）**、**Codex（`codex`，含 `gpt-6.2-sol`）**、**Gemini CLI（`gemini`）**、**OpenCode（`opencode`）**、**Kimi CLI（`kimi`）**、**Grok CLI（`grok`）** 与 **ZeroClaw（`zeroclaw`）**，并内置零外部依赖 **ACP v1 JSON-RPC 2.0 桥**、可选 **`acpx` 委托** 与分层 JSON 注册表（含官方 ACP Registry 预设），同时提供 `kqueue` 事件监听、纯 Python `.git` 快照、`loopd` 查询守护 + `loopctl-fast` 极速客户端与零落盘并发盲审 `fanout`。
 
 > **两条核心保障**：
 > 1. **全程 Tmux 可视化**：派发与咨询会话默认自动运行在 `hl-<slug>` `tmux` 会话中（Window 0 为总览看板，每个工作流占独立命名窗），随时 `tmux attach` 或 `loopctl.py tmux tail` 查进度；
@@ -52,13 +52,17 @@ metadata:
 |---|---|---|
 | `loopctl.py init` | 初始化闭环、花名册、赛道与退出策略 | `--repo <dir> --slug <slug> [--architect/--executor/--verifier] [--track k=h[:m]] [--max-rounds 2] [--max-wall-seconds 0] [--no-progress-limit 2] [--same-error-limit 2] [--max-infra-retries 4] [--require-contract] [--tmux-session s] --json` |
 | `loopctl.py set-roster` | 运行中动态改角色/赛道/模型 | `--repo <dir> [--executor ...] [--track k=h[:m]] --json` |
-| `loopctl.py delegate` | **派发写任务（默认进 tmux 窗）** | `--repo <dir> --from <h> [--workdir <wt>] [--wave w] [--track t] [--label lbl] [--to h] (--prompt\|--prompt-file) [--provider p] [--fallback csv] [--model m] [--reasoning-effort low\|medium\|high\|xhigh] [--rework] [--force] [--tmux\|--no-tmux] --json` |
-| `loopctl.py consult` | **只读跨端评审（默认进 tmux 窗）** | `--repo <dir> [--workdir <wt>] --from <h> --to <h> [--provider p] [--model m] [--reasoning-effort low\|medium\|high\|xhigh] (--prompt\|--prompt-file) [--no-tmux] --json` |
+| `loopctl.py harnesses` | **多 Harness 发现、探活与 ACP 注册表** | `list [--repo d] [--trust-repo] \| probe [--acp] [--fresh] \| show <id> \| sync-registry` |
+| `loopctl.py delegate` | **派发写任务（默认进 tmux 窗）** | `--repo <dir> --from <h> [--workdir <wt>] [--wave w] [--track t] [--label lbl] [--to h] [--transport auto\|native_cli\|acp\|acpx] [--trust-repo] (--prompt\|--prompt-file) [--provider p] [--fallback csv] [--model m] [--reasoning-effort low\|medium\|high\|xhigh] [--rework] [--force] [--tmux\|--no-tmux] --json` |
+| `loopctl.py consult` | **只读跨端评审（支持多目标并发）** | `--repo <dir> [--workdir <wt>] --from <h> --to <h1[,h2,...]> [--transport auto\|native_cli\|acp\|acpx] [--pool] [--allow-cooperative-readonly] [--trust-repo] [--provider p] [--model m] [--reasoning-effort low\|medium\|high\|xhigh] (--prompt\|--prompt-file) [--no-tmux] --json` |
+| `loopctl.py fanout` | **多 Harness 零落盘并发盲审** | `--repo <dir> [--workdir <wt>] --from <h> --to <h1,h2,...> [--transport auto\|native_cli\|acp\|acpx] [--concurrency 6] [--allow-cooperative-readonly] (--prompt\|--prompt-file) [--compact] --json` |
+| `loopctl.py loopd` | **常驻指纹校验查询守护 & 温 ACP 池** | `start \| stop \| status \| ping`（搭配 `build-fast` 编译零依赖 C 客户端 `scripts/bin/loopctl-fast` 实现 <3ms 热查询） |
+| `loopctl.py build-fast` | **编译 `loopctl-fast` 与 `.pyc` 字节码** | `[--json]`（有系统 `cc` 时编译 C 瘦客户端，无编译器时优雅降级为 Python） |
 | `loopctl.py providers` | **查看 CC Switch 上游 / 设备用链 / 清理** | `list [--harness h] [--queue-only] \| show --repo <d> \| set-fallback --harness h --providers csv \| cleanup` |
 | `loopctl.py failover` | **手动/故障热切上游并两级断点恢复** | `--repo <d> (--job-id id \| --harness h) [--to-provider p] [--recovery-mode auto\|resume\|checkpoint] [--reason txt] --json` |
-| `loopctl.py watch` | **零 Token 守候单任务/整波** | `--repo <dir> (--job-id id \| --wave w \| --jobs id1,id2 \| --all-active \| --harness h) [--auto-failover --fallback csv] [--stall-timeout 600] --json` |
-| `loopctl.py tmux` | 看板、接入、抓屏、停止 | `status \| dashboard \| attach [--job-id id] \| tail [--job-id id] [--lines 40] \| stop (--job-id id\|--all)` |
-| `loopctl.py view` | **纯只读回放任意端会话全文** | `[--repo dir] [--target all\|dialogue\|claude\|codex\|agy] [--claude-id id] [--codex-id id] [--agy-id id] [--job-id id] [--last 10] [--full]` |
+| `loopctl.py watch` | **零 Token 守候单任务/整波（macOS `kqueue`）** | `--repo <dir> (--job-id id \| --wave w \| --jobs id1,id2 \| --all-active \| --harness h) [--auto-failover --fallback csv] [--stall-timeout 600] [--compact] --json` |
+| `loopctl.py tmux` | 看板、接入、抓屏、停止 | `status [--compact] \| dashboard \| attach [--job-id id] \| tail [--job-id id] [--lines 40] \| stop (--job-id id\|--all)` |
+| `loopctl.py view` | **纯只读回放任意端会话（支持增量分页）** | `[--repo dir] [--target all\|dialogue\|claude\|codex\|agy] [--claude-id id] [--codex-id id] [--agy-id id] [--job-id id] [--last 10] [--since <seq>] [--compact] [--full]` |
 | `loopctl.py inspect` | 结构化只读切片 + 同步交卷 | `--harness <agy\|claude\|codex> --repo <dir> [--workdir <wt>] [--job-id id] [--sync-ledger] --json` |
 | `loopctl.py record` | 写入事件、终审与停机终态 | `--repo <dir> --role <r> --event <type> --summary <txt> [--verdict PASS\|NEEDS_FIX] [--exit-reason-code CODE] [--error-fingerprint fp] [--skip-ux] [--allow-dirty] [--allow-squashed] [--audit-stage auto\|full\|cui\|none] [--no-stop-workers] [--force] [--commits csv]` |
 | `loopctl.py contract` | **冻结/执行机器验收合约（SHA-256 锁）** | `arm --repo <d> --check "id=cmd" [--timeout 120] \| verify --repo <d> [--timeout 120] --json` |
@@ -72,7 +76,7 @@ metadata:
 
 ## 4. 通用纪律与防踩坑规则
 
-1. **只读咨询与派活粒度**：拿不准架构/接口时调用 `consult`（强制只读）；大方案做独立盲审时，只向对方传用户原话与必要背景，不传主控草稿；写代码用 `delegate`（同 `workdir` 防双写锁 + `HARNESS_LOOP_DEPTH < 2`），几十行内小改或与页面来回对接口的微调由主控直接改，只将接口定死的独立成块模块外派。
+1. **只读咨询、并发盲审与派活粒度**：拿不准架构/接口时调用 `consult`（强制只读，不支持原生只读沙箱的 Harness 在 macOS 自动套 `/usr/bin/sandbox-exec` 写拒护栏，无 OS 沙箱时 fail-closed 需显式 `--allow-cooperative-readonly`）；大方案多方盲审直接用 `fanout --to a,b,c`（或 `consult --to a,b,c`），各目标经匿名管道 `--blind-in-memory` 并发执行、执行期间零落盘确保互不可见，全部退出后再统一入账；写代码用 `delegate`（同 `workdir` 防双写锁 + `HARNESS_LOOP_DEPTH < 2`），几十行内小改由主控直接改。
 2. **零 Token 守候与严禁定时器轮询**：
    - `delegate`（异步派发）返回 `job_id` 与 `watch_cmd` 后，立即用后台命令（如 AGY `run_command` 设 `WaitMsBeforeAsync: 500`、`IsDaemon: false`）执行 `loopctl.py watch --repo <dir> (--job-id <id> | --wave <w>) --json`，随后**直接结束本轮**等待系统任务退出通知；**严禁**调用 `schedule` 设闹钟/定时器、写 `sleep` 循环或轮询 `tmux status`/`inspect`/`manage_task`。
    - `consult`（同步只读评审）本身阻塞至目标端返回，若被转入后台任务同样直接等待退出通知，**严禁**再设 `schedule` 定时器或轮询。

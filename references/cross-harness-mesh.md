@@ -4,19 +4,33 @@
 
 ---
 
-## 1. 跨端互调矩阵（内置 AGY ↔ Claude Code ↔ Codex；新 Harness 可插拔）
+## 1. 跨端互调矩阵（8 个内置本机 Harness + 官方 ACP Registry 预设）
 
-| 发起方 | 目标端 | 只读评审（`consult`） | 派活写码（`delegate`） | 实时进度（`inspect`） |
+| Harness ID | 支持传输 | 只读保障分级（`consult`） | 只读评审（`native_cli` / `acp`） | 派活写码（`delegate`） |
 |---|---|---|---|---|
-| 任意端 | **Antigravity (`agy`)** | `agy -p --mode plan --output-format json [--model <m>]` | `agy -p --mode accept-edits --output-format json [--model <m>]` | `inspect --harness agy --agy-id <id>` |
-| 任意端 | **Claude Code (`claude`)** | `claude -p --permission-mode plan --output-format json [--model <m>]` | `claude --bg -n <名>`（自动进 tmux 窗执行 `claude attach`） | `inspect --harness claude --workdir <wt>` |
-| 任意端 | **Codex (`codex`)** | `codex exec -C <workdir> -s read-only --json -o <reply.md> [-m <m>] [-c model_reasoning_effort="<lvl>"]` | `codex exec -C <workdir> -s workspace-write --json -o <last.md> [-m <m>] [-c model_reasoning_effort="<lvl>"]` | `inspect --harness codex --workdir <wt> [--job-id <id>]` |
+| **Antigravity (`agy`)** | `native_cli`, `acp` | `cli_enforced` | `agy --mode plan --sandbox --output-format stream-json -p <prompt>` / `agy acp` | `agy --mode accept-edits --output-format stream-json -p <prompt>` |
+| **Claude Code (`claude`)** | `native_cli`, `acpx` | `cli_enforced` | `claude -p --permission-mode plan --output-format stream-json` | `claude --bg -n <名>`（自动进 tmux 窗 `claude attach`） |
+| **Codex (`codex`)** | `native_cli`, `acpx` | `cli_enforced` | `codex exec -C <wt> -s read-only --json [-o <reply.md>]`（盲审省略 `-o`） | `codex exec -C <wt> -s workspace-write --json -o <last.md>` |
+| **Gemini CLI (`gemini`)** | `native_cli`, `acp`, `acpx` | `cli_enforced` | `gemini -p <prompt> -o stream-json --approval-mode plan --sandbox` / `gemini --acp` | `gemini -p <prompt> -o stream-json --approval-mode auto_edit` |
+| **OpenCode (`opencode`)** | `native_cli`, `acp`, `acpx` | `os_sandbox` | macOS `sandbox-exec` + `opencode run --format json --agent plan` / `opencode acp` | `opencode run --format json --dir <wt> -- <prompt>` |
+| **Kimi CLI (`kimi`)** | `native_cli`, `acp`, `acpx` | `os_sandbox` | macOS `sandbox-exec` + `kimi -p <prompt> --output-format stream-json`（2.x 禁 `-p` 与 `--plan` 同用） / `kimi acp` | `kimi -p <prompt> --output-format stream-json --yolo` |
+| **Grok CLI (`grok`)** | `native_cli`, `acp` | `cli_enforced` | `grok --cwd <wt> -p <prompt> --output-format streaming-json --permission-mode plan` / `grok --acp` | `grok --cwd <wt> -p <prompt> --output-format streaming-json --permission-mode acceptEdits` |
+| **ZeroClaw (`zeroclaw`)** | `native_cli` | `os_sandbox` | macOS `sandbox-exec` + `zeroclaw agent -m <prompt>` | `zeroclaw agent -m <prompt>` |
+
+> **二进制身份消歧**：`harness_registry.py` 按 `--version` / `--help` 关键词与排除词核验二进制身份（例如识别 `~/.local/bin/agent` 属于 `grok` 而非 `cursor`），并将指纹结果持久化到 `~/.cache/harness-loop/`，避免重复子进程探活。
+
+### 分层注册表与安全护栏（`harnesses.json`）
+
+1. **三层加载顺序**：内置 8 个 Harness + 官方 ACP Registry 预设 → 用户级配置（`~/.config/harness-loop/harnesses.json` 或 `HARNESS_LOOP_USER_CONFIG`）→ 仓库级配置（`<repo>/.agent-loop/harnesses.json`）。
+2. **仓库级防越权红线**：仓库级配置绝对禁止覆写内置 Harness 的命令、传输、探活参数或降级 `readonly_tier`；仓库自定义新 Harness 仅在用户显式传入 `--trust-repo` 时允许执行（`loopd` ACPPool 永远拒绝 `trust_repo` 与写模式）。
+3. **按需同步官方 ACP Registry**：运行 `loopctl.py harnesses sync-registry` 从 ACP Registry 拉取最新预设到本地缓存（默认离线零网络请求）。
 
 **`loopctl.py` 自动执行的护栏与记账**：
 1. 注入 `HARNESS_LOOP_DEPTH`（兼容旧变量 `AGY_LOOP_DEPTH`），默认限制嵌套 `< 2`；
 2. 写冲突检查按 **目标 `workdir` 精确隔离**：不同 `git worktree` 可并发派活，同一工作目录禁止双写；
 3. `fcntl.flock` + 原子写保障并发更新 `manifest.json` 与 `LATEST.md` 不丢记录；
-4. 所有 `consult` / `delegate` / `delivery` / `audit` 全量留痕进 `<repo>/.agent-loop/<run-id>/DIALOGUE.md`。
+4. 所有 `consult` / `fanout` / `delegate` / `delivery` / `audit` 全量留痕进 `<repo>/.agent-loop/<run-id>/DIALOGUE.md`；`fanout` 执行期间采用 `--blind-in-memory` 匿名管道、零落盘保证各兄弟端互不可见，全部退出后再统一入账与登记会话溯源。
+5. 高频状态查询可通过 `loopctl.py loopd start` + `scripts/bin/loopctl-fast` 走指纹校验 Unix-socket 缓存（<3ms），但仅加速编排控制面与本地查询，不改变云端大模型自身推理延迟。
 
 ---
 
