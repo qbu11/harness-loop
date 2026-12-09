@@ -605,8 +605,10 @@ def format_compact_events(
     *,
     since_cursor: int = 0,
     limit: int = 20,
+    forward_paginate: bool | None = None,
 ) -> dict[str, Any]:
-    sliced = [
+    """Format compact incremental ledger events without ever skipping unseen events during `--since` polling."""
+    all_after = [
         {
             "i": idx,
             "ts": ev.get("timestamp", ""),
@@ -617,14 +619,29 @@ def format_compact_events(
         for idx, ev in enumerate(events)
         if idx >= since_cursor and isinstance(ev, dict)
     ]
-    if limit > 0 and len(sliced) > limit:
-        sliced = sliced[-limit:]
+    # Forward-paginate whenever `--since` is active so consumers advance strictly to the last returned event!
+    use_fwd = (since_cursor > 0) if forward_paginate is None else bool(forward_paginate)
+    total = len(events)
+    if limit > 0 and len(all_after) > limit:
+        if use_fwd:
+            sliced = all_after[:limit]
+            next_idx = int(sliced[-1]["i"]) + 1
+            has_more = next_idx < total
+        else:
+            sliced = all_after[-limit:]
+            next_idx = total
+            has_more = False
+    else:
+        sliced = all_after
+        next_idx = total
+        has_more = False
     return {
         "ok": True,
         "compact": True,
         "since": since_cursor,
-        "cursor": f"ev:{len(events)}",
-        "total_events": len(events),
+        "cursor": f"ev:{next_idx}",
+        "has_more": has_more,
+        "total_events": total,
         "events": sliced,
     }
 

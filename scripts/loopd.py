@@ -192,6 +192,8 @@ class LoopDaemon:
         self._turn_lock = threading.Lock()
         self._active_turns = 0
         self._bound_sock_id: tuple[int, int] | None = None
+        self._wrote_pid_id: tuple[int, int] | None = None
+        self._wrote_token_id: tuple[int, int] | None = None
         self._lc_mod: Any = None
         self.acp_pool = acp_mod.ACPPool(idle_ttl_sec=180.0, max_workers=4)
 
@@ -229,7 +231,10 @@ class LoopDaemon:
 
     def _handle_status(self, args: dict[str, Any], *, fresh: bool) -> dict[str, Any] | bytes:
         lc = self._lc()
-        repo = Path(str(args.get("repo") or ".")).resolve()
+        raw_repo = str(args.get("repo") or "").strip()
+        if not raw_repo or not os.path.isabs(raw_repo):
+            return {"ok": False, "fallback": True, "error": "repo_must_be_absolute"}
+        repo = Path(raw_repo).resolve()
         run_id = args.get("run_id") or None
         raw_since = str(args.get("since") or "").strip()
         # Match `loopctl.py cmd_status`: passing `--since` automatically selects compact delta format!
@@ -306,8 +311,10 @@ class LoopDaemon:
             parts.append(_stat_sig(Path(repo_arg).resolve() / ".agent-loop" / "harnesses.json"))
         env_p = os.environ.get("PATH", "")
         parts.append(f"PATH={hash(env_p)}")
-        # Fingerprint ALL loaded specs (builtin + user + presets + untrusted repo entries), not just builtins!
-        reg = hreg.load_harness_registry(repo=repo_arg, trust_repo=False, include_presets=include_presets)
+        # Fingerprint ALL loaded specs (builtin + user + presets + untrusted repo entries), NEVER inheriting env trust!
+        reg = hreg.load_harness_registry(
+            repo=repo_arg, trust_repo=False, allow_env_trust=False, include_presets=include_presets
+        )
         for spec in reg.values():
             cands = hreg.find_all_executables_for_spec(spec, env_path=env_p)
             cand_sigs = ",".join(_stat_sig(Path(c)) for c in cands[:3])
@@ -330,7 +337,9 @@ class LoopDaemon:
         hit_b = self._get_cached_bytes(ck, fp, fresh=fresh)
         if hit_b is not None:
             return hit_b
-        rows = hreg.probe_harnesses(repo=repo_arg, trust_repo=False, include_presets=include_presets, fresh=fresh)
+        rows = hreg.probe_harnesses(
+            repo=repo_arg, trust_repo=False, allow_env_trust=False, include_presets=include_presets, fresh=fresh
+        )
         if installed_only:
             rows = [r for r in rows if r.get("installed")]
         out = perf.format_compact_harnesses(rows) if compact else {"ok": True, "count": len(rows), "harnesses": rows}
@@ -352,7 +361,9 @@ class LoopDaemon:
         hit_b = self._get_cached_bytes(ck, fp, fresh=fresh)
         if hit_b is not None:
             return hit_b
-        rows = hreg.probe_harnesses(repo=repo_arg, trust_repo=False, include_presets=True, fresh=fresh)
+        rows = hreg.probe_harnesses(
+            repo=repo_arg, trust_repo=False, allow_env_trust=False, include_presets=True, fresh=fresh
+        )
         installed = [r["id"] for r in rows if r.get("installed")]
         out = {
             "ok": True,
@@ -366,22 +377,28 @@ class LoopDaemon:
 
     def _handle_view_events(self, args: dict[str, Any], *, fresh: bool) -> dict[str, Any] | bytes:
         lc = self._lc()
-        repo = Path(str(args.get("repo") or ".")).resolve()
+        raw_repo = str(args.get("repo") or "").strip()
+        if not raw_repo or not os.path.isabs(raw_repo):
+            return {"ok": False, "fallback": True, "error": "repo_must_be_absolute"}
+        repo = Path(raw_repo).resolve()
         run_id = args.get("run_id") or None
-        since = perf.parse_since_cursor(args.get("since"))
+        raw_since = str(args.get("since") or "").strip()
+        since = perf.parse_since_cursor(raw_since)
         raw_last = args.get("last")
         last_n = 10 if (raw_last is None or raw_last == "") else max(int(raw_last), 0)
         run_dir = _resolve_run_dir_fast(repo, run_id)
         m_path = run_dir / "manifest.json"
         e_path = run_dir / "events.jsonl"
-        ck = f"view_ev:{run_dir}:{since}:{last_n}"
+        ck = f"view_ev:{run_dir}:{raw_since}:{last_n}"
         with lc._manifest_lock(run_dir, readonly=True):
-            fp = f"{_stat_sig(m_path)}|{_stat_sig(e_path)}:s={since}:l={last_n}"
+            fp = f"{_stat_sig(m_path)}|{_stat_sig(e_path)}:s={raw_since}:l={last_n}"
             hit_b = self._get_cached_bytes(ck, fp, fresh=fresh)
             if hit_b is not None:
                 return hit_b
             events = lc.load_events(run_dir)
-        out = perf.format_compact_events(events, since_cursor=since, limit=last_n)
+        out = perf.format_compact_events(
+            events, since_cursor=since, limit=last_n, forward_paginate=bool(raw_since)
+        )
         return self._put_cached(ck, fp, out)
 
     def _handle_dry_run(self, kind: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -402,7 +419,7 @@ class LoopDaemon:
         if not prompt.strip():
             raise ValueError("empty prompt")
         _resolve_run_dir_fast(repo, args.get("run_id") or None)
-        spec = hreg.resolve_harness_spec(to_h, repo=repo, trust_repo=False)
+        spec = hreg.resolve_harness_spec(to_h, repo=repo, trust_repo=False, allow_env_trust=False)
         if not spec.trusted:
             raise PermissionError(f"Untrusted repo harness {to_h!r}")
         # Identity-verified executable resolution (NEVER launches mismatched aliases like `agent`->`grok` as `cursor`)!
@@ -457,7 +474,7 @@ class LoopDaemon:
             raise ValueError("ACPPool requires an explicit non-empty --session-id (never shared for blind calls)")
         prompt = str(args.get("prompt") or "")
         allow_coop = bool(args.get("allow_cooperative_readonly", False))
-        spec = hreg.resolve_harness_spec(h_id, repo=None, trust_repo=False)
+        spec = hreg.resolve_harness_spec(h_id, repo=None, trust_repo=False, allow_env_trust=False)
         if not spec.trusted or spec.origin == "repo_config":
             raise PermissionError(f"Refusing untrusted/repo-defined harness {h_id!r} in loopd ACPPool")
         if "acp" not in spec.transports:
@@ -599,12 +616,35 @@ class LoopDaemon:
                 except OSError:
                     pass
 
+    def _register_active_socket_dir(self, add: bool) -> None:
+        """Record/remove custom socket parent dir in canonical 0600 registry so Seatbelt/ACP blocks it too."""
+        canon_dir = get_daemon_dir()
+        sock_parent_real = os.path.realpath(str(self.sock_path.parent))
+        if sock_parent_real == os.path.realpath(str(canon_dir)):
+            return
+        reg_file = canon_dir / "active_sockets.txt"
+        try:
+            existing: list[str] = []
+            if reg_file.is_file() and not os.path.islink(str(reg_file)):
+                existing = [l.strip() for l in reg_file.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
+            if add:
+                if sock_parent_real not in existing:
+                    existing.append(sock_parent_real)
+            else:
+                existing = [x for x in existing if x != sock_parent_real]
+            _atomic_write_private_text(reg_file, ("\n".join(existing) + "\n") if existing else "")
+        except OSError:
+            pass
+
     def serve_forever(self) -> None:
+        # Defense in depth: daemon process NEVER inherits repo trust elevation from environment!
+        os.environ.pop(hreg.TRUST_REPO_ENV, None)
         parent = self.sock_path.parent
         existed_before = parent.exists()
         parent.mkdir(parents=True, exist_ok=True)
-        # Only chmod parent dir if we just created it or it is the canonical cache daemon dir!
-        if (not existed_before) or (os.path.realpath(str(parent)) == os.path.realpath(str(get_daemon_dir()))):
+        canon_dir_real = os.path.realpath(str(get_daemon_dir()))
+        in_canon_dir = os.path.realpath(str(parent)) == canon_dir_real
+        if (not existed_before) or in_canon_dir:
             try:
                 os.chmod(str(parent), 0o700)
             except OSError:
@@ -615,6 +655,17 @@ class LoopDaemon:
             st_ex = os.lstat(str(self.sock_path))
             if not stat.S_ISSOCK(st_ex.st_mode) or st_ex.st_uid != os.getuid():
                 raise RuntimeError(f"Refusing to overwrite non-socket or unowned path: {self.sock_path}")
+
+        # Refuse to clobber unrelated pre-existing sidecar files outside canonical daemon dir!
+        for sidecar in (self.pid_path, self.token_path):
+            if os.path.lexists(str(sidecar)):
+                st_sc = os.lstat(str(sidecar))
+                if not stat.S_ISREG(st_sc.st_mode) or st_sc.st_uid != os.getuid():
+                    raise RuntimeError(f"Refusing to overwrite symlinked or unowned sidecar: {sidecar}")
+                if (not in_canon_dir) and (not os.path.lexists(str(self.lock_path))):
+                    raise RuntimeError(
+                        f"Refusing to overwrite unrelated pre-existing sidecar {sidecar} on fresh custom socket"
+                    )
 
         # Exclusive non-blocking endpoint lock prevents concurrent daemons from clobbering each other's socket!
         lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
@@ -627,10 +678,20 @@ class LoopDaemon:
 
         srv: socket.socket | None = None
         try:
-            # Safe to remove stale socket ONLY while holding exclusive endpoint lock & verified S_ISSOCK + UID!
             if os.path.lexists(str(self.sock_path)):
                 if not _verify_socket_endpoint_owned(self.sock_path):
                     raise RuntimeError(f"Refusing to remove non-socket path: {self.sock_path}")
+                # Probe whether ANY live listener (even non-loopd!) is active on this socket BEFORE unlinking!
+                probe_s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                probe_s.settimeout(0.3)
+                try:
+                    probe_s.connect(str(self.sock_path))
+                    raise RuntimeError(f"Refusing to unlink live Unix socket with active listener: {self.sock_path}")
+                except OSError as exc:
+                    if exc.errno not in (errno.ECONNREFUSED, errno.ENOENT):
+                        raise RuntimeError(f"Cannot confirm socket {self.sock_path} is stale ({exc})") from exc
+                finally:
+                    probe_s.close()
                 os.unlink(str(self.sock_path))
 
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -642,7 +703,12 @@ class LoopDaemon:
             srv.settimeout(0.5)
 
             _atomic_write_private_text(self.token_path, f"{self.auth_token}\n")
+            st_tk = os.lstat(str(self.token_path))
+            self._wrote_token_id = (int(st_tk.st_dev), int(st_tk.st_ino))
             _atomic_write_private_text(self.pid_path, f"{os.getpid()}\n")
+            st_pd = os.lstat(str(self.pid_path))
+            self._wrote_pid_id = (int(st_pd.st_dev), int(st_pd.st_ino))
+            self._register_active_socket_dir(add=True)
 
             def _on_term(_signum: int, _frame: Any) -> None:
                 self._stop_event.set()
@@ -672,20 +738,20 @@ class LoopDaemon:
                     srv.close()
                 except OSError:
                     pass
-            # Only unlink socket if its (dev, ino) still matches the exact socket we bound!
-            if self._bound_sock_id is not None and os.path.lexists(str(self.sock_path)):
-                try:
-                    st_now = os.lstat(str(self.sock_path))
-                    if (int(st_now.st_dev), int(st_now.st_ino)) == self._bound_sock_id:
-                        os.unlink(str(self.sock_path))
-                except OSError:
-                    pass
-            for p in (self.pid_path, self.token_path):
-                try:
-                    if os.path.lexists(str(p)) and not os.path.islink(str(p)):
-                        os.unlink(str(p))
-                except OSError:
-                    pass
+            # Only unlink endpoints/sidecars whose exact (dev, ino) matches what THIS instance wrote!
+            for p, owned_id in (
+                (self.sock_path, self._bound_sock_id),
+                (self.pid_path, self._wrote_pid_id),
+                (self.token_path, self._wrote_token_id),
+            ):
+                if owned_id is not None and os.path.lexists(str(p)):
+                    try:
+                        st_now = os.lstat(str(p))
+                        if (int(st_now.st_dev), int(st_now.st_ino)) == owned_id:
+                            os.unlink(str(p))
+                    except OSError:
+                        pass
+            self._register_active_socket_dir(add=False)
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
             except OSError:
@@ -750,6 +816,7 @@ def start_daemon_background(*, idle_timeout: float = DEFAULT_IDLE_TIMEOUT, sock_
     if existing and existing.get("ok"):
         return {"ok": True, "already_running": True, **existing}
     env = dict(os.environ)
+    env.pop(hreg.TRUST_REPO_ENV, None)
     env[DAEMON_SOCK_ENV] = str(sp)
     cmd = [sys.executable, str(Path(__file__).resolve()), "serve", "--socket", str(sp), "--idle-timeout", str(idle_timeout)]
     if hasattr(os, "posix_spawn"):

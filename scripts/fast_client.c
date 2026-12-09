@@ -156,8 +156,12 @@ static bool get_socket_path(char *out, size_t out_sz) {
     return n > 0 && (size_t)n < out_sz;
 }
 
-static bool resolve_repo_abs(const char *raw_repo, const char *cwd, char *out, size_t out_sz) {
+static bool resolve_repo_abs(const char *raw_repo, const char *cwd, bool empty_means_cwd, char *out, size_t out_sz) {
     if (!raw_repo || raw_repo[0] == '\0') {
+        if (empty_means_cwd) {
+            int n = snprintf(out, out_sz, "%s", cwd);
+            return n > 0 && (size_t)n < out_sz;
+        }
         out[0] = '\0';
         return true;
     }
@@ -361,8 +365,9 @@ int main(int argc, char **argv) {
     if (strcmp(daemon_cmd, "consult_dry_run") == 0 && !dry_run) fallback_python(argc, argv);
     if (strchr(to_h, ',') != NULL) fallback_python(argc, argv);
 
+    bool repo_defaults_cwd = (strcmp(daemon_cmd, "status") == 0 || strcmp(daemon_cmd, "view_events") == 0);
     char abs_repo[PATH_MAX];
-    if (!resolve_repo_abs(repo, cwd, abs_repo, sizeof(abs_repo))) fallback_python(argc, argv);
+    if (!resolve_repo_abs(repo, cwd, repo_defaults_cwd, abs_repo, sizeof(abs_repo))) fallback_python(argc, argv);
 
     char sock_path[PATH_MAX];
     if (!get_socket_path(sock_path, sizeof(sock_path))) fallback_python(argc, argv);

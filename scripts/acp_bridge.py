@@ -97,12 +97,26 @@ def _collect_git_paths_for_dir(target_dir: Path) -> list[Path]:
 
 
 def _collect_daemon_dirs() -> list[Path]:
-    """Return user-private loopd daemon directories that sandboxed processes MUST NOT read, write, or connect to."""
+    """Return user-private loopd daemon directories (default + registered custom sockets) to block in Seatbelt & ACP."""
     dirs: list[Path] = []
+    cache_roots: list[Path] = []
     cache_env = (os.environ.get("HARNESS_LOOP_CACHE_DIR") or "").strip()
     if cache_env:
-        dirs.append(Path(cache_env).expanduser() / "daemon")
-    dirs.append(Path.home() / ".cache" / "harness-loop" / "daemon")
+        cache_roots.append(Path(cache_env).expanduser())
+    cache_roots.append(Path.home() / ".cache" / "harness-loop")
+    for cr in cache_roots:
+        dd = cr / "daemon"
+        dirs.append(dd)
+        reg_file = dd / "active_sockets.txt"
+        try:
+            st = os.lstat(str(reg_file))
+            if (st.st_mode & 0o170000) == 0o100000 and st.st_uid == os.getuid():
+                for line in reg_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    p = line.strip()
+                    if p and os.path.isabs(p):
+                        dirs.append(Path(p))
+        except OSError:
+            pass
     sock_env = (os.environ.get("HARNESS_LOOP_DAEMON_SOCK") or "").strip()
     if sock_env:
         dirs.append(Path(sock_env).expanduser().parent)
@@ -320,6 +334,7 @@ class ACPClient:
         allow_cooperative_readonly: bool = False,
         use_sandbox: bool = True,
         extra_deny_write_paths: list[Path] | None = None,
+        extra_deny_read_paths: list[Path] | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.raw_argv = list(argv)
@@ -328,6 +343,10 @@ class ACPClient:
         self.on_update = on_update
         self.enforcement_mode = "write"
         self._pgid = 0
+        self._deny_read_real: tuple[str, ...] = tuple(
+            os.path.realpath(str(p)).rstrip("/") or "/"
+            for p in [*_collect_daemon_dirs(), *(extra_deny_read_paths or ())]
+        )
 
         if self.readonly and use_sandbox:
             self.argv, self.enforcement_mode = wrap_readonly_sandbox_argv(
@@ -335,6 +354,7 @@ class ACPClient:
                 self.workdir,
                 allow_cooperative_readonly=allow_cooperative_readonly,
                 extra_deny_write_paths=extra_deny_write_paths,
+                extra_deny_read_paths=extra_deny_read_paths,
             )
             self.env = sanitize_readonly_env(env)
         else:
@@ -399,7 +419,10 @@ class ACPClient:
             raise RuntimeError("ACP process stdin unavailable")
         raw_bytes = (_dumps_jsonl(obj) + "\n").encode("utf-8")
         deadline = time.monotonic() + max(float(timeout), 0.1)
-        with self._write_lock:
+        acquired = self._write_lock.acquire(timeout=max(min(float(timeout), 2.0), 0.1))
+        if not acquired:
+            raise TimeoutError(f"ACP stdin write lock busy after {timeout}s")
+        try:
             fd = self.proc.stdin.fileno()
             view = memoryview(raw_bytes)
             sent = 0
@@ -419,6 +442,8 @@ class ACPClient:
                 if n <= 0:
                     raise BrokenPipeError("ACP stdin closed during write")
                 sent += n
+        finally:
+            self._write_lock.release()
 
     def _read_stderr_loop(self) -> None:
         assert self.proc is not None and self.proc.stderr is not None
@@ -521,10 +546,19 @@ class ACPClient:
                     target = (self.workdir / target).resolve()
                 else:
                     target = target.resolve()
-                # Prevent path traversal outside workdir in read-only mode
+                # Prevent path traversal outside workdir AND block reading daemon credentials/sockets/blind dirs!
                 wd_real = self.workdir.resolve()
+                t_real_str = os.path.realpath(str(target))
                 if self.readonly and wd_real not in (target, *target.parents):
                     raise PermissionError(f"Read outside workdir denied: {target}")
+                for d_block in self._deny_read_real:
+                    if t_real_str == d_block or t_real_str.startswith(d_block + "/"):
+                        raise PermissionError(f"Read of protected path denied: {target}")
+                if target.suffix in (".token", ".sock", ".lock") and (
+                    (target.parent / f"{target.stem}.sock").exists()
+                    or (target.parent / f"{target.stem}.token").exists()
+                ):
+                    raise PermissionError(f"Read of daemon credential/endpoint denied: {target}")
                 content = target.read_text(encoding="utf-8", errors="replace")
                 line_start = params.get("line")
                 limit = params.get("limit")
@@ -775,9 +809,15 @@ def probe_acp_handshake(
     *,
     timeout: float = 10.0,
 ) -> dict[str, Any]:
-    """Perform a zero-model-cost ACP v1 `initialize` handshake and close immediately."""
+    """Perform a zero-model-cost ACP v1 `initialize` handshake inside Seatbelt read-only sandbox and close immediately."""
     t0 = time.monotonic()
-    client = ACPClient(argv, workdir, readonly=True, use_sandbox=False)
+    client = ACPClient(
+        argv,
+        workdir,
+        readonly=True,
+        use_sandbox=sandbox_exec_available(),
+        allow_cooperative_readonly=True,
+    )
     try:
         client.start()
         init_res = client.initialize(timeout=timeout)
@@ -813,6 +853,7 @@ def run_acpx_turn(
     timeout: float = 300.0,
     allow_cooperative_readonly: bool = False,
     extra_deny_write_paths: list[Path] | None = None,
+    extra_deny_read_paths: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Delegate an ACP turn to optional external `acpx` CLI when installed, with bounded PGID cleanup."""
     argv = [acpx_bin, agent_name]
@@ -828,6 +869,7 @@ def run_acpx_turn(
             workdir,
             allow_cooperative_readonly=allow_cooperative_readonly,
             extra_deny_write_paths=extra_deny_write_paths,
+            extra_deny_read_paths=extra_deny_read_paths,
         )
         env = sanitize_readonly_env(env)
 
@@ -1090,9 +1132,10 @@ def run_acp_turn(
     timeout: float = 300.0,
     allow_cooperative_readonly: bool = False,
     extra_deny_write_paths: list[Path] | None = None,
+    extra_deny_read_paths: list[Path] | None = None,
     stream_to_stdout: bool = False,
 ) -> dict[str, Any]:
-    """Run a single ACP v1 turn cleanly with SIGTERM/SIGINT graceful `session/cancel`."""
+    """Run a single ACP v1 turn cleanly with deadlock-free SIGTERM/SIGINT graceful `session/cancel`."""
     def _emit(ev: dict[str, Any]) -> None:
         if stream_to_stdout:
             sys.stdout.write(_dumps_jsonl(ev) + "\n")
@@ -1104,15 +1147,16 @@ def run_acp_turn(
         readonly=readonly,
         allow_cooperative_readonly=allow_cooperative_readonly,
         extra_deny_write_paths=extra_deny_write_paths,
+        extra_deny_read_paths=extra_deny_read_paths,
         on_update=_emit if stream_to_stdout else None,
     )
     prev_sigterm = None
     prev_sigint = None
     can_sig = threading.current_thread() is threading.main_thread()
     if can_sig:
+        # NEVER acquire locks or perform I/O inside signal handler (prevents self-deadlock on `_write_lock`!);
+        # raise KeyboardInterrupt so `with _write_lock` unwinds cleanly before `cancel()`/`close()` run!
         def _on_sig(signum: int, _frame: Any) -> None:
-            client.cancel()
-            client.close()
             raise KeyboardInterrupt(f"signal {signum}")
 
         prev_sigterm = signal.signal(signal.SIGTERM, _on_sig)
@@ -1144,6 +1188,12 @@ def run_acp_turn(
                 }
             )
         return res
+    except KeyboardInterrupt:
+        try:
+            client.cancel()
+        except Exception:
+            pass
+        raise
     finally:
         client.close()
         if can_sig:
@@ -1157,6 +1207,7 @@ def _cli_main() -> int:
     parser = argparse.ArgumentParser(description="ACP v1 stdio bridge CLI for harness-loop")
     parser.add_argument("--workdir", default=".")
     parser.add_argument("--deny-write-path", action="append", default=[], help="Extra paths to protect read-only in Seatbelt")
+    parser.add_argument("--deny-read-path", action="append", default=[], help="Extra paths to deny reading in Seatbelt & ACP")
     parser.add_argument("--prompt", default="")
     parser.add_argument("--prompt-file", default="")
     parser.add_argument("--session-id", default="")
@@ -1174,6 +1225,7 @@ def _cli_main() -> int:
 
     workdir = Path(args.workdir).resolve()
     extra_deny = [Path(p).resolve() for p in (args.deny_write_path or []) if str(p).strip()]
+    extra_deny_read = [Path(p).resolve() for p in (args.deny_read_path or []) if str(p).strip()]
     if args.cmd_json:
         argv = json.loads(args.cmd_json)
         if not isinstance(argv, list) or not all(isinstance(x, str) for x in argv):
@@ -1206,6 +1258,7 @@ def _cli_main() -> int:
                 timeout=args.timeout,
                 allow_cooperative_readonly=bool(args.allow_cooperative_readonly),
                 extra_deny_write_paths=extra_deny,
+                extra_deny_read_paths=extra_deny_read,
             )
             if args.stream_jsonl:
                 print(
@@ -1240,6 +1293,7 @@ def _cli_main() -> int:
         timeout=args.timeout,
         allow_cooperative_readonly=bool(args.allow_cooperative_readonly),
         extra_deny_write_paths=extra_deny,
+        extra_deny_read_paths=extra_deny_read,
         stream_to_stdout=bool(args.stream_jsonl),
     )
     if not args.stream_jsonl:

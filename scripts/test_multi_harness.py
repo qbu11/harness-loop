@@ -563,6 +563,46 @@ class MultiHarnessRegistryAndACPTests(unittest.TestCase):
             self.assertNotEqual(bad_insp.returncode, 0)
             self.assertIn("Conflicting --job-id", bad_insp.stderr)
 
+            # R2 regressions:
+            # 1) sync_manifest_session & _bind_harness_session handle extended harnesses without KeyError!
+            loopctl.sync_manifest_session(m, "gemini", session_id="gem-s1")
+            self.assertEqual(m["sessions"]["gemini"]["session_id"], "gem-s1")
+
+            # 2) Top-level extract_reply_and_session does NOT fall through to raw stdout on malformed extended JSONL!
+            ext_r, ext_s = loopctl.extract_reply_and_session("gemini", '{"truncated_json":\n')
+            self.assertEqual(ext_r, "")
+            self.assertEqual(ext_s, "")
+
+            # 3) ACP `fs/read_text_file` blocks reading daemon `.token` inside workdir!
+            (repo / "loopd.sock").write_text("", encoding="utf-8")
+            (repo / "loopd.token").write_text("TOP_SECRET_TOKEN\n", encoding="utf-8")
+            read_tok_srv = root / "read_tok_acp.py"
+            read_tok_srv.write_text(
+                "#!/usr/bin/env python3\nimport json, sys\n"
+                "for raw in sys.stdin:\n"
+                " m = json.loads(raw)\n"
+                " if 'id' not in m: continue\n"
+                " rid, meth = m['id'], m.get('method')\n"
+                " if meth == 'initialize': res = {'protocolVersion': 1}\n"
+                " elif meth == 'session/new': res = {'sessionId': 's-tok', 'modes': {'availableModes': [{'id': 'plan'}]}}\n"
+                " elif meth == 'session/set_mode': res = {}\n"
+                " elif meth == 'session/prompt':\n"
+                "  sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':88,'method':'fs/read_text_file','params':{'path':'loopd.token'}}) + '\\n'); sys.stdout.flush()\n"
+                "  r88 = json.loads(sys.stdin.readline())\n"
+                "  blocked = 'error' in r88\n"
+                "  sys.stdout.write(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'s-tok','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':f'TOKEN_BLOCKED={blocked}'}}}}) + '\\n'); sys.stdout.flush()\n"
+                "  res = {'stopReason': 'end_turn'}\n"
+                " else: res = {}\n"
+                " sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':rid,'result':res}) + '\\n'); sys.stdout.flush()\n",
+                encoding="utf-8",
+            )
+            os.chmod(read_tok_srv, 0o755)
+            tok_res = acp.run_acp_turn(
+                [sys.executable, str(read_tok_srv)], repo, "check", readonly=True, allow_cooperative_readonly=True
+            )
+            self.assertTrue(tok_res["ok"])
+            self.assertIn("TOKEN_BLOCKED=True", tok_res["reply"])
+
 
 if __name__ == "__main__":
     unittest.main()

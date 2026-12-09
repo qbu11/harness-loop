@@ -853,6 +853,21 @@ def save_manifest(run_dir: Path, manifest: dict[str, Any]) -> None:
     os.replace(tmp, target)
 
 
+def _ensure_session_slot(manifest: dict[str, Any], harness: str) -> dict[str, Any]:
+    """Ensure `manifest['sessions'][harness]` exists for any built-in or extended harness."""
+    sessions = manifest.setdefault("sessions", {})
+    if harness not in sessions or not isinstance(sessions.get(harness), dict):
+        if harness == "agy":
+            sessions[harness] = {"session_id": "", "transcript_path": "", "model": ""}
+        elif harness == "claude":
+            sessions[harness] = {"session_id": "", "bg_id": "", "name": "", "kind": "", "jsonl_path": "", "model": ""}
+        elif harness == "codex":
+            sessions[harness] = {"session_id": "", "name": "", "rollout_path": "", "model": ""}
+        else:
+            sessions[harness] = {"session_id": "", "model": "", "transcript_path": ""}
+    return sessions[harness]
+
+
 def sync_manifest_session(
     manifest: dict[str, Any],
     harness: str,
@@ -867,7 +882,7 @@ def sync_manifest_session(
 ) -> None:
     """Update unified sessions[harness] and sync legacy top-level fields."""
     ensure_manifest_v2(manifest)
-    slot = manifest["sessions"][harness]
+    slot = _ensure_session_slot(manifest, harness)
     if session_id:
         slot["session_id"] = session_id
     if model:
@@ -6300,18 +6315,20 @@ def build_consult_argv(
     repo_root: Path | None = None,
     trust_repo: bool = False,
     allow_cooperative_readonly: bool = False,
+    extra_deny_write_paths: list[Path] | None = None,
+    extra_deny_read_paths: list[Path] | None = None,
 ) -> list[str]:
     """Construct read-only consultation CLI or ACP argv for any registered harness."""
     h = str(to_harness or "").strip().lower()
     req_t = str(transport or "").strip().lower()
     if h not in ("agy", "claude", "codex") or req_t in ("acp", "acpx"):
+        if h == "claude" and req_t in ("acp", "acpx") and claude_settings_file:
+            raise ValueError("Claude CC Switch `--provider` isolation requires `--transport native_cli` (not acp/acpx)")
         spec = hreg.resolve_harness_spec(h, repo=repo_root or repo, trust_repo=trust_repo)
         binary = harness_bin(h, repo=repo_root or repo, trust_repo=trust_repo) or (spec.executables[0] if spec.executables else h)
-        extra_deny = (
-            [repo_root]
-            if (repo_root is not None and os.path.realpath(str(repo_root)) != os.path.realpath(str(repo)))
-            else None
-        )
+        deny_w: list[Path] = list(extra_deny_write_paths or ())
+        if repo_root is not None and os.path.realpath(str(repo_root)) != os.path.realpath(str(repo)):
+            deny_w.append(repo_root)
         plan = hadapt.build_consult_invocation(
             spec,
             binary,
@@ -6323,7 +6340,8 @@ def build_consult_argv(
             transport=req_t,
             timeout=int(timeout or 300),
             allow_cooperative_readonly=allow_cooperative_readonly,
-            extra_deny_write_paths=extra_deny,
+            extra_deny_write_paths=deny_w or None,
+            extra_deny_read_paths=extra_deny_read_paths,
         )
         return plan.argv
 
@@ -6396,6 +6414,8 @@ def build_delegate_argv(
     h = str(to_harness or "").strip().lower()
     req_t = str(transport or "").strip().lower()
     if h not in ("agy", "claude", "codex") or req_t in ("acp", "acpx"):
+        if h == "claude" and req_t in ("acp", "acpx") and claude_settings_file:
+            raise ValueError("Claude CC Switch `--provider` isolation requires `--transport native_cli` (not acp/acpx)")
         spec = hreg.resolve_harness_spec(h, repo=repo_root or repo, trust_repo=trust_repo)
         binary = harness_bin(h, repo=repo_root or repo, trust_repo=trust_repo) or (spec.executables[0] if spec.executables else h)
         plan = hadapt.build_delegate_invocation(
@@ -6478,8 +6498,8 @@ def extract_reply_and_session(
     reply = ""
     if harness not in ("agy", "claude", "codex") or '"type": "acp_result"' in stdout_text or '"type":"acp_result"' in stdout_text or '"type": "acp_update"' in stdout_text:
         ext_reply, ext_sid = hadapt.extract_extended_reply_and_session(harness, stdout_text, reply_file=reply_file)
-        if ext_reply or ext_sid:
-            return pf.redact_secret_like_strings(ext_reply), ext_sid
+        # Never fall through to raw stdout on malformed JSONL from extended/ACP harnesses!
+        return pf.redact_secret_like_strings(ext_reply), ext_sid
     if harness == "codex":
         for line in _iter_jsonl_lines(stdout_text):
             line = line.strip()
@@ -6786,7 +6806,7 @@ def _bind_harness_session(
 ) -> dict[str, Any]:
     # Perform potentially slow external discovery outside manifest lock
     snap = load_manifest(run_dir)
-    slot = snap["sessions"][harness]
+    slot = _ensure_session_slot(snap, harness)
     sid = session_id or slot.get("session_id") or ""
     norm_model = normalize_model(harness, model) if model else ""
     path_str = ""
@@ -10457,6 +10477,8 @@ def cmd_fanout(args: argparse.Namespace) -> int:
         raise ValueError("Multi-target fanout prohibits --session-id to enforce blind isolation")
     if getattr(args, "pool", False):
         raise ValueError("Multi-target fanout prohibits --pool to enforce blind isolation")
+    if (getattr(args, "provider", "") or "").strip():
+        raise ValueError("Multi-target fanout does not support single --provider override across heterogeneous harnesses")
 
     repo = Path(args.repo).resolve()
     run_dir = resolve_run_dir(repo, args.run_id)
@@ -10491,15 +10513,17 @@ def cmd_fanout(args: argparse.Namespace) -> int:
     prompt_file_arg = str(Path(args.prompt_file).resolve()) if (getattr(args, "prompt_file", "") or "").strip() else ""
 
     # Blind-isolation barrier (#7): record the shared prompt ONCE before any target starts,
-    # isolate every target's artifacts in a private 0700 temp scratch dir outside `<repo>/.agent-loop/`,
+    # isolate every target in its own private 0700 temp scratch dir (denied via Seatbelt & ACP to sibling workers),
     # and commit `cross_feedback` + session provenance ONLY AFTER ALL targets finish!
-    blind_root: Path | None = None
+    blind_dirs_by_target: dict[str, Path] = {}
     if not dry_run:
-        blind_root = Path(tempfile.mkdtemp(prefix="hl-fanout-blind-"))
-        try:
-            os.chmod(str(blind_root), 0o700)
-        except OSError:
-            pass
+        for t_id in targets:
+            td_one = Path(tempfile.mkdtemp(prefix=f"hl-blind-{t_id}-"))
+            try:
+                os.chmod(str(td_one), 0o700)
+            except OSError:
+                pass
+            blind_dirs_by_target[t_id] = td_one
         append_event(
             repo,
             run_dir,
@@ -10517,14 +10541,8 @@ def cmd_fanout(args: argparse.Namespace) -> int:
 
     def _run_one(target: str) -> dict[str, Any]:
         t0 = time.monotonic()
-        target_scratch: Path | None = None
-        if blind_root is not None:
-            target_scratch = blind_root / f"{target}-{secrets.token_hex(3)}"
-            target_scratch.mkdir(parents=True, exist_ok=True)
-            try:
-                os.chmod(str(target_scratch), 0o700)
-            except OSError:
-                pass
+        target_scratch = blind_dirs_by_target.get(target)
+        sibling_dirs = [p for k, p in blind_dirs_by_target.items() if k != target]
         cmd = [
             sys.executable,
             loopctl_py,
@@ -10547,6 +10565,8 @@ def cmd_fanout(args: argparse.Namespace) -> int:
         ]
         if target_scratch is not None:
             cmd.extend(["--blind-scratch-dir", str(target_scratch)])
+        for sib_p in sibling_dirs:
+            cmd.extend(["--blind-deny-dir", str(sib_p)])
         if use_tmux_arg is True:
             cmd.append("--tmux")
         else:
@@ -10670,8 +10690,9 @@ def cmd_fanout(args: argparse.Namespace) -> int:
                         },
                     )
     finally:
-        if blind_root is not None and blind_root.exists():
-            shutil.rmtree(str(blind_root), ignore_errors=True)
+        for td_one in blind_dirs_by_target.values():
+            if td_one.exists():
+                shutil.rmtree(str(td_one), ignore_errors=True)
 
     fanout_res["from"] = args.from_role
     fanout_res["dry_run"] = dry_run
@@ -10817,6 +10838,8 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 pass
 
     try:
+        if args.to == "claude" and eff_transport in ("acp", "acpx") and (provider_summary or runtime_info.get("settings_file")):
+            raise ValueError("Claude CC Switch `--provider` isolation requires `--transport native_cli` (not acp/acpx)")
         raw_reply_file = (
             pf.get_private_reply_path(str(manifest.get("run_id") or run_dir.name), job_id, "reply.raw.tmp")
             if (not args.dry_run and args.to == "codex")
@@ -10825,6 +10848,9 @@ def cmd_consult(args: argparse.Namespace) -> int:
         cli_model = model if (args.model or not provider_summary) else ""
         display_model = model or (provider_summary.get("model") if provider_summary else "") or ""
 
+        blind_deny_paths = [Path(p).resolve() for p in (getattr(args, "blind_deny_dir", None) or ()) if str(p).strip()]
+        if blind_scratch_dir is not None:
+            blind_deny_paths.append(blind_scratch_dir)
         argv = build_consult_argv(
             args.to,
             workdir,
@@ -10839,6 +10865,8 @@ def cmd_consult(args: argparse.Namespace) -> int:
             repo_root=repo,
             trust_repo=trust_repo,
             allow_cooperative_readonly=allow_coop_ro,
+            extra_deny_write_paths=blind_deny_paths or None,
+            extra_deny_read_paths=blind_deny_paths or None,
         )
     except BaseException:
         if not args.dry_run:
@@ -10923,8 +10951,18 @@ def cmd_consult(args: argparse.Namespace) -> int:
             timeout=float(args.timeout) + 15.0,
         )
         if not pool_resp or not pool_resp.get("ok"):
+            # Preserve consult provenance even if pooled turn failed after receiving a new session ID!
+            err_sid_p = str((pool_resp or {}).get("session_id") or "").strip()
+            if err_sid_p and err_sid_p != sid:
+                _record_consult_session_provenance(run_dir, err_sid_p, harness=args.to, job_id=job_id)
             err_p = (pool_resp or {}).get("error") or "loopd acp_pool_turn failed"
-            print(json.dumps({"ok": False, "job_id": job_id, "pooled": True, "error": err_p}, ensure_ascii=False, indent=2))
+            print(
+                json.dumps(
+                    {"ok": False, "job_id": job_id, "pooled": True, "session_id": err_sid_p or sid, "error": err_p},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
             return 1
         reply_p = str(pool_resp.get("reply") or "")
         final_sid_p = str(pool_resp.get("session_id") or sid)
@@ -11407,6 +11445,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 {
                     "ok": False,
                     "job_id": job_id,
+                    "session_id": created_consult_sid or new_sid,
                     "returncode": returncode,
                     "stderr": pf.redact_secret_like_strings(stderr_text.strip()),
                     "stdout": pf.redact_secret_like_strings(stdout_text.strip()),
@@ -11644,6 +11683,8 @@ def cmd_delegate(args: argparse.Namespace) -> int:
     raw_reply_file: Path | None = None
     fallback_providers: list[dict[str, Any]] = []
     try:
+        if to_harness == "claude" and eff_transport in ("acp", "acpx") and (provider_summary or runtime_info.get("settings_file")):
+            raise ValueError("Claude CC Switch `--provider` isolation requires `--transport native_cli` (not acp/acpx)")
         # Invariant (#7): allocate Codex private raw reply path inside the runtime cleanup guard AFTER CLI validation
         # and BEFORE reserving STARTING slot so any error leaves zero leaked runtime or reply artifacts!
         raw_reply_file = (
@@ -16147,8 +16188,11 @@ def cmd_view(args: argparse.Namespace) -> int:
     if (getattr(args, "compact", False) or (getattr(args, "since", "") or "").strip()) and not job_id and args.target in ("all", "dialogue"):
         with _manifest_lock(run_dir, readonly=True):
             events = load_events(run_dir)
-        since_idx = perf_mod.parse_since_cursor(getattr(args, "since", ""))
-        out_ev = perf_mod.format_compact_events(events, since_cursor=since_idx, limit=args.last)
+        raw_since = (getattr(args, "since", "") or "").strip()
+        since_idx = perf_mod.parse_since_cursor(raw_since)
+        out_ev = perf_mod.format_compact_events(
+            events, since_cursor=since_idx, limit=args.last, forward_paginate=bool(raw_since)
+        )
         print(json.dumps(out_ev, ensure_ascii=False, separators=(",", ":")))
         return 0
 
@@ -16276,35 +16320,38 @@ def cmd_inspect_generic(args: argparse.Namespace) -> int:
         if matched:
             job = matched[-1]
 
-    # Bind workdir & session_id authoritatively to `job`; reject conflicting overrides!
+    stdout_p = _safe_job_artifact_path((job or {}).get("stdout_jsonl"))
+    lm_p = _safe_job_artifact_path((job or {}).get("last_msg_file"))
+    ex_data = _is_job_exit_recorded(job) if job else None
+    liveness, _ = _probe_job_liveness(job, repo=repo) if job else ("STOPPED", "")
+    reply_txt = ""
+    found_sid = ""
+    if stdout_p is not None and stdout_p.exists():
+        ok_rd, raw_txt = _safe_read_job_artifact_text(stdout_p)
+        if ok_rd:
+            reply_txt, found_sid = extract_reply_and_session(harness, raw_txt, reply_file=lm_p)
+    elif lm_p is not None and lm_p.exists():
+        ok_lm, raw_lm = _safe_read_job_artifact_text(lm_p)
+        if ok_lm:
+            reply_txt = raw_lm.strip()
+
+    # Bind workdir & session_id authoritatively to `job` + its own log; reject conflicting overrides!
     if job is not None:
         job_wd_raw = str(job.get("workdir") or "").strip()
         workdir = Path(job_wd_raw).resolve() if job_wd_raw else repo
         if req_wd_raw and not _same_physical_dir(Path(req_wd_raw).resolve(), workdir):
             raise ValueError(f"Conflicting --workdir ({req_wd_raw}) and job {job.get('job_id')} workdir ({workdir})")
         job_sid = str(job.get("session_id") or "").strip()
-        if req_sid and job_sid and req_sid != job_sid:
-            raise ValueError(f"Conflicting --session-id ({req_sid}) and job {job.get('job_id')} session_id ({job_sid})")
-        sid = job_sid or req_sid
+        auth_job_sid = job_sid or found_sid
+        if req_sid and auth_job_sid and req_sid != auth_job_sid:
+            raise ValueError(
+                f"Conflicting --session-id ({req_sid}) and job {job.get('job_id')} authoritative session_id ({auth_job_sid})"
+            )
+        # For --sync-ledger, NEVER bind an unverified caller-supplied --session-id absent from manifest/log!
+        sid = auth_job_sid if bool(getattr(args, "sync_ledger", False)) else (auth_job_sid or req_sid)
     else:
         workdir = Path(req_wd_raw).resolve() if req_wd_raw else repo
         sid = req_sid or str((manifest.get("sessions") or {}).get(harness, {}).get("session_id") or "").strip()
-
-    stdout_p = _safe_job_artifact_path((job or {}).get("stdout_jsonl"))
-    lm_p = _safe_job_artifact_path((job or {}).get("last_msg_file"))
-    ex_data = _is_job_exit_recorded(job) if job else None
-    liveness, _ = _probe_job_liveness(job, repo=repo) if job else ("STOPPED", "")
-    reply_txt = ""
-    if stdout_p is not None and stdout_p.exists():
-        ok_rd, raw_txt = _safe_read_job_artifact_text(stdout_p)
-        if ok_rd:
-            reply_txt, found_sid = extract_reply_and_session(harness, raw_txt, reply_file=lm_p)
-            if found_sid and not sid:
-                sid = found_sid
-    elif lm_p is not None and lm_p.exists():
-        ok_lm, raw_lm = _safe_read_job_artifact_text(lm_p)
-        if ok_lm:
-            reply_txt = raw_lm.strip()
 
     if liveness == "ALIVE":
         norm_state = "RUNNING"
@@ -20142,6 +20189,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cons.add_argument("--timeout", type=int, default=300)
     _add_tmux_args(p_cons)
     p_cons.add_argument("--blind-scratch-dir", default="", help=argparse.SUPPRESS)
+    p_cons.add_argument("--blind-deny-dir", action="append", default=[], help=argparse.SUPPRESS)
     p_cons.add_argument("--allow-nested", action="store_true")
     p_cons.add_argument("--dry-run", action="store_true")
     p_cons.add_argument("--json", action="store_true")

@@ -654,6 +654,53 @@ class PerfEngineTests(unittest.TestCase):
             self.assertTrue(any("SECRET_ALPHA_999" in str(e.get("body", "")) for e in ev_after))
             self.assertTrue(any("BLIND_CLEAN_OK" in str(e.get("body", "")) for e in ev_after))
 
+            # R2 #13: `view --since` forward-paginates without skipping unseen events when >limit arrive!
+            for idx in range(12):
+                lc.append_event(repo, run_dir, role="agy", event="note", summary=f"pg-ev-{idx}", body="b")
+            pg1 = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "view", "--repo", str(repo), "--since", "ev:0", "--last", "5"],
+                capture_output=True, text=True, check=True,
+            )
+            d_pg1 = json.loads(pg1.stdout)
+            self.assertEqual(len(d_pg1["events"]), 5)
+            self.assertEqual(d_pg1["cursor"], "ev:5")
+            self.assertTrue(d_pg1["has_more"])
+            pg2 = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "view", "--repo", str(repo), "--since", d_pg1["cursor"], "--last", "5"],
+                capture_output=True, text=True, check=True,
+            )
+            d_pg2 = json.loads(pg2.stdout)
+            self.assertEqual(d_pg2["events"][0]["i"], 5)
+            self.assertEqual(d_pg2["cursor"], "ev:10")
+
+            # R2 #12: `loopctl-fast status --repo '' --compact` resolves from client cwd, NEVER daemon cwd!
+            repo_b = td_p / "repo_b"
+            repo_b.mkdir()
+            _git(repo_b, "init", "-b", "main")
+            _git(repo_b, "config", "user.email", "t@e.c")
+            _git(repo_b, "config", "user.name", "T")
+            (repo_b / "b.txt").write_text("b\n", encoding="utf-8")
+            _git(repo_b, "add", "b.txt")
+            _git(repo_b, "commit", "-m", "init-b")
+            ib = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "init", "--repo", str(repo_b), "--slug", "repo-b-run", "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            rb_run_id = json.loads(ib.stdout)["run_id"]
+            sock2 = td_p / "daemon2" / "loopd.sock"
+            st_d2 = ld.start_daemon_background(idle_timeout=60.0, sock_path=sock2)
+            self.assertTrue(st_d2.get("ok"), st_d2)
+            try:
+                env2 = dict(os.environ)
+                env2[ld.DAEMON_SOCK_ENV] = str(sock2)
+                p_empty_repo = subprocess.run(
+                    [str(fast_bin), "status", "--repo", "", "--compact"],
+                    cwd=str(repo_b), env=env2, capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(json.loads(p_empty_repo.stdout)["run_id"], rb_run_id)
+            finally:
+                ld.stop_daemon(sock_path=sock2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

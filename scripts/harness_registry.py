@@ -475,6 +475,7 @@ def _parse_custom_spec(
     origin: str,
     base: HarnessSpec | None,
     trust_repo: bool,
+    allow_env_trust: bool = True,
 ) -> HarnessSpec:
     if not is_valid_harness_id(hid):
         raise ValueError(f"[{origin}] Invalid harness id {hid!r} (must match {HARNESS_ID_RE.pattern})")
@@ -563,7 +564,7 @@ def _parse_custom_spec(
 
     trusted = True
     if is_repo and (base is None or base.origin != "builtin"):
-        trusted = bool(trust_repo or os.environ.get(TRUST_REPO_ENV) == "1")
+        trusted = bool(trust_repo or (allow_env_trust and os.environ.get(TRUST_REPO_ENV) == "1"))
 
     return HarnessSpec(
         id=hid,
@@ -690,6 +691,7 @@ def load_harness_registry(
     repo: Path | str | None = None,
     *,
     trust_repo: bool = False,
+    allow_env_trust: bool = True,
     include_presets: bool = True,
 ) -> dict[str, HarnessSpec]:
     """Load merged layered registry: builtin < presets < synced ACP < user_config < repo_config."""
@@ -709,7 +711,7 @@ def load_harness_registry(
     if user_cfg.exists():
         for hid, raw in _load_json_layer(user_cfg, origin="user_config").items():
             registry[hid] = _parse_custom_spec(
-                hid, raw, origin="user_config", base=registry.get(hid), trust_repo=True
+                hid, raw, origin="user_config", base=registry.get(hid), trust_repo=True, allow_env_trust=True
             )
 
     if repo is not None:
@@ -718,7 +720,12 @@ def load_harness_registry(
         if repo_cfg.exists():
             for hid, raw in _load_json_layer(repo_cfg, origin="repo_config").items():
                 registry[hid] = _parse_custom_spec(
-                    hid, raw, origin="repo_config", base=registry.get(hid), trust_repo=trust_repo
+                    hid,
+                    raw,
+                    origin="repo_config",
+                    base=registry.get(hid),
+                    trust_repo=trust_repo,
+                    allow_env_trust=allow_env_trust,
                 )
 
     return registry
@@ -729,11 +736,12 @@ def resolve_harness_spec(
     *,
     repo: Path | str | None = None,
     trust_repo: bool = False,
+    allow_env_trust: bool = True,
 ) -> HarnessSpec:
     hid = str(harness_id or "").strip().lower()
     if not is_valid_harness_id(hid):
         raise ValueError(f"Invalid harness id {harness_id!r}; expected lowercase [a-z0-9][a-z0-9_-]{{0,31}}")
-    reg = load_harness_registry(repo=repo, trust_repo=trust_repo)
+    reg = load_harness_registry(repo=repo, trust_repo=trust_repo, allow_env_trust=allow_env_trust)
     if hid not in reg:
         known = ", ".join(sorted(reg.keys()))
         raise ValueError(f"Unknown harness {hid!r}; registered harnesses: {known}")
@@ -773,13 +781,14 @@ def find_all_executables_for_spec(spec: HarnessSpec, *, env_path: str | None = N
                 if os.path.isfile(cand_p) and os.access(cand_p, os.X_OK):
                     cands.append(cand_p)
         for c in cands:
+            abs_c = os.path.abspath(c)
             try:
-                rp = os.path.realpath(c)
+                rp = os.path.realpath(abs_c)
             except OSError:
-                rp = c
+                rp = abs_c
             if rp not in seen_real:
                 seen_real.add(rp)
-                out.append(c)
+                out.append(abs_c)
     return out
 
 
@@ -1082,6 +1091,7 @@ def probe_harnesses(
     *,
     repo: Path | str | None = None,
     trust_repo: bool = False,
+    allow_env_trust: bool = True,
     include_presets: bool = True,
     harness_ids: list[str] | None = None,
     fresh: bool = False,
@@ -1089,7 +1099,9 @@ def probe_harnesses(
     max_workers: int = 8,
 ) -> list[dict[str, Any]]:
     """Probe registered harnesses in parallel with strict binary-fingerprint caching."""
-    reg = load_harness_registry(repo=repo, trust_repo=trust_repo, include_presets=include_presets)
+    reg = load_harness_registry(
+        repo=repo, trust_repo=trust_repo, allow_env_trust=allow_env_trust, include_presets=include_presets
+    )
     if harness_ids:
         selected = [reg[h] for h in harness_ids if h in reg]
     else:

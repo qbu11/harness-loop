@@ -153,6 +153,7 @@ def _build_acp_wrapper_argv(
     timeout: int = 300,
     allow_cooperative_readonly: bool = False,
     extra_deny_write_paths: list[Path] | None = None,
+    extra_deny_read_paths: list[Path] | None = None,
 ) -> list[str]:
     """Build supervised python `acp_bridge.py` CLI argv so ACP runs uniformly in consult, delegate, and tmux."""
     server_argv = [binary, *spec.acp_argv]
@@ -173,6 +174,8 @@ def _build_acp_wrapper_argv(
         argv.append("--readonly")
         for dp in extra_deny_write_paths or ():
             argv.extend(["--deny-write-path", str(dp)])
+        for drp in extra_deny_read_paths or ():
+            argv.extend(["--deny-read-path", str(drp)])
     if allow_cooperative_readonly:
         argv.append("--allow-cooperative-readonly")
     if session_id:
@@ -199,6 +202,7 @@ def build_consult_invocation(
     timeout: int = 300,
     allow_cooperative_readonly: bool = False,
     extra_deny_write_paths: list[Path] | None = None,
+    extra_deny_read_paths: list[Path] | None = None,
 ) -> InvocationPlan:
     """Build read-only consult invocation plan for any extended/ACP/custom harness."""
     eff_transport, fb_note = validate_harness_options(
@@ -225,6 +229,7 @@ def build_consult_invocation(
             timeout=timeout,
             allow_cooperative_readonly=allow_cooperative_readonly,
             extra_deny_write_paths=extra_deny_write_paths,
+            extra_deny_read_paths=extra_deny_read_paths,
         )
         return InvocationPlan(
             harness=spec.id,
@@ -267,6 +272,7 @@ def build_consult_invocation(
             workdir,
             allow_cooperative_readonly=allow_cooperative_readonly,
             extra_deny_write_paths=extra_deny_write_paths,
+            extra_deny_read_paths=extra_deny_read_paths,
         )
         return InvocationPlan(
             harness=hid,
@@ -320,6 +326,7 @@ def build_consult_invocation(
             workdir,
             allow_cooperative_readonly=allow_cooperative_readonly,
             extra_deny_write_paths=extra_deny_write_paths,
+            extra_deny_read_paths=extra_deny_read_paths,
         )
         return InvocationPlan(
             harness=hid,
@@ -340,6 +347,7 @@ def build_consult_invocation(
             workdir,
             allow_cooperative_readonly=allow_cooperative_readonly,
             extra_deny_write_paths=extra_deny_write_paths,
+            extra_deny_read_paths=extra_deny_read_paths,
         )
         return InvocationPlan(
             harness=hid,
@@ -376,6 +384,7 @@ def build_consult_invocation(
             workdir,
             allow_cooperative_readonly=allow_cooperative_readonly,
             extra_deny_write_paths=extra_deny_write_paths,
+            extra_deny_read_paths=extra_deny_read_paths,
         )
         return InvocationPlan(
             harness=hid,
