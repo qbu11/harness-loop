@@ -41,6 +41,9 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 import provider_failover as pf  # noqa: E402
 import exit_policy as ep_mod  # noqa: E402
+import acp_bridge as acp_mod  # noqa: E402
+import harness_registry as hreg  # noqa: E402
+import harness_adapters as hadapt  # noqa: E402
 
 
 SKILL_NAME = "harness-loop"
@@ -58,7 +61,28 @@ LATEST_MD_FILE = "LATEST.md"
 JOBS_DIR = "jobs"
 
 HARNESSES = ("agy", "claude", "codex")
+BUILTIN_HARNESSES = tuple(s.id for s in hreg.BUILTIN_HARNESS_SPECS)
 ROLES_WITH_USER = ("agy", "claude", "codex", "user")
+
+
+def _validate_harness_arg_type(raw: str) -> str:
+    val = str(raw or "").strip().lower()
+    if not val:
+        return ""
+    if not hreg.is_valid_harness_id(val):
+        raise argparse.ArgumentTypeError(
+            f"Invalid harness id {raw!r}; expected lowercase [a-z0-9][a-z0-9_-]{{0,31}}"
+        )
+    return val
+
+
+def _validate_role_arg_type(raw: str) -> str:
+    val = str(raw or "").strip().lower()
+    if val == "user" or hreg.is_valid_harness_id(val):
+        return val
+    raise argparse.ArgumentTypeError(
+        f"Invalid role {raw!r}; expected 'user' or valid harness id [a-z0-9][a-z0-9_-]{{0,31}}"
+    )
 
 CLAUDE_PROJECTS_ROOT = Path.home() / ".claude" / "projects"
 AGY_BRAIN_ROOT = Path.home() / ".gemini" / "antigravity" / "brain"
@@ -277,9 +301,25 @@ def tmux_bin() -> str | None:
     )
 
 
-def harness_bin(harness: str) -> str | None:
-    """Locate native CLI binary for the given harness."""
-    return {"agy": agy_bin, "claude": claude_bin, "codex": codex_bin}[harness]()
+def harness_bin(
+    harness: str,
+    *,
+    repo: Path | str | None = None,
+    trust_repo: bool = False,
+) -> str | None:
+    """Locate native CLI binary for any built-in, ACP preset, or configured harness."""
+    h = str(harness or "").strip().lower()
+    if h == "agy":
+        return agy_bin()
+    if h == "claude":
+        return claude_bin()
+    if h == "codex":
+        return codex_bin()
+    try:
+        spec = hreg.resolve_harness_spec(h, repo=repo, trust_repo=trust_repo)
+    except ValueError:
+        return None
+    return hreg.find_executable_for_spec(spec)
 
 
 def normalize_model(harness: str, raw: str | None) -> str:
@@ -293,7 +333,12 @@ def normalize_model(harness: str, raw: str | None) -> str:
     return MODEL_ALIASES.get(harness, {}).get(key, cleaned)
 
 
-def parse_role_spec(spec: str) -> dict[str, str]:
+def parse_role_spec(
+    spec: str,
+    *,
+    repo: Path | str | None = None,
+    trust_repo: bool = False,
+) -> dict[str, str]:
     """Parse '<harness>[:<model>]' spec into normalized harness + model dict."""
     raw = spec.strip()
     if ":" in raw:
@@ -301,12 +346,18 @@ def parse_role_spec(spec: str) -> dict[str, str]:
     else:
         harness_raw, model_raw = raw, ""
     harness = harness_raw.strip().lower()
-    if harness not in HARNESSES:
-        raise ValueError(f"Unsupported harness {harness!r}; choose from {HARNESSES}")
+    reg = hreg.load_harness_registry(repo=repo, trust_repo=trust_repo)
+    if harness not in reg:
+        raise ValueError(f"Unsupported harness {harness!r}; choose from {sorted(reg.keys())}")
     return {"harness": harness, "model": normalize_model(harness, model_raw)}
 
 
-def parse_track_spec(spec: str) -> tuple[str, dict[str, str]]:
+def parse_track_spec(
+    spec: str,
+    *,
+    repo: Path | str | None = None,
+    trust_repo: bool = False,
+) -> tuple[str, dict[str, str]]:
     """Parse '<track>=<harness>[:<model>]' into (track_name, role_spec)."""
     raw = spec.strip()
     if "=" not in raw:
@@ -315,7 +366,7 @@ def parse_track_spec(spec: str) -> tuple[str, dict[str, str]]:
     track = track_name.strip()
     if not track:
         raise ValueError(f"Empty track name in {spec!r}")
-    return track, parse_role_spec(role_raw)
+    return track, parse_role_spec(role_raw, repo=repo, trust_repo=trust_repo)
 
 
 def run_git(repo: Path, args: list[str], timeout: int = 10) -> tuple[int, str, str]:
@@ -834,6 +885,11 @@ def sync_manifest_session(
             slot["rollout_path"] = path
         if last_job_id:
             slot["last_job_id"] = last_job_id
+    else:
+        if path:
+            slot["log_path"] = path
+        if last_job_id:
+            slot["last_job_id"] = last_job_id
 
 
 def _iter_jsonl_lines(text: str) -> list[str]:
@@ -1077,6 +1133,24 @@ def format_all_harness_commands(manifest: dict[str, Any]) -> dict[str, dict[str,
         "claude": cc_cmds,
         "codex": codex_cmds,
     }
+    for h_key, h_slot in sessions.items():
+        if h_key in ("agy", "claude", "codex") or not isinstance(h_slot, dict):
+            continue
+        h_sid = str(h_slot.get("session_id") or "").strip()
+        if not h_sid:
+            continue
+        h_cmds: dict[str, str] = {}
+        try:
+            spec = hreg.resolve_harness_spec(h_key, repo=repo_str or None)
+            rcmd = hadapt.build_native_resume_command(spec, Path(repo_str) if repo_str else Path("."), h_sid)
+            if rcmd:
+                h_cmds["resume"] = rcmd
+        except ValueError:
+            pass
+        if repo_str:
+            h_cmds["inspect"] = f'python3 -B ~/.agents/skills/{SKILL_NAME}/scripts/loopctl.py inspect --harness {h_key} --repo "{repo_str}" --json'
+        if h_cmds:
+            out[h_key] = h_cmds
     tmux_sess = str(manifest.get("tmux_session") or "").strip()
     if not tmux_sess and manifest.get("jobs") and repo_str:
         tmux_sess = default_tmux_session_name(manifest, Path(repo_str))
@@ -1375,6 +1449,11 @@ def render_dialogue(repo: Path, run_dir: Path) -> Path:
         if cmds:
             cmd_parts = [f"`{v}`" for v in cmds.values()]
             lines.append(f"| **{label}** | {' · '.join(cmd_parts)} | 本地终端 / IDE |")
+    for h_key, cmds in all_cmds.items():
+        if h_key in ("agy", "claude", "codex", "tmux") or not cmds:
+            continue
+        cmd_parts = [f"`{v}`" for v in cmds.values()]
+        lines.append(f"| **接入 {h_key}** | {' · '.join(cmd_parts)} | 本地终端 / ACP |")
 
     jobs = [j for j in (manifest.get("jobs") or []) if isinstance(j, dict)]
     if jobs:
@@ -4724,6 +4803,9 @@ def _format_live_stream_line(harness: str, raw_line: str) -> str:
                 txt = str(obj.get("result") or obj.get("response") or obj.get("text") or obj.get("content") or "").strip()
                 if txt:
                     return f"\n[{hhmmss}] [{harness.upper()}]\n{txt}\n"
+                ext_line = hadapt.format_extended_live_stream_line(harness, stripped)
+                if ext_line:
+                    return f"[{hhmmss}] {ext_line}"
                 return ""
         except json.JSONDecodeError:
             pass
@@ -6181,10 +6263,33 @@ def build_consult_argv(
     reasoning_effort: str = "",
     claude_settings_file: str = "",
     timeout: int = 0,
+    transport: str = "",
+    repo_root: Path | None = None,
+    trust_repo: bool = False,
+    allow_cooperative_readonly: bool = False,
 ) -> list[str]:
-    """Construct read-only consultation CLI argv for agy, claude, or codex."""
-    binary = harness_bin(to_harness) or to_harness
-    if to_harness == "agy":
+    """Construct read-only consultation CLI or ACP argv for any registered harness."""
+    h = str(to_harness or "").strip().lower()
+    req_t = str(transport or "").strip().lower()
+    if h not in ("agy", "claude", "codex") or req_t in ("acp", "acpx"):
+        spec = hreg.resolve_harness_spec(h, repo=repo_root or repo, trust_repo=trust_repo)
+        binary = harness_bin(h, repo=repo_root or repo, trust_repo=trust_repo) or (spec.executables[0] if spec.executables else h)
+        plan = hadapt.build_consult_invocation(
+            spec,
+            binary,
+            repo,
+            prompt_text,
+            model=model,
+            session_id=session_id,
+            reasoning_effort=reasoning_effort,
+            transport=req_t,
+            timeout=int(timeout or 300),
+            allow_cooperative_readonly=allow_cooperative_readonly,
+        )
+        return plan.argv
+
+    binary = harness_bin(h) or h
+    if h == "agy":
         # Read-only consult strictly uses --mode plan --sandbox and NEVER passes --dangerously-skip-permissions
         argv = [binary, "-p", "--mode", "plan", "--sandbox", "--output-format", "stream-json"]
         if timeout and timeout > 0:
@@ -6242,10 +6347,32 @@ def build_delegate_argv(
     claude_settings_file: str = "",
     fork_session: bool = False,
     timeout: int = 0,
+    transport: str = "",
+    repo_root: Path | None = None,
+    trust_repo: bool = False,
 ) -> list[str]:
-    """Construct execution/write CLI argv for agy, claude, or codex."""
-    binary = harness_bin(to_harness) or to_harness
-    if to_harness == "claude":
+    """Construct execution/write CLI or ACP argv for any registered harness."""
+    h = str(to_harness or "").strip().lower()
+    req_t = str(transport or "").strip().lower()
+    if h not in ("agy", "claude", "codex") or req_t in ("acp", "acpx"):
+        spec = hreg.resolve_harness_spec(h, repo=repo_root or repo, trust_repo=trust_repo)
+        binary = harness_bin(h, repo=repo_root or repo, trust_repo=trust_repo) or (spec.executables[0] if spec.executables else h)
+        plan = hadapt.build_delegate_invocation(
+            spec,
+            binary,
+            repo,
+            prompt_text,
+            model=model,
+            session_id=session_id,
+            reasoning_effort=reasoning_effort,
+            sandbox=sandbox,
+            transport=req_t,
+            timeout=int(timeout or 600),
+        )
+        return plan.argv
+
+    binary = harness_bin(h) or h
+    if h == "claude":
         if sync:
             argv = [binary, "-p", "--permission-mode", "acceptEdits", "--output-format", "stream-json", "--verbose"]
             if session_id:
@@ -6306,6 +6433,10 @@ def extract_reply_and_session(
     """Extract reply body and discovered session/thread ID from single-JSON or stream-JSON CLI output."""
     sid = ""
     reply = ""
+    if harness not in ("agy", "claude", "codex") or '"type": "acp_result"' in stdout_text or '"type":"acp_result"' in stdout_text or '"type": "acp_update"' in stdout_text:
+        ext_reply, ext_sid = hadapt.extract_extended_reply_and_session(harness, stdout_text, reply_file=reply_file)
+        if ext_reply or ext_sid:
+            return pf.redact_secret_like_strings(ext_reply), ext_sid
     if harness == "codex":
         for line in _iter_jsonl_lines(stdout_text):
             line = line.strip()
@@ -6416,17 +6547,17 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     tracks: dict[str, dict[str, str]] = {}
     for raw_t in getattr(args, "track", None) or []:
-        t_name, t_spec = parse_track_spec(raw_t)
+        t_name, t_spec = parse_track_spec(raw_t, repo=repo)
         tracks[t_name] = t_spec
 
     roster: dict[str, Any] = {
-        "architect": parse_role_spec(args.architect),
-        "executor": parse_role_spec(args.executor),
-        "verifier": parse_role_spec(args.verifier),
+        "architect": parse_role_spec(args.architect, repo=repo),
+        "executor": parse_role_spec(args.executor, repo=repo),
+        "verifier": parse_role_spec(args.verifier, repo=repo),
         "tracks": tracks,
     }
     if args.advisor:
-        roster["advisor"] = parse_role_spec(args.advisor)
+        roster["advisor"] = parse_role_spec(args.advisor, repo=repo)
 
     docs = [d.strip() for d in (args.docs or "").split(",") if d.strip()]
     base_commit = args.base_commit or git_head_short(repo)
@@ -6444,12 +6575,14 @@ def cmd_init(args: argparse.Namespace) -> int:
         r_spec = roster.get(k_role)
         if isinstance(r_spec, dict) and r_spec.get("model"):
             h = r_spec["harness"]
-            if not sessions[h].get("model"):
-                sessions[h]["model"] = r_spec["model"]
+            slot = sessions.setdefault(h, {"session_id": "", "model": "", "name": "", "log_path": "", "last_job_id": ""})
+            if not slot.get("model"):
+                slot["model"] = r_spec["model"]
     for t_spec in tracks.values():
         h = t_spec["harness"]
-        if t_spec.get("model") and not sessions[h].get("model"):
-            sessions[h]["model"] = t_spec["model"]
+        slot = sessions.setdefault(h, {"session_id": "", "model": "", "name": "", "log_path": "", "last_job_id": ""})
+        if t_spec.get("model") and not slot.get("model"):
+            slot["model"] = t_spec["model"]
 
     tmux_sess = sanitize_tmux_name(args.tmux_session, max_len=36) if getattr(args, "tmux_session", "") else f"{TMUX_SESSION_PREFIX}{sanitize_tmux_name(args.slug or repo.name, max_len=28)}"
 
@@ -6513,16 +6646,18 @@ def cmd_set_roster(args: argparse.Namespace) -> int:
         for role_key in ("architect", "executor", "verifier", "advisor"):
             val = getattr(args, role_key, "")
             if val:
-                spec = parse_role_spec(val)
+                spec = parse_role_spec(val, repo=repo)
                 manifest["roster"][role_key] = spec
                 if spec["model"]:
-                    manifest["sessions"][spec["harness"]]["model"] = spec["model"]
+                    slot = manifest["sessions"].setdefault(spec["harness"], {"session_id": "", "model": "", "name": "", "log_path": "", "last_job_id": ""})
+                    slot["model"] = spec["model"]
                 changes[role_key] = spec
         for raw_t in getattr(args, "track", None) or []:
-            t_name, t_spec = parse_track_spec(raw_t)
+            t_name, t_spec = parse_track_spec(raw_t, repo=repo)
             manifest["roster"].setdefault("tracks", {})[t_name] = t_spec
             if t_spec["model"]:
-                manifest["sessions"][t_spec["harness"]]["model"] = t_spec["model"]
+                slot = manifest["sessions"].setdefault(t_spec["harness"], {"session_id": "", "model": "", "name": "", "log_path": "", "last_job_id": ""})
+                slot["model"] = t_spec["model"]
             changes[f"track:{t_name}"] = t_spec
         if not changes:
             print(json.dumps({"ok": False, "error": "no roster role or track flags provided"}, ensure_ascii=False), file=sys.stderr)
@@ -9348,6 +9483,8 @@ def _spawn_worker_job(
 
     rt = runtime_info or {}
     claude_settings_file = str(rt.get("settings_file") or "")
+    req_transport = str(extra.get("transport") or "").strip().lower()
+    trust_repo_flag = bool(extra.pop("trust_repo", False))
     argv = build_delegate_argv(
         to_harness,
         workdir,
@@ -9361,6 +9498,9 @@ def _spawn_worker_job(
         reasoning_effort=reasoning_effort,
         claude_settings_file=claude_settings_file,
         fork_session=fork_session,
+        transport=req_transport,
+        repo_root=repo,
+        trust_repo=trust_repo_flag,
     )
 
     env_unset = [str(k) for k in (rt.get("env_unset") or ())]
@@ -9410,7 +9550,7 @@ def _spawn_worker_job(
             "job_id": job_id,
         }
 
-    if to_harness == "claude":
+    if to_harness == "claude" and req_transport not in ("acp", "acpx"):
         cc_base_log_path = str(extra.get("baseline_log_path") or "")
         cc_base_log_off = int(extra.get("baseline_log_offset") or 0)
         if sid and not cc_base_log_path:
@@ -10233,6 +10373,22 @@ def cmd_consult(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "error": "empty prompt"}, ensure_ascii=False), file=sys.stderr)
         return 1
 
+    req_transport = (getattr(args, "transport", "") or "").strip().lower()
+    trust_repo = bool(getattr(args, "trust_repo", False))
+    allow_coop_ro = bool(getattr(args, "allow_cooperative_readonly", False))
+    to_harness_id = str(args.to or "").strip().lower()
+    to_spec = hreg.resolve_harness_spec(to_harness_id, repo=repo, trust_repo=trust_repo)
+    eff_transport, transport_fb = hadapt.validate_harness_options(
+        to_spec,
+        mode="consult",
+        model=resolve_harness_model(manifest, to_harness_id, args.model),
+        reasoning_effort=(getattr(args, "reasoning_effort", "") or "").strip().lower(),
+        session_id=(args.session_id or "").strip(),
+        transport=req_transport,
+        allow_cooperative_readonly=allow_coop_ro,
+    )
+    args.to = to_spec.id
+
     model = resolve_harness_model(manifest, args.to, args.model)
     reasoning_effort = (getattr(args, "reasoning_effort", "") or "").strip().lower()
     # Consult defaults to a fresh read-only session unless --session-id is explicitly requested
@@ -10248,7 +10404,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
     spec_file = jobs_dir / f"{job_id}.spec.json"
     prompt_file = run_dir / f"CONSULT-{job_id}.md"
 
-    if not args.dry_run and not harness_bin(args.to):
+    if not args.dry_run and not harness_bin(args.to, repo=repo, trust_repo=trust_repo):
         print(json.dumps({"ok": False, "error": f"{args.to} CLI not found"}, ensure_ascii=False), file=sys.stderr)
         return 1
 
@@ -10303,11 +10459,25 @@ def cmd_consult(args: argparse.Namespace) -> int:
             reasoning_effort=reasoning_effort,
             claude_settings_file=str(runtime_info.get("settings_file") or ""),
             timeout=int(args.timeout),
+            transport=eff_transport,
+            repo_root=repo,
+            trust_repo=trust_repo,
+            allow_cooperative_readonly=allow_coop_ro,
         )
     except BaseException:
         if not args.dry_run:
             _cleanup_consult_prelaunch_artifacts()
         raise
+
+    ro_enforcement = (
+        "acp_permission_and_sandbox"
+        if eff_transport in ("acp", "acpx")
+        else (
+            "cli_enforced"
+            if to_spec.readonly_tier == "cli_enforced"
+            else ("macos_sandbox_exec" if acp_mod.sandbox_exec_available() else "cooperative_only_explicit")
+        )
+    )
 
     # --dry-run must have strictly ZERO disk or ledger side effects
     if args.dry_run:
@@ -10317,6 +10487,9 @@ def cmd_consult(args: argparse.Namespace) -> int:
             "job_id": job_id,
             "from": args.from_role,
             "to": args.to,
+            "transport": eff_transport,
+            "transport_fallback": transport_fb,
+            "readonly_enforcement": ro_enforcement,
             "workdir": str(workdir),
             "branch": branch,
             "tmux": use_tmux,
@@ -10358,7 +10531,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
         _cleanup_consult_prelaunch_artifacts()
         raise
 
-    env_unset = [str(k) for k in (runtime_info.get("env_unset") or ())]
+    env_unset = list(dict.fromkeys([str(k) for k in (runtime_info.get("env_unset") or ())] + list(acp_mod.GIT_INJECTION_ENV_VARS)))
     env_unset_prefixes = [str(p) for p in (runtime_info.get("env_unset_prefixes") or ())]
     env_overrides: dict[str, str] = {
         str(k): str(v) for k, v in (runtime_info.get("env_overrides") or {}).items()
@@ -10890,8 +11063,12 @@ def cmd_delegate(args: argparse.Namespace) -> int:
         r_spec = (manifest.get("roster") or {}).get(args.role_name)
         if isinstance(r_spec, dict) and r_spec.get("harness"):
             to_harness = str(r_spec["harness"])
-    if to_harness not in HARNESSES:
-        raise ValueError(f"Specify --to <{'|'.join(HARNESSES)}> or valid --track")
+    trust_repo = bool(getattr(args, "trust_repo", False))
+    req_transport = (getattr(args, "transport", "") or "").strip().lower()
+    if not to_harness:
+        raise ValueError("Specify --to <harness> or valid --track")
+    to_spec = hreg.resolve_harness_spec(to_harness, repo=repo, trust_repo=trust_repo)
+    to_harness = to_spec.id
 
     workdir = Path(args.workdir).resolve() if getattr(args, "workdir", "") else repo
     if not workdir.exists():
@@ -10942,7 +11119,15 @@ def cmd_delegate(args: argparse.Namespace) -> int:
     prompt_file = run_dir / f"DELEGATE-{job_id}.md"
     session_name = args.name or f"{manifest.get('slug')}: {label or track or args.role_name} [{rand4}]"
 
-    if not args.dry_run and not harness_bin(to_harness):
+    eff_transport, transport_fb = hadapt.validate_harness_options(
+        to_spec,
+        mode="delegate",
+        model=model,
+        reasoning_effort=reasoning_effort,
+        session_id=sid,
+        transport=req_transport,
+    )
+    if not args.dry_run and not harness_bin(to_harness, repo=repo, trust_repo=trust_repo):
         print(json.dumps({"ok": False, "error": f"{to_harness} CLI not found"}, file=sys.stderr, ensure_ascii=False))
         return 1
 
@@ -10953,7 +11138,7 @@ def cmd_delegate(args: argparse.Namespace) -> int:
     pid_file = jobs_dir / f"{job_id}.pid.json"
     exit_file = jobs_dir / f"{job_id}.exit.json"
     spec_file = jobs_dir / f"{job_id}.spec.json"
-    del_backend = "claude_bg" if (to_harness == "claude" and not sync_mode) else "wrapper"
+    del_backend = "claude_bg" if (to_harness == "claude" and not sync_mode and eff_transport == "native_cli") else "wrapper"
 
     # Validate explicit --tmux availability and --fallback selectors BEFORE materializing credentials or reply files!
     use_tmux = _should_use_tmux(getattr(args, "tmux", None)) if not args.dry_run else bool(
@@ -11020,6 +11205,9 @@ def cmd_delegate(args: argparse.Namespace) -> int:
             reasoning_effort=reasoning_effort,
             claude_settings_file=str(runtime_info.get("settings_file") or ""),
             timeout=int(args.timeout) if sync_mode else 0,
+            transport=eff_transport,
+            repo_root=repo,
+            trust_repo=trust_repo,
         )
     except BaseException:
         if raw_reply_file is not None:
@@ -11042,6 +11230,8 @@ def cmd_delegate(args: argparse.Namespace) -> int:
             "job_id": job_id,
             "from": args.from_role,
             "to": to_harness,
+            "transport": eff_transport,
+            "transport_fallback": transport_fb,
             "role_name": args.role_name,
             "rework": is_rework,
             "round": next_round,
@@ -11238,6 +11428,8 @@ def cmd_delegate(args: argparse.Namespace) -> int:
                     "pre_existing_claude_ids": pre_existing_claude_ids,
                     "pre_claude_snapshot_ok": bool(claude_agents_checked[0]),
                     "raw_reply_file": str(raw_reply_file) if raw_reply_file else "",
+                    "transport": eff_transport,
+                    "trust_repo": trust_repo,
                 },
             )
         except BaseException as exc:
@@ -15580,12 +15772,100 @@ def cmd_view(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_inspect_generic(args: argparse.Namespace) -> int:
+    """Inspect any extended/ACP/custom harness job from manifest, stdout_jsonl, and exit_file."""
+    repo = Path(args.repo).resolve()
+    harness = str(args.harness or "").strip().lower()
+    run_dir = resolve_run_dir(repo, args.run_id)
+    manifest = load_manifest(run_dir)
+    jobs = [j for j in (manifest.get("jobs") or []) if isinstance(j, dict)]
+    job: dict[str, Any] | None = None
+    req_jid = str(getattr(args, "job_id", "") or "").strip()
+    if req_jid:
+        job = _find_job_in_manifest(manifest, req_jid)
+        if job is None:
+            raise FileNotFoundError(f"Job not found: {req_jid}")
+    else:
+        matched = [j for j in jobs if str(j.get("harness") or "").strip().lower() == harness]
+        if matched:
+            job = matched[-1]
+    workdir = Path(str(getattr(args, "workdir", "") or (job or {}).get("workdir") or repo)).resolve()
+    sid = str(getattr(args, "session_id", "") or (job or {}).get("session_id") or (manifest.get("sessions") or {}).get(harness, {}).get("session_id") or "").strip()
+    stdout_p = _safe_job_artifact_path((job or {}).get("stdout_jsonl"))
+    lm_p = _safe_job_artifact_path((job or {}).get("last_msg_file"))
+    ex_data = _is_job_exit_recorded(job) if job else None
+    liveness, _ = _probe_job_liveness(job, repo=repo) if job else ("STOPPED", "")
+    reply_txt = ""
+    if stdout_p is not None and stdout_p.exists():
+        ok_rd, raw_txt = _safe_read_job_artifact_text(stdout_p)
+        if ok_rd:
+            reply_txt, found_sid = extract_reply_and_session(harness, raw_txt, reply_file=lm_p)
+            if found_sid and not sid:
+                sid = found_sid
+    elif lm_p is not None and lm_p.exists():
+        ok_lm, raw_lm = _safe_read_job_artifact_text(lm_p)
+        if ok_lm:
+            reply_txt = raw_lm.strip()
+
+    if liveness == "ALIVE":
+        norm_state = "RUNNING"
+    elif isinstance(ex_data, dict):
+        norm_state = "IDLE_COMPLETED" if _exit_data_is_clean_completed(ex_data) else _exit_data_status(ex_data)
+    elif job and str(job.get("status") or "").upper() == "COMPLETED":
+        norm_state = "IDLE_COMPLETED"
+    elif job:
+        norm_state = str(job.get("status") or "UNKNOWN")
+    else:
+        norm_state = "NO_JOB"
+
+    synced = False
+    if bool(getattr(args, "sync_ledger", False)) and job is not None and norm_state == "IDLE_COMPLETED" and reply_txt:
+        allow_sync, _ = _job_allows_delivery_sync(job, require_completed=False)
+        if allow_sync and not _is_consult_job_or_session(run_dir, manifest, job=job, job_id=str(job.get("job_id") or ""), sid=sid):
+            msg_ts = _stable_artifact_reply_ts(job, stdout_p, lm_p)
+            synced = _sync_watch_delivery(
+                repo,
+                run_dir,
+                harness,
+                sid=sid,
+                model=str(job.get("model") or ""),
+                log_path=stdout_p,
+                last_msg={"role": harness, "timestamp": msg_ts, "text": reply_txt},
+                commits_since_base=git_commits_since(workdir, manifest.get("base_commit_full") or manifest.get("base_commit") or ""),
+                workdir=workdir,
+                job_id=str(job.get("job_id") or ""),
+            )
+
+    out = {
+        "harness": harness,
+        "repo": str(repo),
+        "workdir": str(workdir),
+        "job_id": str((job or {}).get("job_id") or ""),
+        "normalized_state": norm_state,
+        "session_id": sid,
+        "job_alive": liveness == "ALIVE",
+        "latest_job": job,
+        "reply_preview": reply_txt[:600],
+        "git_status_short": git_status_short(workdir) if workdir.exists() else [],
+        "synced_to_ledger": synced,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(f"[{harness}] state={norm_state} job={out['job_id'] or '-'} sid={sid or '-'}")
+        if reply_txt:
+            print(reply_txt[:600])
+    return 0
+
+
 def cmd_inspect(args: argparse.Namespace) -> int:
     if args.harness == "agy":
         return cmd_inspect_agy(args)
     if args.harness == "claude":
         return cmd_inspect_cc(args)
-    return cmd_inspect_codex(args)
+    if args.harness == "codex":
+        return cmd_inspect_codex(args)
+    return cmd_inspect_generic(args)
 
 
 def parse_iso_epoch(ts: str | None) -> float:
@@ -18813,31 +19093,66 @@ def _probe_bin_version(bin_path: str | None, flag: str = "--version") -> str:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    """Read-only environment, binary, symlink, and brain-root self-check."""
+    """Read-only environment, binary, multi-harness, symlink, and brain-root self-check."""
     skill_root = Path(__file__).resolve().parent.parent
     canonical_real = os.path.realpath(str(skill_root))
+    fresh = bool(getattr(args, "fresh", False))
+    repo_arg = getattr(args, "repo", None)
 
-    bin_checks = {
-        "agy": agy_bin(),
-        "claude": claude_bin(),
-        "codex": codex_bin(),
-        "tmux": tmux_bin(),
-        "git": shutil.which("git"),
-        "pgrep": shutil.which("pgrep"),
-    }
+    # Parallel fingerprint-cached probe across all registered harnesses!
+    harness_probes = hreg.probe_harnesses(
+        repo=repo_arg,
+        trust_repo=bool(getattr(args, "trust_repo", False)),
+        include_presets=True,
+        fresh=fresh,
+    )
+    probe_by_id = {p["id"]: p for p in harness_probes}
+
+    # Preserve exact `binaries` schema for agy/claude/codex/tmux/git/pgrep + add all local harnesses
     binaries: dict[str, dict[str, Any]] = {}
-    for name, path in bin_checks.items():
-        if not path or name == "pgrep":
-            version = ""
-        elif name == "tmux":
-            version = _probe_bin_version(path, "-V")
-        else:
-            version = _probe_bin_version(path, "--version")
+    for h_id in BUILTIN_HARNESSES:
+        p = probe_by_id.get(h_id)
+        if p:
+            binaries[h_id] = {
+                "installed": bool(p["installed"]),
+                "path": p.get("path") or "",
+                "version": p.get("version") or "",
+                "acp_supported": bool(p.get("acp_supported")),
+                "readonly_tier": p.get("readonly_tier") or "",
+                "cached": bool(p.get("cached")),
+            }
+
+    # Probe system tools in parallel only on cache miss (lightweight)
+    sys_tools = {
+        "tmux": (tmux_bin(), "-V"),
+        "git": (shutil.which("git"), "--version"),
+        "pgrep": (shutil.which("pgrep"), ""),
+        "acpx": (hreg.detect_acpx_binary(), "--version"),
+        "sandbox-exec": (acp_mod.SANDBOX_EXEC_BIN if acp_mod.sandbox_exec_available() else None, ""),
+    }
+    sys_cache = {} if fresh else hreg._load_probe_cache()
+    sys_updates: dict[str, dict[str, Any]] = {}
+    for name, (path, vflag) in sys_tools.items():
+        version = ""
+        if path and vflag:
+            fp = hreg._binary_fingerprint(path)
+            ck = f"sys:{name}|{fp[0]}" if fp else ""
+            cv = sys_cache.get(ck) if ck and not fresh else None
+            if fp and isinstance(cv, dict) and cv.get("mtime_ns") == fp[1] and cv.get("ino") == fp[2] and cv.get("size") == fp[3]:
+                version = str(cv.get("version") or "")
+            else:
+                version = _probe_bin_version(path, vflag)
+                if fp and ck:
+                    sys_updates[ck] = {"mtime_ns": fp[1], "ino": fp[2], "size": fp[3], "version": version}
         binaries[name] = {
             "installed": bool(path),
             "path": path or "",
             "version": version,
         }
+    if sys_updates:
+        merged_sc = hreg._load_probe_cache()
+        merged_sc.update(sys_updates)
+        hreg._save_probe_cache(merged_sc)
 
     mount_paths = {
         "canonical": Path.home() / ".agents" / "skills" / SKILL_NAME,
@@ -18870,10 +19185,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         except OSError:
             return False
 
+    installed_harnesses = [p["id"] for p in harness_probes if p.get("installed")]
     report = {
         "ok": True,
         "python_version": sys.version.split()[0],
         "skill_root": str(skill_root),
+        "installed_harnesses": installed_harnesses,
+        "harnesses_count": len(harness_probes),
+        "harnesses": harness_probes,
         "binaries": binaries,
         "skill_mounts": skill_mounts,
         "agy_brain_roots": {
@@ -18889,11 +19208,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"=== {SKILL_NAME} doctor ===")
     print(f"Python: {report['python_version']}")
     print(f"Skill Root: {report['skill_root']}")
+    print(f"Installed Harnesses ({len(installed_harnesses)}): {', '.join(installed_harnesses) or 'none'}")
     print("\n[Binaries]")
     for name, info in binaries.items():
         if info["installed"]:
             ver = f" ({info['version']})" if info["version"] else ""
-            print(f"  OK  {name}: {info['path']}{ver}")
+            extra_tag = " [ACP]" if info.get("acp_supported") else ""
+            print(f"  OK  {name}: {info['path']}{ver}{extra_tag}")
         else:
             print(f"  --  {name}: not found")
     print("\n[Skill Mounts]")
@@ -18903,6 +19224,82 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print("\n[AGY Brain Roots]")
     for k, info in report["agy_brain_roots"].items():
         print(f"  {'OK' if info['exists'] else '--':4s} {k}: {info['path']}")
+    return 0
+
+
+def cmd_harnesses_list(args: argparse.Namespace) -> int:
+    repo_arg = getattr(args, "repo", None)
+    trust_repo = bool(getattr(args, "trust_repo", False))
+    rows = hreg.probe_harnesses(
+        repo=repo_arg,
+        trust_repo=trust_repo,
+        include_presets=not bool(getattr(args, "builtin_only", False)),
+        fresh=bool(getattr(args, "fresh", False)),
+    )
+    if getattr(args, "installed_only", False):
+        rows = [r for r in rows if r.get("installed")]
+    if args.json:
+        print(json.dumps({"ok": True, "count": len(rows), "harnesses": rows}, ensure_ascii=False, indent=2))
+        return 0
+    for r in rows:
+        mark = "OK" if r.get("installed") else "--"
+        acp_tag = "ACP" if r.get("acp_supported") else "CLI"
+        ver = (r.get("version") or "-") if r.get("installed") else (
+            f"({r.get('identity_note')})" if r.get("identity_note") not in ("", "ok", "not_found") else "-"
+        )
+        print(f"  {mark}  {r['id']:14s} [{r['origin']:12s}] [{acp_tag:3s}] ro={r['readonly_tier']:26s} {ver[:48]}")
+    return 0
+
+
+def cmd_harnesses_probe(args: argparse.Namespace) -> int:
+    repo_arg = getattr(args, "repo", None)
+    trust_repo = bool(getattr(args, "trust_repo", False))
+    h_ids = [h.strip().lower() for h in (getattr(args, "harness", "") or "").split(",") if h.strip()] or None
+    rows = hreg.probe_harnesses(
+        repo=repo_arg,
+        trust_repo=trust_repo,
+        harness_ids=h_ids,
+        fresh=bool(getattr(args, "fresh", False)),
+    )
+    if getattr(args, "acp_handshake", False):
+        wd = Path(repo_arg or ".").resolve()
+        reg = hreg.load_harness_registry(repo=repo_arg, trust_repo=trust_repo)
+        for r in rows:
+            spec = reg.get(r["id"])
+            if r.get("installed") and spec and "acp" in spec.transports and r.get("path"):
+                r["acp_handshake"] = acp_mod.probe_acp_handshake([r["path"], *spec.acp_argv], wd, timeout=10.0)
+    if args.json:
+        print(json.dumps({"ok": True, "count": len(rows), "harnesses": rows}, ensure_ascii=False, indent=2))
+        return 0
+    for r in rows:
+        mark = "OK" if r.get("installed") else "--"
+        hs = r.get("acp_handshake")
+        hs_txt = f" acp_v{hs.get('protocol_version')} ({hs.get('elapsed_ms')}ms)" if isinstance(hs, dict) and hs.get("ok") else ""
+        print(f"  {mark}  {r['id']:14s} path={r.get('path') or '-'} cached={r.get('cached')}{hs_txt}")
+    return 0
+
+
+def cmd_harnesses_show(args: argparse.Namespace) -> int:
+    spec = hreg.resolve_harness_spec(
+        args.harness_id,
+        repo=getattr(args, "repo", None),
+        trust_repo=bool(getattr(args, "trust_repo", False)),
+    )
+    probe = hreg.probe_single_harness(
+        spec.id,
+        repo=getattr(args, "repo", None),
+        trust_repo=bool(getattr(args, "trust_repo", False)),
+        fresh=bool(getattr(args, "fresh", False)),
+    )
+    out = {"ok": True, "spec": spec.to_dict(), "probe": probe}
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_harnesses_sync_registry(args: argparse.Namespace) -> int:
+    url = str(getattr(args, "url", "") or "").strip() or hreg.OFFICIAL_ACP_REGISTRY_URL
+    res = hreg.sync_official_acp_registry(url=url)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -18951,7 +19348,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_roster = sub.add_parser("set-roster", help="Update dynamic role/track/harness/model assignments")
     p_roster.add_argument("--repo", default=".")
     p_roster.add_argument("--run-id", default=None)
-    p_roster.add_argument("--role", choices=ROLES_WITH_USER, default="user")
+    p_roster.add_argument("--role", type=_validate_role_arg_type, default="user")
     p_roster.add_argument("--architect", default="")
     p_roster.add_argument("--executor", default="")
     p_roster.add_argument("--verifier", default="")
@@ -18970,10 +19367,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_bind.add_argument("--json", action="store_true")
     p_bind.set_defaults(func=cmd_bind_cc)
 
-    p_bsess = sub.add_parser("bind-session", help="Bind any harness session (agy/claude/codex) to the run")
+    p_bsess = sub.add_parser("bind-session", help="Bind any harness session to the run")
     p_bsess.add_argument("--repo", default=".")
     p_bsess.add_argument("--run-id", default=None)
-    p_bsess.add_argument("--harness", choices=HARNESSES, required=True)
+    p_bsess.add_argument("--harness", type=_validate_harness_arg_type, required=True)
     p_bsess.add_argument("--session-id", default="")
     p_bsess.add_argument("--model", default="")
     p_bsess.add_argument("--bg-id", default="")
@@ -18985,7 +19382,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec = sub.add_parser("record", help="Record an event into the shared dialogue ledger")
     p_rec.add_argument("--repo", default=".")
     p_rec.add_argument("--run-id", default=None)
-    p_rec.add_argument("--role", choices=ROLES_WITH_USER, required=True)
+    p_rec.add_argument("--role", type=_validate_role_arg_type, required=True)
     p_rec.add_argument("--event", choices=VALID_EVENTS, required=True)
     p_rec.add_argument("--phase", default=None)
     p_rec.add_argument("--verdict", choices=("PENDING", "PASS", "NEEDS_FIX"), default=None)
@@ -19036,8 +19433,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_cons.add_argument("--repo", default=".")
     p_cons.add_argument("--workdir", default="")
     p_cons.add_argument("--run-id", default=None)
-    p_cons.add_argument("--from", dest="from_role", choices=ROLES_WITH_USER, required=True)
-    p_cons.add_argument("--to", choices=HARNESSES, required=True)
+    p_cons.add_argument("--from", dest="from_role", type=_validate_role_arg_type, required=True)
+    p_cons.add_argument("--to", type=_validate_harness_arg_type, required=True)
+    p_cons.add_argument("--transport", choices=("auto", "native_cli", "acp", "acpx"), default="auto", help="Execution transport (auto|native_cli|acp|acpx)")
+    p_cons.add_argument("--trust-repo", action="store_true", help="Allow executing repo-defined custom harnesses in .agent-loop/harnesses.json")
+    p_cons.add_argument("--allow-cooperative-readonly", action="store_true", help="Explicitly allow cooperative-only read-only consult if OS sandbox-exec is unavailable")
     p_cons.add_argument("--provider", default="", help="Optional CC Switch provider selector (ID or name)")
     p_cons.add_argument("--model", default=None)
     p_cons.add_argument(
@@ -19062,8 +19462,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_del.add_argument("--repo", default=".")
     p_del.add_argument("--workdir", default="")
     p_del.add_argument("--run-id", default=None)
-    p_del.add_argument("--from", dest="from_role", choices=ROLES_WITH_USER, required=True)
-    p_del.add_argument("--to", choices=HARNESSES, required=False, default="")
+    p_del.add_argument("--from", dest="from_role", type=_validate_role_arg_type, required=True)
+    p_del.add_argument("--to", type=_validate_harness_arg_type, required=False, default="")
+    p_del.add_argument("--transport", choices=("auto", "native_cli", "acp", "acpx"), default="auto", help="Execution transport (auto|native_cli|acp|acpx)")
+    p_del.add_argument("--trust-repo", action="store_true", help="Allow executing repo-defined custom harnesses in .agent-loop/harnesses.json")
     p_del.add_argument("--role-name", default="executor")
     p_del.add_argument("--track", default="")
     p_del.add_argument("--wave", default="")
@@ -19127,8 +19529,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_iagy.add_argument("--json", action="store_true")
     p_iagy.set_defaults(func=cmd_inspect_agy)
 
-    p_insp = sub.add_parser("inspect", help="Unified inspect router for agy, claude, or codex")
-    p_insp.add_argument("--harness", choices=HARNESSES, required=True)
+    p_insp = sub.add_parser("inspect", help="Unified inspect router for any registered harness")
+    p_insp.add_argument("--harness", type=_validate_harness_arg_type, required=True)
     p_insp.add_argument("--repo", default=".")
     p_insp.add_argument("--workdir", default="")
     p_insp.add_argument("--job-id", default="")
@@ -19157,7 +19559,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--repo", default=".")
     p_watch.add_argument("--workdir", default="")
     p_watch.add_argument("--run-id", default=None)
-    p_watch.add_argument("--harness", choices=HARNESSES, required=False, default="")
+    p_watch.add_argument("--harness", type=_validate_harness_arg_type, required=False, default="")
     p_watch.add_argument("--job-id", default="")
     p_watch.add_argument("--jobs", default="")
     p_watch.add_argument("--wave", default="")
@@ -19331,7 +19733,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--json", action="store_true")
     p_eval.set_defaults(func=cmd_evaluate_exit)
 
-    p_doc = sub.add_parser("doctor", help="Check CLI binaries, tmux, skill symlinks, and AGY brain paths")
+    p_har = sub.add_parser("harnesses", help="List, probe, inspect, or sync multi-harness & Official ACP Registry specs")
+    har_sub = p_har.add_subparsers(dest="harnesses_cmd", required=True)
+
+    p_hlist = har_sub.add_parser("list", help="List built-in, ACP preset, and configured harnesses")
+    p_hlist.add_argument("--repo", default=None)
+    p_hlist.add_argument("--trust-repo", action="store_true")
+    p_hlist.add_argument("--installed-only", action="store_true")
+    p_hlist.add_argument("--builtin-only", action="store_true")
+    p_hlist.add_argument("--fresh", action="store_true")
+    p_hlist.add_argument("--json", action="store_true")
+    p_hlist.set_defaults(func=cmd_harnesses_list)
+
+    p_hprobe = har_sub.add_parser("probe", help="Probe installed harness binaries (parallel + fingerprint-cached) and optional ACP handshake")
+    p_hprobe.add_argument("--repo", default=None)
+    p_hprobe.add_argument("--trust-repo", action="store_true")
+    p_hprobe.add_argument("--harness", default="", help="Optional comma-separated harness IDs")
+    p_hprobe.add_argument("--fresh", action="store_true", help="Bypass binary-fingerprint probe cache")
+    p_hprobe.add_argument("--acp-handshake", action="store_true", help="Run zero-model-cost ACP v1 initialize handshake")
+    p_hprobe.add_argument("--json", action="store_true")
+    p_hprobe.set_defaults(func=cmd_harnesses_probe)
+
+    p_hshow = har_sub.add_parser("show", help="Show full merged spec and probe status for one harness")
+    p_hshow.add_argument("harness_id", type=_validate_harness_arg_type)
+    p_hshow.add_argument("--repo", default=None)
+    p_hshow.add_argument("--trust-repo", action="store_true")
+    p_hshow.add_argument("--fresh", action="store_true")
+    p_hshow.set_defaults(func=cmd_harnesses_show)
+
+    p_hsync = har_sub.add_parser("sync-registry", help="Explicitly sync Official ACP Registry JSON to local user cache")
+    p_hsync.add_argument("--url", default=hreg.OFFICIAL_ACP_REGISTRY_URL)
+    p_hsync.add_argument("--json", action="store_true")
+    p_hsync.set_defaults(func=cmd_harnesses_sync_registry)
+
+    p_doc = sub.add_parser("doctor", help="Check CLI binaries, multi-harness probes, tmux, skill symlinks, and AGY brain paths")
+    p_doc.add_argument("--repo", default=None)
+    p_doc.add_argument("--trust-repo", action="store_true")
+    p_doc.add_argument("--fresh", action="store_true", help="Bypass binary-fingerprint probe cache")
     p_doc.add_argument("--json", action="store_true")
     p_doc.set_defaults(func=cmd_doctor)
 
