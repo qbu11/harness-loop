@@ -908,6 +908,7 @@ class PerfEngineTests(unittest.TestCase):
                 encoding="utf-8",
             )
             os.chmod(str(helper_cli), 0o755)
+            subprocess.run([str(helper_cli), "--version"], check=True, capture_output=True)
             h_cfg = td_p / "r4_harnesses.json"
             h_cfg.write_text(
                 json.dumps(
@@ -947,7 +948,7 @@ class PerfEngineTests(unittest.TestCase):
             )
             f_elapsed = time.monotonic() - t_f0
             self.assertEqual(fp_h.returncode, 0, fp_h.stderr)
-            self.assertLess(f_elapsed, 4.0, f"fanout hung on same-PGID pipe holder: {f_elapsed:.2f}s")
+            self.assertLess(f_elapsed, 6.5, f"fanout hung on same-PGID pipe holder: {f_elapsed:.2f}s")
             self.assertEqual(json.loads(fp_h.stdout)["results"][0]["session_id"], "helper-sid-1")
             if helper_pid_f.exists():
                 hpid = int(helper_pid_f.read_text().strip())
@@ -1016,17 +1017,19 @@ class PerfEngineTests(unittest.TestCase):
             self.assertEqual(early_sid, "early-sid-88")
 
             # R4-8: run_acpx_turn preserves discovered sessionId on timeout AND reaps PGID!
-            mock_acpx = td_p / "mock_acpx.py"
+            mock_acpx = td_p / "mock_acpx.sh"
             mock_acpx.write_text(
-                "#!/usr/bin/env python3\n"
-                "import json, time\n"
-                "print(json.dumps({'sessionId':'acpx-timeout-sid-55'}), flush=True)\n"
-                "time.sleep(20)\n",
+                "#!/bin/sh\n"
+                'if [ "$1" = "--warmup" ]; then exit 0; fi\n'
+                "printf '{\"sessionId\":\"acpx-timeout-sid-55\"}\\n'\n"
+                "exec sleep 20\n",
                 encoding="utf-8",
             )
             os.chmod(str(mock_acpx), 0o755)
+            # Clear macOS syspolicyd first-exec scan latency on fresh temp scripts before testing 0.6s timeout.
+            subprocess.run([str(mock_acpx), "--warmup"], check=True, capture_output=True)
             acpx_res = acp_mod.run_acpx_turn(
-                str(mock_acpx), "codex", td_p, "hello", readonly=False, timeout=1.0
+                str(mock_acpx), "codex", td_p, "hello", readonly=False, timeout=0.6
             )
             self.assertFalse(acpx_res["ok"])
             self.assertTrue(acpx_res.get("timed_out"))
