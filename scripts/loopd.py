@@ -115,6 +115,64 @@ def _atomic_write_private_text(path: Path, text: str) -> None:
 
 _PID_MAGIC_PREFIX = "# harness-loop-loopd-pid:"
 _TOKEN_MAGIC_PREFIX = "# harness-loop-loopd-token:"
+_LOCK_MAGIC_PREFIX = "# harness-loop-loopd-lock:"
+
+
+def _write_all_fd(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    sent = 0
+    while sent < len(data):
+        n = os.write(fd, view[sent:])
+        if n <= 0:
+            raise OSError("short write to private loopd sidecar")
+        sent += n
+
+
+def _write_owned_sidecar_exclusively(
+    path: Path,
+    text: str,
+    magic_prefix: str,
+    sock_real: str,
+    *,
+    require_ownership: bool,
+) -> tuple[int, int]:
+    """Create or update a 0600 sidecar WITHOUT TOCTOU races or overwriting unrelated files.
+
+    1. Attempts atomic `O_CREAT|O_EXCL|O_NOFOLLOW` creation (zero race window if file does not exist).
+    2. If file already exists, opens that exact inode with `O_RDWR|O_NOFOLLOW`, verifies `S_ISREG` + UID +
+       magic ownership header on the open file descriptor itself, and rewrites that verified inode in place.
+    """
+    payload = text.encode("utf-8")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+    except FileExistsError:
+        fd = os.open(str(path), os.O_RDWR | nofollow)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                raise RuntimeError(f"Refusing to overwrite symlinked or unowned sidecar: {path}")
+            head = os.read(fd, 4096).decode("utf-8", errors="replace")
+            first_line = head.splitlines()[0].rstrip("\r") if head.splitlines() else ""
+            if require_ownership and first_line != f"{magic_prefix}{sock_real}":
+                raise RuntimeError(
+                    f"Refusing to overwrite unrelated pre-existing file {path} (missing loopd ownership header)"
+                )
+            os.fchmod(fd, 0o600)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
+            _write_all_fd(fd, payload)
+            return int(st.st_dev), int(st.st_ino)
+        finally:
+            os.close(fd)
+    else:
+        try:
+            os.fchmod(fd, 0o600)
+            _write_all_fd(fd, payload)
+            st_new = os.fstat(fd)
+            return int(st_new.st_dev), int(st_new.st_ino)
+        finally:
+            os.close(fd)
 
 
 def _read_owned_token(sock_path: Path) -> str:
@@ -152,7 +210,8 @@ def _sidecar_is_owned_by_loopd(path: Path, expected_magic_prefix: str, sock_real
         st = os.lstat(str(path))
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
             return False
-        first_line = path.read_text(encoding="utf-8").splitlines()[0].strip()
+        lines = path.read_text(encoding="utf-8").splitlines()
+        first_line = lines[0].rstrip("\r") if lines else ""
         return first_line == f"{expected_magic_prefix}{sock_real}"
     except (OSError, IndexError, UnicodeDecodeError):
         return False
@@ -651,15 +710,22 @@ class LoopDaemon:
                     pass
 
     def _register_active_socket_endpoint(self, add: bool) -> None:
-        """Record/remove exact `(sock_real|token_real)` in canonical 0600 registry so Seatbelt/ACP blocks ONLY this endpoint."""
+        """Record/remove exact JSONL `{sock, token, pid, lock}` in canonical 0600 registry."""
         canon_dir = get_daemon_dir()
-        sock_real = os.path.realpath(str(self.sock_path))
-        tok_real = os.path.realpath(str(self.token_path))
-        if os.path.realpath(str(self.sock_path.parent)) == os.path.realpath(str(canon_dir)):
+        parent_real = os.path.realpath(str(self.sock_path.parent))
+        if parent_real == os.path.realpath(str(canon_dir)):
             return
+        sock_real = os.path.join(parent_real, self.sock_path.name)
+        tok_real = os.path.join(parent_real, self.token_path.name)
+        pid_real = os.path.join(parent_real, self.pid_path.name)
+        lock_real = os.path.join(parent_real, self.lock_path.name)
         reg_file = canon_dir / "active_sockets.txt"
         reg_lock = canon_dir / ".active_sockets.lock"
-        entry = f"{sock_real}|{tok_real}"
+        entry = json.dumps(
+            {"sock": sock_real, "token": tok_real, "pid": pid_real, "lock": lock_real},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
         lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         try:
             lfd = os.open(str(reg_lock), lock_flags, 0o600)
@@ -667,12 +733,16 @@ class LoopDaemon:
                 fcntl.flock(lfd, fcntl.LOCK_EX)
                 existing: list[str] = []
                 if reg_file.is_file() and not os.path.islink(str(reg_file)):
-                    existing = [l.strip() for l in reg_file.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
+                    for raw_line in reg_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                        line = raw_line.rstrip("\r\n")
+                        if not line:
+                            continue
+                        parsed = acp_mod._parse_active_socket_line(line)
+                        if parsed is not None and os.path.realpath(str(parsed[0])) == sock_real:
+                            continue
+                        existing.append(line)
                 if add:
-                    if entry not in existing:
-                        existing.append(entry)
-                else:
-                    existing = [x for x in existing if x != entry]
+                    existing.append(entry)
                 _atomic_write_private_text(reg_file, ("\n".join(existing) + "\n") if existing else "")
             finally:
                 try:
@@ -688,49 +758,63 @@ class LoopDaemon:
         parent = self.sock_path.parent
         existed_before = parent.exists()
         parent.mkdir(parents=True, exist_ok=True)
-        canon_dir_real = os.path.realpath(str(get_daemon_dir()))
-        in_canon_dir = os.path.realpath(str(parent)) == canon_dir_real
+        canon_dir = get_daemon_dir()
+        canon_dir_real = os.path.realpath(str(canon_dir))
+        parent_real = os.path.realpath(str(parent))
+        in_canon_dir = parent_real == canon_dir_real
         if (not existed_before) or in_canon_dir:
             try:
                 os.chmod(str(parent), 0o700)
             except OSError:
                 pass
 
-        # Refuse symlinked or non-socket pre-existing files at sock_path!
-        if os.path.lexists(str(self.sock_path)):
-            st_ex = os.lstat(str(self.sock_path))
-            if not stat.S_ISSOCK(st_ex.st_mode) or st_ex.st_uid != os.getuid():
-                raise RuntimeError(f"Refusing to overwrite non-socket or unowned path: {self.sock_path}")
+        sock_real_expected = os.path.join(parent_real, self.sock_path.name)
+        default_canon_sock_real = os.path.join(canon_dir_real, "loopd.sock")
+        # Require loopd ownership headers for EVERY non-default socket path (even custom names inside canon_dir!)
+        require_ownership = sock_real_expected != default_canon_sock_real
 
-        sock_real_expected = os.path.join(os.path.realpath(str(parent)), self.sock_path.name)
-        # Refuse to overwrite ANY pre-existing sidecar outside canonical dir unless its exact magic header proves loopd ownership!
-        for sidecar, magic_pfx in (
-            (self.pid_path, _PID_MAGIC_PREFIX),
-            (self.token_path, _TOKEN_MAGIC_PREFIX),
-        ):
-            if os.path.lexists(str(sidecar)):
-                st_sc = os.lstat(str(sidecar))
-                if not stat.S_ISREG(st_sc.st_mode) or st_sc.st_uid != os.getuid():
-                    raise RuntimeError(f"Refusing to overwrite symlinked or unowned sidecar: {sidecar}")
-                if (not in_canon_dir) and (not _sidecar_is_owned_by_loopd(sidecar, magic_pfx, sock_real_expected)):
-                    raise RuntimeError(
-                        f"Refusing to overwrite unrelated pre-existing file {sidecar} (missing loopd ownership header)"
-                    )
-
-        # Exclusive non-blocking endpoint lock prevents concurrent daemons from clobbering each other's socket!
-        lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-        lock_fd = os.open(str(self.lock_path), lock_flags, 0o600)
+        # Step 1: Acquire exclusive non-blocking endpoint lock FIRST before verifying/touching any sidecars!
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        created_lock = False
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            os.close(lock_fd)
-            raise RuntimeError(f"Another loopd instance already owns {self.sock_path}") from exc
+            lock_fd = os.open(str(self.lock_path), os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+            created_lock = True
+        except FileExistsError:
+            lock_fd = os.open(str(self.lock_path), os.O_RDWR | nofollow)
+        try:
+            st_lk = os.fstat(lock_fd)
+            if not stat.S_ISREG(st_lk.st_mode) or st_lk.st_uid != os.getuid():
+                raise RuntimeError(f"Refusing to use symlinked or unowned lock file: {self.lock_path}")
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise RuntimeError(f"Another loopd instance already owns {self.sock_path}") from exc
+            if require_ownership:
+                if created_lock:
+                    os.fchmod(lock_fd, 0o600)
+                    os.lseek(lock_fd, 0, os.SEEK_SET)
+                    _write_all_fd(lock_fd, f"{_LOCK_MAGIC_PREFIX}{sock_real_expected}\n".encode("utf-8"))
+                else:
+                    lock_head = os.read(lock_fd, 4096).decode("utf-8", errors="replace")
+                    first_lk = lock_head.splitlines()[0].rstrip("\r") if lock_head.splitlines() else ""
+                    if first_lk != f"{_LOCK_MAGIC_PREFIX}{sock_real_expected}":
+                        raise RuntimeError(
+                            f"Refusing to use unrelated pre-existing lock file {self.lock_path} (missing loopd ownership header)"
+                        )
+        except BaseException:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+            raise
 
         srv: socket.socket | None = None
+        registered_endpoint = False
         try:
+            # Step 2 (under exclusive lock): verify pre-existing socket & sidecars BEFORE binding!
             if os.path.lexists(str(self.sock_path)):
                 if not _verify_socket_endpoint_owned(self.sock_path):
-                    raise RuntimeError(f"Refusing to remove non-socket path: {self.sock_path}")
+                    raise RuntimeError(f"Refusing to overwrite non-socket or unowned path: {self.sock_path}")
                 # Probe whether ANY live listener (even non-loopd!) is active on this socket BEFORE unlinking!
                 probe_s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 probe_s.settimeout(0.3)
@@ -742,6 +826,21 @@ class LoopDaemon:
                         raise RuntimeError(f"Cannot confirm socket {self.sock_path} is stale ({exc})") from exc
                 finally:
                     probe_s.close()
+
+            for sidecar, magic_pfx in (
+                (self.pid_path, _PID_MAGIC_PREFIX),
+                (self.token_path, _TOKEN_MAGIC_PREFIX),
+            ):
+                if os.path.lexists(str(sidecar)):
+                    st_sc = os.lstat(str(sidecar))
+                    if not stat.S_ISREG(st_sc.st_mode) or st_sc.st_uid != os.getuid():
+                        raise RuntimeError(f"Refusing to overwrite symlinked or unowned sidecar: {sidecar}")
+                    if require_ownership and (not _sidecar_is_owned_by_loopd(sidecar, magic_pfx, sock_real_expected)):
+                        raise RuntimeError(
+                            f"Refusing to overwrite unrelated pre-existing file {sidecar} (missing loopd ownership header)"
+                        )
+
+            if os.path.lexists(str(self.sock_path)):
                 os.unlink(str(self.sock_path))
 
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -749,17 +848,27 @@ class LoopDaemon:
             os.chmod(str(self.sock_path), 0o600)
             st_bound = os.lstat(str(self.sock_path))
             self._bound_sock_id = (int(st_bound.st_dev), int(st_bound.st_ino))
-            srv.listen(32)
-            srv.settimeout(0.5)
 
             sock_real_bound = os.path.realpath(str(self.sock_path))
-            _atomic_write_private_text(self.token_path, f"{_TOKEN_MAGIC_PREFIX}{sock_real_bound}\n{self.auth_token}\n")
-            st_tk = os.lstat(str(self.token_path))
-            self._wrote_token_id = (int(st_tk.st_dev), int(st_tk.st_ino))
-            _atomic_write_private_text(self.pid_path, f"{_PID_MAGIC_PREFIX}{sock_real_bound}\n{os.getpid()}\n")
-            st_pd = os.lstat(str(self.pid_path))
-            self._wrote_pid_id = (int(st_pd.st_dev), int(st_pd.st_ino))
+            # Atomic non-clobbering write (O_CREAT|O_EXCL|O_NOFOLLOW or verified-inode rewrite) BEFORE srv.listen()!
+            self._wrote_token_id = _write_owned_sidecar_exclusively(
+                self.token_path,
+                f"{_TOKEN_MAGIC_PREFIX}{sock_real_bound}\n{self.auth_token}\n",
+                _TOKEN_MAGIC_PREFIX,
+                sock_real_bound,
+                require_ownership=require_ownership,
+            )
+            self._wrote_pid_id = _write_owned_sidecar_exclusively(
+                self.pid_path,
+                f"{_PID_MAGIC_PREFIX}{sock_real_bound}\n{os.getpid()}\n",
+                _PID_MAGIC_PREFIX,
+                sock_real_bound,
+                require_ownership=require_ownership,
+            )
             self._register_active_socket_endpoint(add=True)
+            registered_endpoint = True
+            srv.listen(32)
+            srv.settimeout(0.5)
 
             def _on_term(_signum: int, _frame: Any) -> None:
                 self._stop_event.set()
@@ -802,7 +911,15 @@ class LoopDaemon:
                             os.unlink(str(p))
                     except OSError:
                         pass
-            self._register_active_socket_endpoint(add=False)
+            if registered_endpoint:
+                self._register_active_socket_endpoint(add=False)
+            elif created_lock and os.path.lexists(str(self.lock_path)):
+                try:
+                    st_lk_now = os.lstat(str(self.lock_path))
+                    if (int(st_lk_now.st_dev), int(st_lk_now.st_ino)) == (int(st_lk.st_dev), int(st_lk.st_ino)):
+                        os.unlink(str(self.lock_path))
+                except OSError:
+                    pass
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
             except OSError:

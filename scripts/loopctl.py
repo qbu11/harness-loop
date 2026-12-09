@@ -6495,6 +6495,9 @@ def build_delegate_argv(
     return argv
 
 
+_ACP_STREAM_JSONL_RE = re.compile(r'"type"\s*:\s*"acp_(?:session|update|result)"')
+
+
 def extract_reply_and_session(
     harness: str,
     stdout_text: str,
@@ -6503,7 +6506,7 @@ def extract_reply_and_session(
     """Extract reply body and discovered session/thread ID from single-JSON or stream-JSON CLI output."""
     sid = ""
     reply = ""
-    if harness not in ("agy", "claude", "codex") or '"type": "acp_result"' in stdout_text or '"type":"acp_result"' in stdout_text or '"type": "acp_update"' in stdout_text:
+    if harness not in ("agy", "claude", "codex") or bool(_ACP_STREAM_JSONL_RE.search(stdout_text or "")):
         ext_reply, ext_sid = hadapt.extract_extended_reply_and_session(harness, stdout_text, reply_file=reply_file)
         # Never fall through to raw stdout on malformed JSONL from extended/ACP harnesses!
         return pf.redact_secret_like_strings(ext_reply), ext_sid
@@ -10510,7 +10513,8 @@ def cmd_fanout(args: argparse.Namespace) -> int:
     timeout_sec = max(int(getattr(args, "timeout", 300) or 300), 1)
     concurrency = max(int(getattr(args, "concurrency", 6) or 6), 1)
     compact = bool(getattr(args, "compact", False))
-    use_tmux_arg = getattr(args, "tmux", None)
+    if getattr(args, "tmux", None) is True:
+        raise ValueError("fanout executes blind in-memory parallel consultations and does not support --tmux")
 
     # Validate every target upfront before spawning any subprocess
     for t_id in targets:
@@ -10560,10 +10564,9 @@ def cmd_fanout(args: argparse.Namespace) -> int:
             "--timeout",
             str(timeout_sec),
             "--no-tmux",
+            "--blind-in-memory",
             "--json",
         ]
-        if not dry_run:
-            cmd.append("--blind-in-memory")
         if prompt_file_arg:
             cmd.extend(["--prompt-file", prompt_file_arg])
         else:
@@ -10793,6 +10796,8 @@ def cmd_consult(args: argparse.Namespace) -> int:
     rand4 = secrets.token_hex(2)
     job_id = f"consult-{args.to}-{ts_tag}-{rand4}"
     blind_in_memory = bool(getattr(args, "blind_in_memory", False))
+    if blind_in_memory and (getattr(args, "provider", "") or "").strip():
+        raise ValueError("--blind-in-memory does not support per-job --provider override")
     blind_scratch_raw = (getattr(args, "blind_scratch_dir", "") or "").strip()
     blind_scratch_dir = Path(blind_scratch_raw).resolve() if blind_scratch_raw else None
     jobs_dir = blind_scratch_dir if blind_scratch_dir is not None else (run_dir / JOBS_DIR)
@@ -10814,18 +10819,23 @@ def cmd_consult(args: argparse.Namespace) -> int:
     explicit_tmux = bool((getattr(args, "tmux_session", "") or "").strip())
     win_name = sanitize_tmux_name(getattr(args, "label", "") or f"c-{args.to}", max_len=18)
 
-    provider_summary, runtime_info = _resolve_provider_runtime_for_job(
-        manifest,
-        args.to,
-        str(manifest.get("slug") or repo.name),
-        job_id,
-        workdir,
-        repo=repo,
-        explicit_provider=getattr(args, "provider", "") or "",
-        dry_run=bool(args.dry_run),
-        backend="wrapper",
-        pid_file=str(pid_file),
-    )
+    if blind_in_memory or use_pool:
+        # Strict zero-disk-artifact invariant: blind_in_memory & pooled consults NEVER materialize temp provider configs/leases!
+        provider_summary = None
+        runtime_info = {"env_overrides": {}, "env_unset": [], "env_unset_prefixes": []}
+    else:
+        provider_summary, runtime_info = _resolve_provider_runtime_for_job(
+            manifest,
+            args.to,
+            str(manifest.get("slug") or repo.name),
+            job_id,
+            workdir,
+            repo=repo,
+            explicit_provider=getattr(args, "provider", "") or "",
+            dry_run=bool(args.dry_run),
+            backend="wrapper",
+            pid_file=str(pid_file),
+        )
     rt_dir_str = str(runtime_info.get("runtime_dir") or "")
     raw_reply_file: Path | None = None
 
@@ -10946,15 +10956,30 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 )
                 pgid_b = int(proc_b.pid)
 
+                stop_drain_b = threading.Event()
+
                 def _drain(stream: Any, dest: list[bytes]) -> None:
                     try:
-                        while True:
-                            chunk = stream.read(8192)
-                            if not chunk:
-                                break
-                            dest.append(chunk)
-                    except OSError:
-                        pass
+                        fd_d = stream.fileno()
+                        os.set_blocking(fd_d, False)
+                    except (OSError, ValueError):
+                        return
+                    while not stop_drain_b.is_set():
+                        try:
+                            rl, _, _ = select.select([fd_d], [], [], 0.03)
+                        except (OSError, ValueError):
+                            break
+                        if not rl:
+                            continue
+                        try:
+                            chunk = os.read(fd_d, 8192)
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        dest.append(chunk)
 
                 t_out = threading.Thread(target=_drain, args=(proc_b.stdout, out_chunks), daemon=True)
                 t_err = threading.Thread(target=_drain, args=(proc_b.stderr, err_chunks), daemon=True)
@@ -10972,11 +10997,22 @@ def cmd_consult(args: argparse.Namespace) -> int:
                             break
                         kqw.wait(min(rem_b, 0.2), pids=[proc_b.pid])
                 if proc_b.poll() is None or timed_out_b or int_sig_b:
-                    acp_mod._terminate_process_group(proc_b, grace_sec=0.8, pgid_hint=pgid_b)
-                t_out.join(timeout=1.0)
-                t_err.join(timeout=1.0)
-                for st_b in (proc_b.stdout, proc_b.stderr):
-                    if st_b is not None:
+                    acp_mod._terminate_process_group(proc_b, grace_sec=0.35, pgid_hint=pgid_b, total_budget_sec=0.65)
+                    t_out.join(timeout=0.1)
+                    t_err.join(timeout=0.1)
+                else:
+                    # Wait briefly for natural pipe EOF; if same-PGID helpers still hold stdout/stderr open, reap the PGID!
+                    t_out.join(timeout=0.2)
+                    t_err.join(timeout=0.2)
+                    if t_out.is_alive() or t_err.is_alive() or acp_mod._pgid_alive(pgid_b):
+                        acp_mod._terminate_process_group(proc_b, grace_sec=0.35, pgid_hint=pgid_b, total_budget_sec=0.65)
+                        t_out.join(timeout=0.1)
+                        t_err.join(timeout=0.1)
+                stop_drain_b.set()
+                for th_b, st_b in ((t_out, proc_b.stdout), (t_err, proc_b.stderr)):
+                    if th_b.is_alive():
+                        th_b.join(timeout=0.25)
+                    if st_b is not None and not th_b.is_alive():
                         try:
                             st_b.close()
                         except OSError:
@@ -11370,6 +11406,18 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 "status": "RUNNING",
                 "started_at": now_iso(),
             }
+            def _capture_partial_consult_sid() -> str:
+                """Extract & record any newly created consult session ID from partial stdout_log on timeout/interrupt."""
+                ok_p, raw_p = _safe_read_job_artifact_text(stdout_log)
+                if not ok_p or not raw_p:
+                    return ""
+                _, psid = extract_reply_and_session(args.to, raw_p, reply_file=None)
+                if psid and (not sid or psid != sid):
+                    if blind_scratch_dir is None:
+                        _record_consult_session_provenance(run_dir, psid, harness=args.to, job_id=job_id)
+                    return psid
+                return ""
+
             if sig_guard.signum:
                 stop_ok_i, _, _ = _stop_job_worker_checked(job_meta, args.to, workdir, sid)
                 if consult_wrapper_proc is not None:
@@ -11379,13 +11427,25 @@ def cmd_consult(args: argparse.Namespace) -> int:
                         pass
                 if stop_ok_i:
                     _publish_redacted_reply_file(raw_reply_file, reply_file)
+                partial_sid_start = _capture_partial_consult_sid()
                 worker_still_running = not stop_ok_i
                 job_meta["status"] = "STOPPED" if stop_ok_i else "STOP_FAILED"
                 job_meta["finished_at"] = now_iso()
                 _rec_consult_job(
                     job_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
                 )
-                print(json.dumps({"ok": False, "job_id": job_id, "stopped": stop_ok_i, "interrupted_signal": sig_guard.signum}, ensure_ascii=False))
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "job_id": job_id,
+                            "session_id": partial_sid_start,
+                            "stopped": stop_ok_i,
+                            "interrupted_signal": sig_guard.signum,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
                 return 128 + sig_guard.signum
 
             if rt_dir_str:
@@ -11412,17 +11472,6 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 poll_interval=0.15 if use_tmux else 0.08,
                 sig_guard=sig_guard,
             )
-            def _capture_partial_consult_sid() -> str:
-                """Extract & record any newly created consult session ID from partial stdout_log on timeout/interrupt."""
-                ok_p, raw_p = _safe_read_job_artifact_text(stdout_log)
-                if not ok_p or not raw_p:
-                    return ""
-                _, psid = extract_reply_and_session(args.to, raw_p, reply_file=None)
-                if psid and (not sid or psid != sid):
-                    if blind_scratch_dir is None:
-                        _record_consult_session_provenance(run_dir, psid, harness=args.to, job_id=job_id)
-                    return psid
-                return ""
 
             if int_sig:
                 if int_stopped:
@@ -20367,7 +20416,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fan.add_argument("--prompt-file", default="")
     p_fan.add_argument("--summary", default="")
     p_fan.add_argument("--timeout", type=int, default=300)
-    _add_tmux_args(p_fan)
+    p_fan.add_argument("--no-tmux", dest="tmux", action="store_false", default=False, help="Fanout runs in-memory without tmux (accepted for compatibility)")
     p_fan.add_argument("--allow-nested", action="store_true")
     p_fan.add_argument("--dry-run", action="store_true")
     p_fan.add_argument("--compact", action="store_true")

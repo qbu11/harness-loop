@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -19,6 +20,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import acp_bridge as acp_mod  # noqa: E402
 import loopctl as lc  # noqa: E402
 import loopd as ld  # noqa: E402
 import perf_engine as perf  # noqa: E402
@@ -746,6 +748,296 @@ class PerfEngineTests(unittest.TestCase):
             to_data = json.loads(fp_to.stdout)
             self.assertEqual(to_data["results"][0]["session_id"], "ro-timeout-sid-777")
             self.assertTrue(lc._is_consult_session_id(run_dir, lc.load_manifest(run_dir), "ro-timeout-sid-777"))
+
+    def test_08_codex_r4_hardening_regressions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td).resolve()
+
+            # R4-1 & R4-2: JSONL active_sockets registry handles `|` & spaces losslessly, supports legacy single-path,
+            # protects .sock/.token/.pid/.lock literally in Seatbelt & ACP, and NEVER false-positives on repo `notes.token`!
+            weird_dir = td_p / "dir|with spaces "
+            weird_dir.mkdir()
+            weird_sock = weird_dir / "custom.sock"
+            line_json = json.dumps(
+                {
+                    "sock": str(weird_sock),
+                    "token": str(weird_dir / "custom.token"),
+                    "pid": str(weird_dir / "custom.pid"),
+                    "lock": str(weird_dir / "custom.lock"),
+                },
+                separators=(",", ":"),
+            )
+            parsed_j = acp_mod._parse_active_socket_line(line_json)
+            self.assertIsNotNone(parsed_j)
+            assert parsed_j is not None
+            self.assertEqual(parsed_j[0], weird_sock)
+            self.assertEqual(
+                {p.name for p in parsed_j[1]},
+                {"custom.token", "custom.pid", "custom.lock"},
+            )
+            parsed_legacy_single = acp_mod._parse_active_socket_line("/tmp/legacy_daemon/old.sock")
+            self.assertIsNotNone(parsed_legacy_single)
+            assert parsed_legacy_single is not None
+            self.assertEqual(parsed_legacy_single[0], Path("/tmp/legacy_daemon/old.sock"))
+            self.assertEqual(len(parsed_legacy_single[1]), 3)
+
+            cache_dir = td_p / "cache_r4"
+            canon_dd = cache_dir / "daemon"
+            canon_dd.mkdir(parents=True)
+            (canon_dd / "active_sockets.txt").write_text(line_json + "\n", encoding="utf-8")
+            old_cache = os.environ.get("HARNESS_LOOP_CACHE_DIR")
+            os.environ["HARNESS_LOOP_CACHE_DIR"] = str(cache_dir)
+            try:
+                sbpl = acp_mod.build_readonly_sbpl_profile(td_p)
+                for suffix in ("custom.sock", "custom.token", "custom.pid", "custom.lock"):
+                    self.assertIn(f'(literal "{weird_dir / suffix}")', sbpl)
+                # Verify ACP fs/read_text_file allows reading unrelated `notes.token` in workdir!
+                notes_tok = td_p / "notes.token"
+                notes_tok.write_text("user-notes-ok", encoding="utf-8")
+                client_ro = acp_mod.ACPClient(["/usr/bin/true"], td_p, readonly=True, use_sandbox=False)
+                sent_msgs: list[dict[str, object]] = []
+                client_ro._send_json = lambda obj, timeout=10.0: sent_msgs.append(obj)  # type: ignore[method-assign]
+                client_ro._handle_server_request(1, "fs/read_text_file", {"path": str(notes_tok)})
+                self.assertEqual(sent_msgs[-1]["result"]["content"], "user-notes-ok")  # type: ignore[index]
+                # While registered custom daemon `.pid` & `.lock` & `.token` ARE denied!
+                (weird_dir / "custom.pid").write_text("12345\n", encoding="utf-8")
+                client_ro._handle_server_request(2, "fs/read_text_file", {"path": str(weird_dir / "custom.pid")})
+                self.assertIn("error", sent_msgs[-1])
+
+                # R4-3: Custom socket name INSIDE canonical daemon dir MUST still enforce ownership headers
+                # and leave ZERO leftover `.lock` on refusal!
+                canon_custom_sock = canon_dd / "foreign.sock"
+                canon_custom_tok = canon_dd / "foreign.token"
+                canon_custom_tok.write_text("do-not-overwrite\n", encoding="utf-8")
+                d_foreign = ld.LoopDaemon(canon_custom_sock, idle_timeout=15.0)
+                with self.assertRaises(RuntimeError):
+                    d_foreign.serve_forever()
+                self.assertEqual(canon_custom_tok.read_text(encoding="utf-8"), "do-not-overwrite\n")
+                self.assertFalse((canon_dd / "foreign.lock").exists())
+            finally:
+                if old_cache is None:
+                    os.environ.pop("HARNESS_LOOP_CACHE_DIR", None)
+                else:
+                    os.environ["HARNESS_LOOP_CACHE_DIR"] = old_cache
+
+            # R4-4: ACPClient.close() finishes within strict budget even if an independent-PGID grandchild holds stdout open!
+            orphan_pid_f = td_p / "orphan_acp.pid"
+            orphan_srv = td_p / "orphan_acp_srv.py"
+            orphan_srv.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, subprocess, sys, time\n"
+                f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], start_new_session=True, stdout=sys.stdout, stderr=sys.stderr)\n"
+                f"open({str(orphan_pid_f)!r}, 'w').write(str(p.pid))\n"
+                "time.sleep(20)\n",
+                encoding="utf-8",
+            )
+            os.chmod(str(orphan_srv), 0o755)
+            c_orph = acp_mod.ACPClient([sys.executable, str(orphan_srv)], td_p, readonly=False, use_sandbox=False)
+            c_orph.start()
+            dl_wait = time.monotonic() + 3.0
+            while not orphan_pid_f.exists() and time.monotonic() < dl_wait:
+                time.sleep(0.03)
+            t_close0 = time.monotonic()
+            c_orph.close(grace_sec=0.25, total_budget_sec=0.5)
+            close_elapsed = time.monotonic() - t_close0
+            try:
+                if orphan_pid_f.exists():
+                    os.kill(int(orphan_pid_f.read_text().strip()), signal.SIGKILL)
+            except OSError:
+                pass
+            self.assertLess(close_elapsed, 1.0, f"ACPClient.close hung with external-PGID pipe holder: {close_elapsed:.2f}s")
+
+            # R4-5, R4-6 & NON-BLOCKING: blind_in_memory reaps same-PGID helper holding stdout after leader exit,
+            # fanout --dry-run omits Codex `-o`, fanout --tmux is rejected, and manifest primary provider writes ZERO temp files!
+            repo = td_p / "r4_repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.email", "t@t.local")
+            _git(repo, "config", "user.name", "T")
+            (repo / "a.txt").write_text("hello\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "init")
+            init_r4 = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "init", "--repo", str(repo), "--slug", "r4", "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            run_dir = Path(json.loads(init_r4.stdout)["run_dir"])
+            helper_pid_f = td_p / "same_pgid_helper.pid"
+            h_bin = td_p / "r4_bin"
+            h_bin.mkdir()
+            helper_cli = h_bin / "helper_cli"
+            helper_cli.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, subprocess, sys\n"
+                "if '--version' in sys.argv:\n"
+                "    print('helper_cli 1.0')\n"
+                "    sys.exit(0)\n"
+                f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], stdout=sys.stdout, stderr=sys.stderr)\n"
+                f"open({str(helper_pid_f)!r}, 'w').write(str(p.pid))\n"
+                "print(json.dumps({'type':'result','session_id':'helper-sid-1','result':'leader-done'}), flush=True)\n",
+                encoding="utf-8",
+            )
+            os.chmod(str(helper_cli), 0o755)
+            h_cfg = td_p / "r4_harnesses.json"
+            h_cfg.write_text(
+                json.dumps(
+                    {
+                        "harnesses": {
+                            "helper_h": {
+                                "display_name": "HelperH",
+                                "executables": ["helper_cli"],
+                                "transports": ["native_cli"],
+                                "readonly_tier": "cli_enforced",
+                                "custom_consult_argv": ["{prompt}"],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Configure a fake primary provider in manifest to prove blind fanout creates ZERO runtime files!
+            mf_r4 = lc.load_manifest(run_dir)
+            mf_r4["failover"] = {"claude": {"primary": {"id": "nonexistent-provider", "name": "nonexistent"}}}
+            lc.save_manifest(run_dir, mf_r4)
+            rt_root_r4 = td_p / "rt_r4_must_stay_empty"
+            env_r4 = dict(os.environ)
+            env_r4["HARNESS_LOOP_USER_CONFIG"] = str(h_cfg)
+            env_r4["HARNESS_LOOP_RUNTIME_DIR"] = str(rt_root_r4)
+            env_r4["HARNESS_LOOP_CACHE_DIR"] = str(td_p / "r4_cache")
+            env_r4["PATH"] = f"{h_bin}:{env_r4.get('PATH', '')}"
+
+            t_f0 = time.monotonic()
+            fp_h = subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "fanout",
+                    "--repo", str(repo), "--from", "agy", "--to", "helper_h",
+                    "--timeout", "10", "--prompt", "hi", "--json",
+                ],
+                env=env_r4, capture_output=True, text=True, check=False,
+            )
+            f_elapsed = time.monotonic() - t_f0
+            self.assertEqual(fp_h.returncode, 0, fp_h.stderr)
+            self.assertLess(f_elapsed, 4.0, f"fanout hung on same-PGID pipe holder: {f_elapsed:.2f}s")
+            self.assertEqual(json.loads(fp_h.stdout)["results"][0]["session_id"], "helper-sid-1")
+            if helper_pid_f.exists():
+                hpid = int(helper_pid_f.read_text().strip())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(hpid, 0)
+
+            # Fanout dry-run on codex & claude: omits `-o` for codex, skips manifest failover provider for claude, creates ZERO runtime dir!
+            fp_dr = subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "fanout",
+                    "--repo", str(repo), "--from", "agy", "--to", "codex,claude",
+                    "--prompt", "dry", "--dry-run", "--json",
+                ],
+                env=env_r4, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(fp_dr.returncode, 0, fp_dr.stderr)
+            dr_res = {r["to"]: r for r in json.loads(fp_dr.stdout)["results"]}
+            self.assertNotIn("-o", dr_res["codex"]["argv"])
+            self.assertFalse(rt_root_r4.exists())
+
+            # Fanout --tmux must be rejected cleanly
+            fp_tm = subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "fanout",
+                    "--repo", str(repo), "--from", "agy", "--to", "codex",
+                    "--prompt", "x", "--tmux", "--dry-run", "--json",
+                ],
+                env=env_r4, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(fp_tm.returncode, 0)
+
+            # R4-7: Compact ACP JSONL (acp_session + acp_update without acp_result) extracts SID even for codex!
+            compact_acp = (
+                '{"type":"acp_session","session_id":"codex-acp-sid-42"}\n'
+                '{"type":"acp_update","sessionUpdate":"agent_message_chunk","update":{"content":{"text":"hi"}}}\n'
+            )
+            _, ext_codex_sid = lc.extract_reply_and_session("codex", compact_acp, reply_file=None)
+            self.assertEqual(ext_codex_sid, "codex-acp-sid-42")
+
+            # R4-7b: run_acp_turn emits acp_session BEFORE failing on unsupported model config!
+            acp_fail_cfg = td_p / "acp_fail_cfg.py"
+            acp_fail_cfg.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    m = json.loads(line)\n"
+                "    mid, meth = m.get('id'), m.get('method')\n"
+                "    if meth == 'initialize':\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentInfo':{'name':'t'}}}), flush=True)\n"
+                "    elif meth == 'session/new':\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'early-sid-88','configOptions':[]}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            os.chmod(str(acp_fail_cfg), 0o755)
+            bp_fail = subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "acp_bridge.py"),
+                    "--workdir", str(td_p), "--stream-jsonl", "--model", "nonexistent-m",
+                    "--cmd-json", json.dumps([sys.executable, str(acp_fail_cfg)]),
+                    "--prompt", "hi",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(bp_fail.returncode, 0)
+            _, early_sid = lc.extract_reply_and_session("codex", bp_fail.stdout, reply_file=None)
+            self.assertEqual(early_sid, "early-sid-88")
+
+            # R4-8: run_acpx_turn preserves discovered sessionId on timeout AND reaps PGID!
+            mock_acpx = td_p / "mock_acpx.py"
+            mock_acpx.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, time\n"
+                "print(json.dumps({'sessionId':'acpx-timeout-sid-55'}), flush=True)\n"
+                "time.sleep(20)\n",
+                encoding="utf-8",
+            )
+            os.chmod(str(mock_acpx), 0o755)
+            acpx_res = acp_mod.run_acpx_turn(
+                str(mock_acpx), "codex", td_p, "hello", readonly=False, timeout=0.45
+            )
+            self.assertFalse(acpx_res["ok"])
+            self.assertTrue(acpx_res.get("timed_out"))
+            self.assertEqual(acpx_res["session_id"], "acpx-timeout-sid-55")
+
+            # R4-9: ACPPool.run_pooled_turn obeys ONE single end-to-end deadline across initialize + open_session + prompt!
+            slow_pool_srv = td_p / "slow_pool_srv.py"
+            slow_pool_srv.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys, time\n"
+                "for line in sys.stdin:\n"
+                "    m = json.loads(line)\n"
+                "    mid, meth = m.get('id'), m.get('method')\n"
+                "    if meth == 'initialize':\n"
+                "        time.sleep(0.6)\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentCapabilities':{'loadSession':True}}}), flush=True)\n"
+                "    elif meth in ('session/load', 'session/new'):\n"
+                "        time.sleep(0.6)\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'pool-slow-sid'}}), flush=True)\n"
+                "    elif meth == 'session/prompt':\n"
+                "        time.sleep(5.0)\n",
+                encoding="utf-8",
+            )
+            os.chmod(str(slow_pool_srv), 0o755)
+            pool = acp_mod.ACPPool(idle_ttl_sec=30.0, max_workers=2)
+            try:
+                t_p0 = time.monotonic()
+                p_res = pool.run_pooled_turn(
+                    harness="codex",
+                    argv=[sys.executable, str(slow_pool_srv)],
+                    workdir=td_p,
+                    session_id="req-sid-1",
+                    prompt_text="hi",
+                    readonly=True,
+                    timeout=1.0,
+                )
+                p_elapsed = time.monotonic() - t_p0
+                self.assertFalse(p_res["ok"])
+                self.assertLess(p_elapsed, 2.2, f"ACPPool exceeded single end-to-end deadline: {p_elapsed:.2f}s")
+            finally:
+                pool.close_all()
 
 
 if __name__ == "__main__":

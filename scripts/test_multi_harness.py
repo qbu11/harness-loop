@@ -573,9 +573,10 @@ class MultiHarnessRegistryAndACPTests(unittest.TestCase):
             self.assertEqual(ext_r, "")
             self.assertEqual(ext_s, "")
 
-            # 3) ACP `fs/read_text_file` blocks reading daemon `.token` inside workdir!
+            # 3) ACP `fs/read_text_file` blocks registered daemon `.token` inside workdir while allowing unrelated `notes.token`!
             (repo / "loopd.sock").write_text("", encoding="utf-8")
             (repo / "loopd.token").write_text("TOP_SECRET_TOKEN\n", encoding="utf-8")
+            (repo / "notes.token").write_text("USER_NOTES_OK\n", encoding="utf-8")
             read_tok_srv = root / "read_tok_acp.py"
             read_tok_srv.write_text(
                 "#!/usr/bin/env python3\nimport json, sys\n"
@@ -590,18 +591,29 @@ class MultiHarnessRegistryAndACPTests(unittest.TestCase):
                 "  sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':88,'method':'fs/read_text_file','params':{'path':'loopd.token'}}) + '\\n'); sys.stdout.flush()\n"
                 "  r88 = json.loads(sys.stdin.readline())\n"
                 "  blocked = 'error' in r88\n"
-                "  sys.stdout.write(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'s-tok','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':f'TOKEN_BLOCKED={blocked}'}}}}) + '\\n'); sys.stdout.flush()\n"
+                "  sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':89,'method':'fs/read_text_file','params':{'path':'notes.token'}}) + '\\n'); sys.stdout.flush()\n"
+                "  r89 = json.loads(sys.stdin.readline())\n"
+                "  notes_ok = 'result' in r89 and 'USER_NOTES_OK' in r89['result'].get('content', '')\n"
+                "  sys.stdout.write(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'s-tok','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':f'TOKEN_BLOCKED={blocked};NOTES_OK={notes_ok}'}}}}) + '\\n'); sys.stdout.flush()\n"
                 "  res = {'stopReason': 'end_turn'}\n"
                 " else: res = {}\n"
                 " sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':rid,'result':res}) + '\\n'); sys.stdout.flush()\n",
                 encoding="utf-8",
             )
             os.chmod(read_tok_srv, 0o755)
-            tok_res = acp.run_acp_turn(
-                [sys.executable, str(read_tok_srv)], repo, "check", readonly=True, allow_cooperative_readonly=True
-            )
+            old_sock_env = os.environ.get("HARNESS_LOOP_DAEMON_SOCK")
+            os.environ["HARNESS_LOOP_DAEMON_SOCK"] = str(repo / "loopd.sock")
+            try:
+                tok_res = acp.run_acp_turn(
+                    [sys.executable, str(read_tok_srv)], repo, "check", readonly=True, allow_cooperative_readonly=True
+                )
+            finally:
+                if old_sock_env is None:
+                    os.environ.pop("HARNESS_LOOP_DAEMON_SOCK", None)
+                else:
+                    os.environ["HARNESS_LOOP_DAEMON_SOCK"] = old_sock_env
             self.assertTrue(tok_res["ok"])
-            self.assertIn("TOKEN_BLOCKED=True", tok_res["reply"])
+            self.assertIn("TOKEN_BLOCKED=True;NOTES_OK=True", tok_res["reply"])
 
 
 if __name__ == "__main__":
