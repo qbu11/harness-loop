@@ -11,11 +11,13 @@ tmux worker panes and produce normalized JSONL logs.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import platform
 import queue
 import secrets
+import select
 import shutil
 import signal
 import subprocess
@@ -25,6 +27,17 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
+
+ACP_SUCCESS_STOP_REASONS = frozenset({"end_turn", "completed", "stop", ""})
+
+
+def _dumps_jsonl(obj: Any) -> str:
+    """Serialize JSON to a single LF-safe JSONL line (escaping U+2028/U+2029)."""
+    return (
+        json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 SANDBOX_EXEC_BIN = "/usr/bin/sandbox-exec"
 GIT_INJECTION_ENV_VARS: tuple[str, ...] = (
@@ -52,35 +65,17 @@ def _sbpl_escape(path_str: str) -> str:
     return path_str.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def build_readonly_sbpl_profile(
-    workdir: Path,
-    *,
-    extra_deny_write_paths: list[Path] | None = None,
-) -> str:
-    """Build a macOS Seatbelt (SBPL) profile denying all writes to target repo/workdir & sensitive dirs.
-
-    Allows default reads, process execution, temp dirs, user auth/config caches outside the repo,
-    and outbound network access so LLM CLIs can reach their remote API endpoints while being
-    kernel-blocked from modifying any file inside the audited repo/workdir.
-    """
-    deny_paths: list[str] = []
-    seen: set[str] = set()
-
-    def _add_path(p: Path) -> None:
-        for cand in (str(p), os.path.realpath(str(p))):
-            c = cand.rstrip("/") or "/"
-            if c not in seen:
-                seen.add(c)
-                deny_paths.append(c)
-
-    _add_path(workdir)
-    # Also locate enclosing git repo root if workdir is a subdirectory
-    cur = workdir.resolve()
+def _collect_git_paths_for_dir(target_dir: Path) -> list[Path]:
+    """Return enclosing git root + worktree gitdir/commondir paths (if any) for `target_dir`."""
+    out: list[Path] = []
+    try:
+        cur = target_dir.resolve()
+    except OSError:
+        cur = target_dir
     for parent in (cur, *cur.parents):
-        if (parent / ".git").exists():
-            _add_path(parent)
-            # If `.git` is a worktree pointer file, also protect git common dir!
-            git_entry = parent / ".git"
+        git_entry = parent / ".git"
+        if git_entry.exists():
+            out.append(parent)
             if git_entry.is_file():
                 try:
                     txt = git_entry.read_text(encoding="utf-8", errors="replace").strip()
@@ -88,31 +83,88 @@ def build_readonly_sbpl_profile(
                         gd = Path(txt.split(":", 1)[1].strip())
                         if not gd.is_absolute():
                             gd = (parent / gd).resolve()
-                        _add_path(gd)
+                        out.append(gd)
                         cm = gd / "commondir"
                         if cm.exists():
-                            cd = Path(cm.read_text(encoding="utf-8").strip())
+                            cd = Path(cm.read_text(encoding="utf-8", errors="replace").strip())
                             if not cd.is_absolute():
                                 cd = (gd / cd).resolve()
-                            _add_path(cd)
+                            out.append(cd)
                 except OSError:
                     pass
             break
+    return out
+
+
+def _collect_daemon_dirs() -> list[Path]:
+    """Return user-private loopd daemon directories that sandboxed processes MUST NOT read, write, or connect to."""
+    dirs: list[Path] = []
+    cache_env = (os.environ.get("HARNESS_LOOP_CACHE_DIR") or "").strip()
+    if cache_env:
+        dirs.append(Path(cache_env).expanduser() / "daemon")
+    dirs.append(Path.home() / ".cache" / "harness-loop" / "daemon")
+    sock_env = (os.environ.get("HARNESS_LOOP_DAEMON_SOCK") or "").strip()
+    if sock_env:
+        dirs.append(Path(sock_env).expanduser().parent)
+    return dirs
+
+
+def build_readonly_sbpl_profile(
+    workdir: Path,
+    *,
+    extra_deny_write_paths: list[Path] | None = None,
+    extra_deny_read_paths: list[Path] | None = None,
+) -> str:
+    """Build a macOS Seatbelt (SBPL) profile denying all writes to target repo/workdir & sensitive dirs,
+    and denying read/write/Unix-socket access to the local `loopd` daemon directory.
+    """
+    deny_write: list[str] = []
+    seen_w: set[str] = set()
+    deny_read: list[str] = []
+    seen_r: set[str] = set()
+    deny_unix: list[str] = []
+    seen_u: set[str] = set()
+
+    def _add_unique(p: Path, target: list[str], seen: set[str]) -> None:
+        for cand in (str(p), os.path.realpath(str(p))):
+            c = cand.rstrip("/") or "/"
+            if c not in seen:
+                seen.add(c)
+                target.append(c)
+
+    protected_roots = [workdir, *(extra_deny_write_paths or ())]
+    for root in protected_roots:
+        _add_unique(root, deny_write, seen_w)
+        for gp in _collect_git_paths_for_dir(root):
+            _add_unique(gp, deny_write, seen_w)
 
     home = Path.home()
     for sensitive in (home / ".ssh", home / ".aws", home / ".gnupg"):
         if sensitive.exists():
-            _add_path(sensitive)
-    for ep in extra_deny_write_paths or ():
-        _add_path(ep)
+            _add_unique(sensitive, deny_write, seen_w)
+
+    # Block sandboxed processes from reading daemon auth tokens or connecting to loopd Unix sockets!
+    for ddir in _collect_daemon_dirs():
+        _add_unique(ddir, deny_write, seen_w)
+        _add_unique(ddir, deny_read, seen_r)
+        _add_unique(ddir, deny_unix, seen_u)
+
+    for rp in extra_deny_read_paths or ():
+        _add_unique(rp, deny_read, seen_r)
 
     lines = [
         "(version 1)",
         "(allow default)",
     ]
-    for dp in deny_paths:
+    for dp in deny_write:
         esc = _sbpl_escape(dp)
         lines.append(f'(deny file-write* (subpath "{esc}"))')
+    for rp in deny_read:
+        esc = _sbpl_escape(rp)
+        lines.append(f'(deny file-read* (subpath "{esc}"))')
+    for up in deny_unix:
+        esc = _sbpl_escape(up)
+        lines.append(f'(deny network-outbound (remote unix-socket (subpath "{esc}")))')
     return "\n".join(lines) + "\n"
 
 
@@ -126,6 +178,7 @@ def wrap_readonly_sandbox_argv(
     *,
     allow_cooperative_readonly: bool = False,
     extra_deny_write_paths: list[Path] | None = None,
+    extra_deny_read_paths: list[Path] | None = None,
 ) -> tuple[list[str], str]:
     """Wrap `argv` in macOS `/usr/bin/sandbox-exec` SBPL read-only protection.
 
@@ -133,7 +186,11 @@ def wrap_readonly_sandbox_argv(
     On platforms without `/usr/bin/sandbox-exec`, fails closed unless `allow_cooperative_readonly=True`.
     """
     if sandbox_exec_available():
-        profile = build_readonly_sbpl_profile(workdir, extra_deny_write_paths=extra_deny_write_paths)
+        profile = build_readonly_sbpl_profile(
+            workdir,
+            extra_deny_write_paths=extra_deny_write_paths,
+            extra_deny_read_paths=extra_deny_read_paths,
+        )
         return [SANDBOX_EXEC_BIN, "-p", profile, *argv], "macos_sandbox_exec"
     if allow_cooperative_readonly:
         return list(argv), "cooperative_only_explicit"
@@ -151,29 +208,50 @@ def sanitize_readonly_env(env: dict[str, str] | None = None) -> dict[str, str]:
     return cleaned
 
 
-def _terminate_process_group(proc: subprocess.Popen[Any], grace_sec: float = 2.0) -> None:
-    if proc.poll() is not None:
-        return
+def _pgid_alive(pgid: int) -> bool:
+    if pgid <= 0:
+        return False
     try:
-        pgid = os.getpgid(proc.pid)
-    except OSError:
-        pgid = 0
+        os.killpg(pgid, 0)
+        return True
+    except OSError as exc:
+        return exc.errno != errno.ESRCH
+
+
+def _terminate_process_group(
+    proc: subprocess.Popen[Any],
+    grace_sec: float = 2.0,
+    *,
+    pgid_hint: int = 0,
+) -> None:
+    """Terminate the ENTIRE process group (even if the leader exited while helpers hold pipes open)."""
+    pgid = pgid_hint
+    if pgid <= 0:
+        try:
+            pgid = os.getpgid(proc.pid)
+        except OSError:
+            pgid = proc.pid if proc.pid > 1 else 0
+
     try:
-        if pgid > 0:
+        if pgid > 1 and _pgid_alive(pgid):
             os.killpg(pgid, signal.SIGTERM)
-        else:
+        elif proc.poll() is None:
             proc.terminate()
     except OSError:
         pass
+
     deadline = time.monotonic() + max(grace_sec, 0.1)
     while time.monotonic() < deadline:
-        if proc.poll() is not None:
+        leader_done = proc.poll() is not None
+        group_gone = (pgid <= 1) or (not _pgid_alive(pgid))
+        if leader_done and group_gone:
             return
-        time.sleep(0.05)
+        time.sleep(0.03)
+
     try:
-        if pgid > 0:
+        if pgid > 1 and _pgid_alive(pgid):
             os.killpg(pgid, signal.SIGKILL)
-        else:
+        if proc.poll() is None:
             proc.kill()
     except OSError:
         pass
@@ -241,6 +319,7 @@ class ACPClient:
         env: dict[str, str] | None = None,
         allow_cooperative_readonly: bool = False,
         use_sandbox: bool = True,
+        extra_deny_write_paths: list[Path] | None = None,
         on_update: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.raw_argv = list(argv)
@@ -248,12 +327,14 @@ class ACPClient:
         self.readonly = bool(readonly)
         self.on_update = on_update
         self.enforcement_mode = "write"
+        self._pgid = 0
 
         if self.readonly and use_sandbox:
             self.argv, self.enforcement_mode = wrap_readonly_sandbox_argv(
                 self.raw_argv,
                 self.workdir,
                 allow_cooperative_readonly=allow_cooperative_readonly,
+                extra_deny_write_paths=extra_deny_write_paths,
             )
             self.env = sanitize_readonly_env(env)
         else:
@@ -299,6 +380,12 @@ class ACPClient:
             bufsize=1,
             start_new_session=True,
         )
+        self._pgid = int(self.proc.pid)
+        if self.proc.stdin is not None:
+            try:
+                os.set_blocking(self.proc.stdin.fileno(), False)
+            except OSError:
+                pass
         self._reader_thread = threading.Thread(target=self._read_stdout_loop, daemon=True)
         self._stderr_thread = threading.Thread(target=self._read_stderr_loop, daemon=True)
         self._reader_thread.start()
@@ -307,13 +394,31 @@ class ACPClient:
     def is_alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None and not self._closed
 
-    def _send_json(self, obj: dict[str, Any]) -> None:
+    def _send_json(self, obj: dict[str, Any], *, timeout: float = 10.0) -> None:
         if self.proc is None or self.proc.stdin is None:
             raise RuntimeError("ACP process stdin unavailable")
-        line = json.dumps(obj, ensure_ascii=False) + "\n"
+        raw_bytes = (_dumps_jsonl(obj) + "\n").encode("utf-8")
+        deadline = time.monotonic() + max(float(timeout), 0.1)
         with self._write_lock:
-            self.proc.stdin.write(line)
-            self.proc.stdin.flush()
+            fd = self.proc.stdin.fileno()
+            view = memoryview(raw_bytes)
+            sent = 0
+            while sent < len(raw_bytes):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(f"ACP stdin write timed out after {timeout}s")
+                _, wlist, _ = select.select([], [fd], [], min(rem, 0.25))
+                if not wlist:
+                    if self.proc.poll() is not None:
+                        raise BrokenPipeError("ACP process exited during stdin write")
+                    continue
+                try:
+                    n = os.write(fd, view[sent:])
+                except BlockingIOError:
+                    continue
+                if n <= 0:
+                    raise BrokenPipeError("ACP stdin closed during write")
+                sent += n
 
     def _read_stderr_loop(self) -> None:
         assert self.proc is not None and self.proc.stderr is not None
@@ -479,7 +584,15 @@ class ACPClient:
             self._next_id += 1
             q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
             self._pending[rid] = q
-        self._send_json({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        try:
+            self._send_json(
+                {"jsonrpc": "2.0", "id": rid, "method": method, "params": params},
+                timeout=min(timeout, 15.0),
+            )
+        except BaseException:
+            with self._pending_lock:
+                self._pending.pop(rid, None)
+            raise
         try:
             resp = q.get(timeout=timeout)
         except queue.Empty as exc:
@@ -497,8 +610,8 @@ class ACPClient:
     def notify(self, method: str, params: dict[str, Any]) -> None:
         if self.is_alive():
             try:
-                self._send_json({"jsonrpc": "2.0", "method": method, "params": params})
-            except OSError:
+                self._send_json({"jsonrpc": "2.0", "method": method, "params": params}, timeout=1.5)
+            except (OSError, TimeoutError):
                 pass
 
     def initialize(self, *, timeout: float = 20.0) -> dict[str, Any]:
@@ -612,10 +725,13 @@ class ACPClient:
         reply_text = "".join(self._text_chunks).strip()
         if not reply_text and isinstance(res.get("text"), str):
             reply_text = res["text"].strip()
-        return {
-            "ok": True,
+        stop_reason = str(res.get("stopReason") or "end_turn").strip()
+        stop_norm = stop_reason.lower()
+        ok = stop_norm in ACP_SUCCESS_STOP_REASONS
+        out: dict[str, Any] = {
+            "ok": ok,
             "session_id": self.session_id,
-            "stop_reason": str(res.get("stopReason") or "end_turn"),
+            "stop_reason": stop_reason,
             "reply": reply_text,
             "thought": "".join(self._thought_chunks).strip(),
             "denied_permissions": list(self._denied_permissions),
@@ -623,6 +739,9 @@ class ACPClient:
             "agent_info": self.agent_info,
             "stderr_tail": "\n".join(self._stderr_lines[-20:]),
         }
+        if not ok:
+            out["error"] = f"acp_stop_reason:{stop_reason}"
+        return out
 
     def cancel(self) -> None:
         if self.session_id and self.is_alive():
@@ -632,19 +751,22 @@ class ACPClient:
         self._closed = True
         if self.proc is not None:
             proc = self.proc
+            self.proc = None
             try:
                 if proc.stdin:
                     proc.stdin.close()
             except OSError:
                 pass
-            _terminate_process_group(proc, grace_sec=1.5)
+            _terminate_process_group(proc, grace_sec=1.5, pgid_hint=self._pgid)
+            for th in (self._reader_thread, self._stderr_thread):
+                if th is not None and th.is_alive() and th is not threading.current_thread():
+                    th.join(timeout=1.0)
             for stream in (proc.stdout, proc.stderr):
                 if stream is not None:
                     try:
                         stream.close()
                     except OSError:
                         pass
-            self.proc = None
 
 
 def probe_acp_handshake(
@@ -690,8 +812,9 @@ def run_acpx_turn(
     session_id: str = "",
     timeout: float = 300.0,
     allow_cooperative_readonly: bool = False,
+    extra_deny_write_paths: list[Path] | None = None,
 ) -> dict[str, Any]:
-    """Delegate an ACP turn to optional external `acpx` CLI when installed."""
+    """Delegate an ACP turn to optional external `acpx` CLI when installed, with bounded PGID cleanup."""
     argv = [acpx_bin, agent_name]
     if session_id:
         argv.extend(["prompt", "-s", session_id, "--format", "json", prompt_text])
@@ -701,46 +824,88 @@ def run_acpx_turn(
     env = dict(os.environ)
     if readonly:
         argv, enforcement = wrap_readonly_sandbox_argv(
-            argv, workdir, allow_cooperative_readonly=allow_cooperative_readonly
+            argv,
+            workdir,
+            allow_cooperative_readonly=allow_cooperative_readonly,
+            extra_deny_write_paths=extra_deny_write_paths,
         )
         env = sanitize_readonly_env(env)
-    proc = subprocess.run(
+
+    proc = subprocess.Popen(
         argv,
         cwd=str(workdir),
         env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
         stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=True,
     )
+    pgid = int(proc.pid)
+    try:
+        stdout_s, stderr_s = proc.communicate(timeout=timeout)
+    except BaseException:
+        _terminate_process_group(proc, grace_sec=1.5, pgid_hint=pgid)
+        for st in (proc.stdout, proc.stderr):
+            if st is not None:
+                try:
+                    st.close()
+                except OSError:
+                    pass
+        raise
+
     reply_parts: list[str] = []
+    plain_parts: list[str] = []
     found_sid = session_id
-    for line in (proc.stdout or "").splitlines():
-        s = line.strip()
+    stop_reason = ""
+    err_detail = ""
+    saw_json = False
+    for raw_line in (stdout_s or "").split("\n"):
+        s = raw_line.rstrip("\r").strip()
         if not s:
+            continue
+        if not s.startswith("{"):
+            plain_parts.append(s)
             continue
         try:
             obj = json.loads(s)
         except json.JSONDecodeError:
-            reply_parts.append(s)
+            err_detail = err_detail or "malformed_acpx_json_frame"
             continue
+        saw_json = True
         if isinstance(obj, dict):
             if obj.get("sessionId") and not found_sid:
                 found_sid = str(obj["sessionId"])
+            sr = obj.get("stopReason") or obj.get("stop_reason")
+            if isinstance(sr, str) and sr.strip():
+                stop_reason = sr.strip()
+            if obj.get("error"):
+                err_detail = str(obj["error"])
             if isinstance(obj.get("text"), str):
                 reply_parts.append(obj["text"])
             elif isinstance(obj.get("result"), str):
                 reply_parts.append(obj["result"])
-    return {
-        "ok": proc.returncode == 0,
+
+    stop_ok = (not stop_reason) or (stop_reason.lower() in ACP_SUCCESS_STOP_REASONS)
+    ok = (proc.returncode == 0) and stop_ok and (not err_detail)
+    final_reply = "\n".join(reply_parts).strip()
+    if not final_reply and not saw_json:
+        final_reply = "\n".join(plain_parts).strip()
+    out: dict[str, Any] = {
+        "ok": ok,
         "returncode": proc.returncode,
         "session_id": found_sid,
-        "reply": "\n".join(reply_parts).strip() or (proc.stdout or "").strip(),
-        "stderr": (proc.stderr or "").strip(),
+        "stop_reason": stop_reason or ("end_turn" if ok else "error"),
+        "reply": final_reply,
+        "stderr": (stderr_s or "").strip(),
         "enforcement_mode": enforcement,
         "transport": "acpx",
     }
+    if not ok:
+        out["error"] = err_detail or (f"acp_stop_reason:{stop_reason}" if not stop_ok else f"acpx_exit:{proc.returncode}")
+    return out
 
 
 class ACPPool:
@@ -748,15 +913,17 @@ class ACPPool:
 
     Safety invariants:
     - NEVER shared across blind reviews (requires explicit `session_id` key).
-    - NEVER shared across concurrent write jobs (single active lease per `(harness, workdir, session_id)`).
-    - Strict idle TTL + process-group PID reclamation on eviction or pool shutdown.
+    - NEVER shared across concurrent jobs (single active lease per exact full config key).
+    - Strict per-lease authorization & config-key parity (argv, modes, model, effort, sandbox, deny paths).
+    - Strict idle TTL + closed gate + process-group PID reclamation on eviction or pool shutdown.
     """
 
     def __init__(self, *, idle_ttl_sec: float = 180.0, max_workers: int = 4) -> None:
         self.idle_ttl_sec = max(float(idle_ttl_sec), 5.0)
         self.max_workers = max(int(max_workers), 1)
         self._lock = threading.Lock()
-        self._entries: dict[tuple[str, str, str, bool], dict[str, Any]] = {}
+        self._closed = False
+        self._entries: dict[tuple[Any, ...], dict[str, Any]] = {}
 
     def reap_expired(self) -> int:
         now = time.monotonic()
@@ -789,15 +956,37 @@ class ACPPool:
         reasoning_effort: str = "",
         timeout: float = 300.0,
         allow_cooperative_readonly: bool = False,
+        extra_deny_write_paths: list[Path] | None = None,
     ) -> dict[str, Any]:
         if not session_id:
             raise ValueError("ACPPool requires an explicit non-empty `session_id` (never shared for blind calls)")
+        # Enforce read-only sandbox authorization BEFORE checking any warm worker!
+        if readonly and (not sandbox_exec_available()) and (not allow_cooperative_readonly):
+            raise RuntimeError(
+                "Pooled read-only ACP turn requires OS sandbox (`/usr/bin/sandbox-exec`) unless "
+                "`--allow-cooperative-readonly` is explicitly passed on THIS request."
+            )
         self.reap_expired()
         wd_real = os.path.realpath(str(workdir))
-        key = (harness, wd_real, session_id, bool(readonly))
+        deny_norm = tuple(sorted(os.path.realpath(str(p)) for p in (extra_deny_write_paths or ())))
+        key = (
+            harness,
+            wd_real,
+            session_id,
+            bool(readonly),
+            tuple(argv),
+            tuple(readonly_modes),
+            str(model or ""),
+            str(reasoning_effort or ""),
+            deny_norm,
+            bool(sandbox_exec_available()),
+        )
         client: ACPClient | None = None
         reused = False
+        evicted_client: ACPClient | None = None
         with self._lock:
+            if self._closed:
+                raise RuntimeError("ACPPool is shutting down; refusing new turn")
             existing = self._entries.get(key)
             if existing is not None:
                 if existing["leased"]:
@@ -807,25 +996,27 @@ class ACPPool:
                     client = existing["client"]
                     reused = True
                 else:
-                    old = existing["client"]
+                    evicted_client = existing["client"]
                     self._entries.pop(key, None)
-                    old.close()
             if client is None:
                 if len(self._entries) >= self.max_workers:
-                    # Evict oldest unleased entry
                     unleased = [(k, e) for k, e in self._entries.items() if not e["leased"]]
                     if not unleased:
                         raise RuntimeError("ACPPool capacity exhausted by active leases")
                     ev_k, ev_e = min(unleased, key=lambda kv: kv[1]["last_used"])
                     self._entries.pop(ev_k, None)
-                    ev_e["client"].close()
+                    evicted_client = ev_e["client"]
                 client = ACPClient(
                     argv,
                     Path(wd_real),
                     readonly=readonly,
                     allow_cooperative_readonly=allow_cooperative_readonly,
+                    extra_deny_write_paths=[Path(p) for p in deny_norm],
                 )
                 self._entries[key] = {"client": client, "leased": True, "last_used": time.monotonic()}
+
+        if evicted_client is not None:
+            evicted_client.close()
 
         try:
             if not reused:
@@ -842,17 +1033,23 @@ class ACPPool:
             res["pool_reused"] = reused
             return res
         except BaseException:
-            # Never keep a broken/cancelled client in pool
             with self._lock:
                 self._entries.pop(key, None)
             client.close()
             raise
         finally:
+            should_close = False
             with self._lock:
                 ent = self._entries.get(key)
                 if ent is not None and ent["client"] is client:
-                    ent["leased"] = False
-                    ent["last_used"] = time.monotonic()
+                    if self._closed:
+                        self._entries.pop(key, None)
+                        should_close = True
+                    else:
+                        ent["leased"] = False
+                        ent["last_used"] = time.monotonic()
+            if should_close:
+                client.close()
 
     def status(self) -> dict[str, Any]:
         self.reap_expired()
@@ -869,10 +1066,11 @@ class ACPPool:
                 }
                 for k, e in self._entries.items()
             ]
-        return {"max_workers": self.max_workers, "idle_ttl_sec": self.idle_ttl_sec, "workers": workers}
+        return {"max_workers": self.max_workers, "idle_ttl_sec": self.idle_ttl_sec, "closed": self._closed, "workers": workers}
 
     def close_all(self) -> None:
         with self._lock:
+            self._closed = True
             clients = [e["client"] for e in self._entries.values()]
             self._entries.clear()
         for c in clients:
@@ -891,12 +1089,13 @@ def run_acp_turn(
     reasoning_effort: str = "",
     timeout: float = 300.0,
     allow_cooperative_readonly: bool = False,
+    extra_deny_write_paths: list[Path] | None = None,
     stream_to_stdout: bool = False,
 ) -> dict[str, Any]:
     """Run a single ACP v1 turn cleanly with SIGTERM/SIGINT graceful `session/cancel`."""
     def _emit(ev: dict[str, Any]) -> None:
         if stream_to_stdout:
-            sys.stdout.write(json.dumps(ev, ensure_ascii=False) + "\n")
+            sys.stdout.write(_dumps_jsonl(ev) + "\n")
             sys.stdout.flush()
 
     client = ACPClient(
@@ -904,6 +1103,7 @@ def run_acp_turn(
         workdir,
         readonly=readonly,
         allow_cooperative_readonly=allow_cooperative_readonly,
+        extra_deny_write_paths=extra_deny_write_paths,
         on_update=_emit if stream_to_stdout else None,
     )
     prev_sigterm = None
@@ -935,10 +1135,12 @@ def run_acp_turn(
             _emit(
                 {
                     "type": "acp_result",
+                    "ok": bool(res.get("ok")),
                     "session_id": res["session_id"],
                     "stop_reason": res["stop_reason"],
                     "text": res["reply"],
                     "enforcement_mode": res["enforcement_mode"],
+                    "error": res.get("error") or "",
                 }
             )
         return res
@@ -954,6 +1156,7 @@ def run_acp_turn(
 def _cli_main() -> int:
     parser = argparse.ArgumentParser(description="ACP v1 stdio bridge CLI for harness-loop")
     parser.add_argument("--workdir", default=".")
+    parser.add_argument("--deny-write-path", action="append", default=[], help="Extra paths to protect read-only in Seatbelt")
     parser.add_argument("--prompt", default="")
     parser.add_argument("--prompt-file", default="")
     parser.add_argument("--session-id", default="")
@@ -970,6 +1173,7 @@ def _cli_main() -> int:
     args = parser.parse_args()
 
     workdir = Path(args.workdir).resolve()
+    extra_deny = [Path(p).resolve() for p in (args.deny_write_path or []) if str(p).strip()]
     if args.cmd_json:
         argv = json.loads(args.cmd_json)
         if not isinstance(argv, list) or not all(isinstance(x, str) for x in argv):
@@ -990,6 +1194,8 @@ def _cli_main() -> int:
     if args.acpx_agent:
         acpx_bin = shutil.which("acpx")
         if acpx_bin:
+            if args.model or args.reasoning_effort:
+                raise ValueError("`acpx` transport does not support --model or --reasoning-effort overrides; use `--transport acp` or `--transport native_cli`")
             res = run_acpx_turn(
                 acpx_bin,
                 args.acpx_agent,
@@ -999,15 +1205,26 @@ def _cli_main() -> int:
                 session_id=args.session_id,
                 timeout=args.timeout,
                 allow_cooperative_readonly=bool(args.allow_cooperative_readonly),
+                extra_deny_write_paths=extra_deny,
             )
             if args.stream_jsonl:
-                print(json.dumps({"type": "acp_result", "session_id": res["session_id"], "text": res["reply"]}, ensure_ascii=False))
+                print(
+                    _dumps_jsonl(
+                        {
+                            "type": "acp_result",
+                            "ok": bool(res.get("ok")),
+                            "session_id": res["session_id"],
+                            "stop_reason": res.get("stop_reason", ""),
+                            "text": res["reply"],
+                            "error": res.get("error", ""),
+                        }
+                    )
+                )
             else:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0 if res.get("ok") else 1
-        # Transparent fallback to stdlib ACP when `acpx` is not installed
         if not argv:
-            print(json.dumps({"ok": False, "error": "acpx not installed and no ACP server argv provided"}, ensure_ascii=False), file=sys.stderr)
+            print(_dumps_jsonl({"ok": False, "error": "acpx not installed and no ACP server argv provided"}), file=sys.stderr)
             return 1
 
     if not argv:
@@ -1022,6 +1239,7 @@ def _cli_main() -> int:
         reasoning_effort=args.reasoning_effort,
         timeout=args.timeout,
         allow_cooperative_readonly=bool(args.allow_cooperative_readonly),
+        extra_deny_write_paths=extra_deny,
         stream_to_stdout=bool(args.stream_jsonl),
     )
     if not args.stream_jsonl:

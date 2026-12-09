@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -80,6 +81,13 @@ def validate_harness_options(
 
     eff_transport, fb_note = _resolve_transport(spec, transport)
 
+    # Strict fail-fast for options unsupported by `acpx` CLI (never silently drop!)
+    if eff_transport == "acpx":
+        if model:
+            raise ValueError(f"`acpx` transport for {spec.id!r} does not support --model ({model!r}); use `--transport acp` or `--transport native_cli`")
+        if reasoning_effort:
+            raise ValueError(f"`acpx` transport for {spec.id!r} does not support --reasoning-effort ({reasoning_effort!r}); use `--transport acp` or `--transport native_cli`")
+
     # Strict fail-fast for explicit unsupported options on newly added/custom harnesses!
     if spec.id not in ("agy", "claude", "codex"):
         if model and not spec.supports_model:
@@ -144,12 +152,12 @@ def _build_acp_wrapper_argv(
     reasoning_effort: str = "",
     timeout: int = 300,
     allow_cooperative_readonly: bool = False,
+    extra_deny_write_paths: list[Path] | None = None,
 ) -> list[str]:
     """Build supervised python `acp_bridge.py` CLI argv so ACP runs uniformly in consult, delegate, and tmux."""
     server_argv = [binary, *spec.acp_argv]
     argv = [
         sys.executable,
-        "-B",
         str(ACP_BRIDGE_PATH),
         "--workdir",
         str(workdir),
@@ -163,6 +171,8 @@ def _build_acp_wrapper_argv(
     ]
     if readonly:
         argv.append("--readonly")
+        for dp in extra_deny_write_paths or ():
+            argv.extend(["--deny-write-path", str(dp)])
     if allow_cooperative_readonly:
         argv.append("--allow-cooperative-readonly")
     if session_id:
@@ -188,6 +198,7 @@ def build_consult_invocation(
     transport: str = "",
     timeout: int = 300,
     allow_cooperative_readonly: bool = False,
+    extra_deny_write_paths: list[Path] | None = None,
 ) -> InvocationPlan:
     """Build read-only consult invocation plan for any extended/ACP/custom harness."""
     eff_transport, fb_note = validate_harness_options(
@@ -213,6 +224,7 @@ def build_consult_invocation(
             reasoning_effort=reasoning_effort,
             timeout=timeout,
             allow_cooperative_readonly=allow_cooperative_readonly,
+            extra_deny_write_paths=extra_deny_write_paths,
         )
         return InvocationPlan(
             harness=spec.id,
@@ -251,7 +263,10 @@ def build_consult_invocation(
         if session_id:
             raw_argv.extend(["-S", session_id])
         wrapped, enf = acp.wrap_readonly_sandbox_argv(
-            raw_argv, workdir, allow_cooperative_readonly=allow_cooperative_readonly
+            raw_argv,
+            workdir,
+            allow_cooperative_readonly=allow_cooperative_readonly,
+            extra_deny_write_paths=extra_deny_write_paths,
         )
         return InvocationPlan(
             harness=hid,
@@ -301,7 +316,10 @@ def build_consult_invocation(
             raw_argv.extend(["-s", session_id])
         raw_argv.extend(["--", prompt_text])
         wrapped, enf = acp.wrap_readonly_sandbox_argv(
-            raw_argv, workdir, allow_cooperative_readonly=allow_cooperative_readonly
+            raw_argv,
+            workdir,
+            allow_cooperative_readonly=allow_cooperative_readonly,
+            extra_deny_write_paths=extra_deny_write_paths,
         )
         return InvocationPlan(
             harness=hid,
@@ -318,7 +336,10 @@ def build_consult_invocation(
         if model:
             raw_argv.extend(["--model", model])
         wrapped, enf = acp.wrap_readonly_sandbox_argv(
-            raw_argv, workdir, allow_cooperative_readonly=allow_cooperative_readonly
+            raw_argv,
+            workdir,
+            allow_cooperative_readonly=allow_cooperative_readonly,
+            extra_deny_write_paths=extra_deny_write_paths,
         )
         return InvocationPlan(
             harness=hid,
@@ -351,7 +372,10 @@ def build_consult_invocation(
                 fallback_note=fb_note,
             )
         wrapped, enf = acp.wrap_readonly_sandbox_argv(
-            raw_argv, workdir, allow_cooperative_readonly=allow_cooperative_readonly
+            raw_argv,
+            workdir,
+            allow_cooperative_readonly=allow_cooperative_readonly,
+            extra_deny_write_paths=extra_deny_write_paths,
         )
         return InvocationPlan(
             harness=hid,
@@ -390,6 +414,11 @@ def build_delegate_invocation(
     )
 
     if eff_transport in ("acp", "acpx"):
+        if sandbox != "danger-full-access":
+            raise ValueError(
+                f"Transport `{eff_transport}` for write delegation ({spec.id!r}) cannot enforce OS `workspace-write` "
+                "sandboxing; pass `--sandbox danger-full-access` explicitly or use a natively sandboxed `--transport native_cli`."
+            )
         argv = _build_acp_wrapper_argv(
             spec,
             binary,
@@ -415,11 +444,20 @@ def build_delegate_invocation(
     if hid == "gemini":
         approval = "yolo" if sandbox == "danger-full-access" else "auto_edit"
         raw_argv = [binary, "-p", prompt_text, "-o", "stream-json", "--approval-mode", approval]
+        if sandbox != "danger-full-access":
+            raw_argv.append("--sandbox")
         if model:
             raw_argv.extend(["-m", model])
         if session_id:
             raw_argv.extend(["-r", session_id])
         return InvocationPlan(harness=hid, transport="native_cli", argv=raw_argv, readonly_enforcement="write", binary_path=binary, fallback_note=fb_note)
+
+    # Native non-trio write CLIs without OS workspace-write sandbox MUST NOT silently ignore `--sandbox workspace-write`!
+    if sandbox != "danger-full-access":
+        raise ValueError(
+            f"Harness {hid!r} (`native_cli` delegate) has no OS-enforced `workspace-write` sandbox; "
+            "pass `--sandbox danger-full-access` explicitly or use a natively sandboxed harness (codex/claude/agy/gemini)."
+        )
 
     if hid == "kimi":
         raw_argv = [binary, "-p", prompt_text, "--output-format", "stream-json"]
@@ -521,8 +559,10 @@ def extract_extended_reply_and_session(
     final_result_text = ""
     plain_lines: list[str] = []
 
-    for raw_line in (stdout_text or "").splitlines():
-        line = raw_line.strip()
+    acp_failed = False
+    structured_json_seen = False
+    for raw_line in (stdout_text or "").split("\n"):
+        line = raw_line.rstrip("\r").strip()
         if not line:
             continue
         if not line.startswith("{"):
@@ -534,10 +574,11 @@ def extract_extended_reply_and_session(
         try:
             obj = json.loads(line)
         except json.JSONDecodeError:
-            plain_lines.append(line)
+            # Never turn malformed/truncated JSONL structured frames into fabricated plain-text replies!
             continue
         if not isinstance(obj, dict):
             continue
+        structured_json_seen = True
 
         # Capture session_id across all known schemas (ACP, gemini, opencode, kimi, grok)
         for skey in ("session_id", "sessionId", "sessionID", "thread_id", "conversation_id"):
@@ -553,6 +594,10 @@ def extract_extended_reply_and_session(
         etype = str(obj.get("type") or "")
         # 1. Normalized ACP bridge events
         if etype == "acp_result":
+            if obj.get("ok") is False:
+                acp_failed = True
+                acp_result_text = ""
+                continue
             if isinstance(obj.get("text"), str) and obj["text"].strip():
                 acp_result_text = obj["text"].strip()
             continue
@@ -614,6 +659,8 @@ def extract_extended_reply_and_session(
             if txt:
                 assistant_chunks.append(txt)
 
+    if acp_failed:
+        return "", session_id
     if acp_result_text:
         return acp_result_text, session_id
     if acp_chunks:
@@ -621,7 +668,6 @@ def extract_extended_reply_and_session(
     if final_result_text:
         return final_result_text, session_id
     if assistant_chunks:
-        # If chunks look like deltas vs whole messages, join cleanly
         joined = "".join(assistant_chunks).strip()
         if joined:
             return joined, session_id
@@ -632,6 +678,8 @@ def extract_extended_reply_and_session(
                 return rf, session_id
         except OSError:
             pass
+    if structured_json_seen:
+        return "", session_id
     return "\n".join(plain_lines).strip(), session_id
 
 
@@ -683,25 +731,26 @@ def format_extended_live_stream_line(harness: str, raw_line: str) -> str | None:
 
 
 def build_native_resume_command(spec: hreg.HarnessSpec, workdir: Path, session_id: str) -> str:
-    """Generate copy-pasteable native terminal resume command for any harness."""
+    """Generate shell-safe copy-pasteable native terminal resume command for any harness."""
     if not session_id:
         return ""
-    wd = str(workdir)
+    wd_q = shlex.quote(str(workdir))
+    sid_q = shlex.quote(str(session_id))
     hid = spec.id
     if hid == "agy":
-        return f'cd "{wd}" && agy --resume {session_id}'
+        return f"cd {wd_q} && agy --resume {sid_q}"
     if hid == "claude":
-        return f'cd "{wd}" && claude --resume {session_id}'
+        return f"cd {wd_q} && claude --resume {sid_q}"
     if hid == "codex":
-        return f'cd "{wd}" && codex resume {session_id}'
+        return f"cd {wd_q} && codex resume {sid_q}"
     if hid == "gemini":
-        return f'cd "{wd}" && gemini -r {session_id}'
+        return f"cd {wd_q} && gemini -r {sid_q}"
     if hid == "opencode":
-        return f'cd "{wd}" && opencode run -s {session_id} --dir "{wd}"'
+        return f"cd {wd_q} && opencode run -s {sid_q} --dir {wd_q}"
     if hid == "kimi":
-        return f'cd "{wd}" && kimi -S {session_id}'
+        return f"cd {wd_q} && kimi -S {sid_q}"
     if hid == "grok":
-        return f'cd "{wd}" && grok --cwd "{wd}" -r {session_id}'
+        return f"cd {wd_q} && grok --cwd {wd_q} -r {sid_q}"
     if "acp" in spec.transports:
-        return f'python3 -B "{ACP_BRIDGE_PATH}" --workdir "{wd}" --session-id {session_id} ...'
+        return f"python3 {shlex.quote(str(ACP_BRIDGE_PATH))} --workdir {wd_q} --session-id {sid_q} ..."
     return ""

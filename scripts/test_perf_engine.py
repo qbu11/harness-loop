@@ -507,6 +507,153 @@ class PerfEngineTests(unittest.TestCase):
             # Would have taken ~7.0s (5s interval + 2s settle) without kqueue + instant wrapper exit!
             self.assertLess(w_elapsed, 1.5, f"kqueue watch took {w_elapsed:.3f}s (expected <1.5s)")
 
+    def test_07_r1_daemon_security_blind_isolation_sig_safety_and_cli_parity(self) -> None:
+        """Real-behavior regressions for Codex R1 #3, #7, #10, #11, #12, #13."""
+        fast_bin = SCRIPTS_DIR / "bin" / "loopctl-fast"
+        self.assertTrue(fast_bin.exists())
+        with tempfile.TemporaryDirectory(prefix="hl-r1-perf-") as td:
+            td_p = Path(td).resolve()
+            repo = td_p / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.email", "t@e.c")
+            _git(repo, "config", "user.name", "T")
+            (repo / "f.txt").write_text("ok\n", encoding="utf-8")
+            _git(repo, "add", "f.txt")
+            _git(repo, "commit", "-m", "init")
+            init_p = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "init", "--repo", str(repo), "--slug", "r1-sec", "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            run_dir = Path(json.loads(init_p.stdout)["run_dir"])
+
+            # R1 #13: Symlinked `.dialogue.sig` MUST NOT truncate target file; invalid UTF-8 sig treated as miss!
+            victim = td_p / "victim.txt"
+            victim.write_text("KEEP_INTACT\n", encoding="utf-8")
+            sig_p = run_dir / ".dialogue.sig"
+            if sig_p.exists() or os.path.islink(str(sig_p)):
+                os.unlink(str(sig_p))
+            os.symlink(str(victim), str(sig_p))
+            lc.render_dialogue(repo, run_dir)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP_INTACT\n")
+            self.assertFalse(os.path.islink(str(sig_p)))
+            sig_p.write_bytes(b"\xff\xfe\xfd")
+            self.assertFalse(perf.dialogue_is_clean(run_dir, run_dir / "DIALOGUE.md", repo / ".agent-loop" / "LATEST.md", "abc"))
+
+            # R1 #10: Daemon MUST refuse to overwrite pre-existing regular file at `--socket`!
+            fake_sock = td_p / "precious.txt"
+            fake_sock.write_text("DO_NOT_DELETE\n", encoding="utf-8")
+            bad_start = ld.start_daemon_background(idle_timeout=30.0, sock_path=fake_sock)
+            self.assertFalse(bad_start["ok"])
+            self.assertEqual(fake_sock.read_text(encoding="utf-8"), "DO_NOT_DELETE\n")
+
+            # R1 #3, #11, #12: Auth token on shutdown/acp_pool_turn, readonly=False refused, WAL parity, `--since` & `--no-daemon` parity!
+            sock = td_p / "daemon" / "loopd.sock"
+            st_d = ld.start_daemon_background(idle_timeout=60.0, sock_path=sock)
+            self.assertTrue(st_d.get("ok"), st_d)
+            env = dict(os.environ)
+            env[ld.DAEMON_SOCK_ENV] = str(sock)
+            try:
+                # Unauthenticated shutdown & writable acp_pool_turn MUST be rejected!
+                import socket as _sock
+                s = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+                s.connect(str(sock))
+                s.sendall(b'{"cmd":"shutdown","args":{}}\n')
+                r_unauth = json.loads(s.recv(4096).decode("utf-8"))
+                s.close()
+                self.assertFalse(r_unauth["ok"])
+                self.assertEqual(r_unauth["error"], "auth_token_required")
+
+                # Authenticated writable acp_pool_turn MUST be rejected!
+                r_wr = ld.query_daemon("acp_pool_turn", {"readonly": False, "harness": "gemini", "session_id": "s1", "prompt": "x"}, sock_path=sock)
+                self.assertIsNotNone(r_wr)
+                self.assertFalse(r_wr["ok"])
+
+                # R1 #12: `loopctl-fast status --json --since ev:0` matches Python compact delta (has `cursor` & `new_events`)!
+                p_since = subprocess.run(
+                    [str(fast_bin), "status", "--repo", str(repo), "--json", "--since", "ev:0"],
+                    env=env, capture_output=True, text=True, check=True,
+                )
+                d_since = json.loads(p_since.stdout)
+                self.assertIn("cursor", d_since)
+                self.assertIn("new_events", d_since)
+
+                # R1 #12: `loopctl-fast status --repo <r> --json` (full) includes `cc_commands` & `harness_commands`!
+                p_full = subprocess.run(
+                    [str(fast_bin), "status", "--repo", str(repo), "--json"],
+                    env=env, capture_output=True, text=True, check=True,
+                )
+                d_full = json.loads(p_full.stdout)
+                self.assertIn("cc_commands", d_full)
+                self.assertIn("harness_commands", d_full)
+
+                # R1 #12: `--no-daemon` MUST work cleanly without argparse error!
+                p_nd = subprocess.run(
+                    [str(fast_bin), "status", "--repo", str(repo), "--no-daemon", "--compact"],
+                    env=env, capture_output=True, text=True, check=True,
+                )
+                self.assertTrue(json.loads(p_nd.stdout)["compact"])
+
+                # R1 #11: Daemon status & view_events see WAL `pending_committed_events` even if unflushed to events.jsonl!
+                m_wal = lc.load_manifest(run_dir)
+                m_wal["pending_committed_events"] = [{
+                    "timestamp": lc.now_iso(), "role": "agy", "event": "signoff",
+                    "summary": "wal-unflushed-signoff-marker", "body": "",
+                }]
+                lc.save_manifest(run_dir, m_wal)
+                p_wal = subprocess.run(
+                    [str(fast_bin), "view", "--repo", str(repo), "--compact", "--since", "ev:0"],
+                    env=env, capture_output=True, text=True, check=True,
+                )
+                d_wal = json.loads(p_wal.stdout)
+                self.assertTrue(any("wal-unflushed-signoff-marker" in e["s"] for e in d_wal["events"]))
+            finally:
+                ld.stop_daemon(sock_path=sock)
+
+            # R1 #7: True blind fanout isolation under `--concurrency 1`: target B MUST NOT see target A's secret in ledger!
+            bin_dir = td_p / "b_bin"
+            bin_dir.mkdir()
+            spy_a = bin_dir / "blind_a"
+            spy_a.write_text("#!/usr/bin/env python3\nprint('SECRET_ALPHA_999')\n", encoding="utf-8")
+            spy_a.chmod(0o755)
+            spy_b = bin_dir / "blind_b"
+            spy_b.write_text(
+                "#!/usr/bin/env python3\nimport os, pathlib\n"
+                "loop = pathlib.Path(os.getcwd()) / '.agent-loop'\n"
+                "leaked = any('SECRET_ALPHA_999' in p.read_text(errors='ignore') for p in loop.rglob('*') if p.is_file())\n"
+                "print('LEAKED' if leaked else 'BLIND_CLEAN_OK')\n",
+                encoding="utf-8",
+            )
+            spy_b.chmod(0o755)
+            ucfg = td_p / "ucfg.json"
+            ucfg.write_text(
+                json.dumps({"harnesses": {
+                    "blind_a": {"executables": ["blind_a"], "readonly_tier": "cli_enforced", "transports": ["native_cli"], "custom_consult_argv": ["{prompt}"]},
+                    "blind_b": {"executables": ["blind_b"], "readonly_tier": "cli_enforced", "transports": ["native_cli"], "custom_consult_argv": ["{prompt}"]},
+                }}),
+                encoding="utf-8",
+            )
+            env_b = dict(os.environ)
+            env_b["HARNESS_LOOP_USER_CONFIG"] = str(ucfg)
+            env_b["PATH"] = f"{bin_dir}:{env_b.get('PATH', '')}"
+            env_b["HARNESS_LOOP_CACHE_DIR"] = str(td_p / "b_cache")
+            fp = subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "loopctl.py"), "fanout",
+                    "--repo", str(repo), "--from", "agy", "--to", "blind_a,blind_b",
+                    "--concurrency", "1", "--prompt", "check blind", "--no-tmux", "--json",
+                ],
+                env=env_b, capture_output=True, text=True, check=True,
+            )
+            f_out = json.loads(fp.stdout)
+            replies_b = {r["to"]: r["reply"] for r in f_out["results"]}
+            self.assertEqual(replies_b["blind_a"].strip(), "SECRET_ALPHA_999")
+            self.assertEqual(replies_b["blind_b"].strip(), "BLIND_CLEAN_OK")
+            # And AFTER barrier, both replies ARE committed to ledger!
+            ev_after = lc.load_events(run_dir)
+            self.assertTrue(any("SECRET_ALPHA_999" in str(e.get("body", "")) for e in ev_after))
+            self.assertTrue(any("BLIND_CLEAN_OK" in str(e.get("body", "")) for e in ev_after))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

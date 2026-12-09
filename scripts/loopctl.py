@@ -321,7 +321,7 @@ def harness_bin(
     repo: Path | str | None = None,
     trust_repo: bool = False,
 ) -> str | None:
-    """Locate native CLI binary for any built-in, ACP preset, or configured harness."""
+    """Locate identity-verified CLI binary for any built-in, ACP preset, or trusted configured harness."""
     h = str(harness or "").strip().lower()
     if h == "agy":
         return agy_bin()
@@ -333,7 +333,7 @@ def harness_bin(
         spec = hreg.resolve_harness_spec(h, repo=repo, trust_repo=trust_repo)
     except ValueError:
         return None
-    return hreg.find_executable_for_spec(spec)
+    return hreg.resolve_verified_executable(spec)
 
 
 def normalize_model(harness: str, raw: str | None) -> str:
@@ -1162,7 +1162,10 @@ def format_all_harness_commands(manifest: dict[str, Any]) -> dict[str, dict[str,
         except ValueError:
             pass
         if repo_str:
-            h_cmds["inspect"] = f'python3 -B ~/.agents/skills/{SKILL_NAME}/scripts/loopctl.py inspect --harness {h_key} --repo "{repo_str}" --json'
+            h_cmds["inspect"] = (
+                f"python3 ~/.agents/skills/{SKILL_NAME}/scripts/loopctl.py inspect "
+                f"--harness {shlex.quote(h_key)} --repo {shlex.quote(repo_str)} --json"
+            )
         if h_cmds:
             out[h_key] = h_cmds
     tmux_sess = str(manifest.get("tmux_session") or "").strip()
@@ -6304,6 +6307,11 @@ def build_consult_argv(
     if h not in ("agy", "claude", "codex") or req_t in ("acp", "acpx"):
         spec = hreg.resolve_harness_spec(h, repo=repo_root or repo, trust_repo=trust_repo)
         binary = harness_bin(h, repo=repo_root or repo, trust_repo=trust_repo) or (spec.executables[0] if spec.executables else h)
+        extra_deny = (
+            [repo_root]
+            if (repo_root is not None and os.path.realpath(str(repo_root)) != os.path.realpath(str(repo)))
+            else None
+        )
         plan = hadapt.build_consult_invocation(
             spec,
             binary,
@@ -6315,6 +6323,7 @@ def build_consult_argv(
             transport=req_t,
             timeout=int(timeout or 300),
             allow_cooperative_readonly=allow_cooperative_readonly,
+            extra_deny_write_paths=extra_deny,
         )
         return plan.argv
 
@@ -10481,8 +10490,41 @@ def cmd_fanout(args: argparse.Namespace) -> int:
     loopctl_py = str(Path(__file__).resolve())
     prompt_file_arg = str(Path(args.prompt_file).resolve()) if (getattr(args, "prompt_file", "") or "").strip() else ""
 
+    # Blind-isolation barrier (#7): record the shared prompt ONCE before any target starts,
+    # isolate every target's artifacts in a private 0700 temp scratch dir outside `<repo>/.agent-loop/`,
+    # and commit `cross_feedback` + session provenance ONLY AFTER ALL targets finish!
+    blind_root: Path | None = None
+    if not dry_run:
+        blind_root = Path(tempfile.mkdtemp(prefix="hl-fanout-blind-"))
+        try:
+            os.chmod(str(blind_root), 0o700)
+        except OSError:
+            pass
+        append_event(
+            repo,
+            run_dir,
+            role=args.from_role,
+            event="cross_consult",
+            summary=getattr(args, "summary", "") or f"{args.from_role} 向 {', '.join(targets)} 发起盲审并发只读评审",
+            body=prompt_text,
+            extra={
+                "target": ",".join(targets),
+                "targets": list(targets),
+                "workdir": str(workdir),
+                "blind_isolated": True,
+            },
+        )
+
     def _run_one(target: str) -> dict[str, Any]:
         t0 = time.monotonic()
+        target_scratch: Path | None = None
+        if blind_root is not None:
+            target_scratch = blind_root / f"{target}-{secrets.token_hex(3)}"
+            target_scratch.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(str(target_scratch), 0o700)
+            except OSError:
+                pass
         cmd = [
             sys.executable,
             loopctl_py,
@@ -10503,6 +10545,8 @@ def cmd_fanout(args: argparse.Namespace) -> int:
             str(timeout_sec),
             "--json",
         ]
+        if target_scratch is not None:
+            cmd.extend(["--blind-scratch-dir", str(target_scratch)])
         if use_tmux_arg is True:
             cmd.append("--tmux")
         else:
@@ -10526,50 +10570,35 @@ def cmd_fanout(args: argparse.Namespace) -> int:
         if dry_run:
             cmd.append("--dry-run")
 
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        pgid = int(proc.pid)
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec + 30,
-                check=False,
-                stdin=subprocess.DEVNULL,
-            )
-            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
-            parsed: dict[str, Any] = {}
-            for raw_s in (proc.stdout, proc.stderr):
-                s = (raw_s or "").strip()
-                if s.startswith("{"):
-                    try:
-                        obj = json.loads(s)
-                        if isinstance(obj, dict):
-                            parsed = obj
-                            break
-                    except json.JSONDecodeError:
-                        pass
-            ok = proc.returncode == 0 and bool(parsed.get("ok", True))
-            res: dict[str, Any] = {
-                "ok": ok,
-                "to": target,
-                "returncode": proc.returncode,
-                "elapsed_ms": elapsed_ms,
-                "dry_run": dry_run,
-                "job_id": parsed.get("job_id", ""),
-                "transport": parsed.get("transport", req_transport),
-                "readonly_enforcement": parsed.get("readonly_enforcement", ""),
-                "session_id": parsed.get("session_id", ""),
-                "reply": parsed.get("reply", ""),
-            }
-            if dry_run and parsed.get("argv"):
-                res["argv"] = parsed["argv"]
-            if not ok:
-                res["error"] = str(
-                    parsed.get("error")
-                    or parsed.get("stderr")
-                    or (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-                )[:500]
-            return res
+            stdout_s, stderr_s = proc.communicate(timeout=timeout_sec + 30)
         except subprocess.TimeoutExpired:
+            # Send SIGTERM first so child `consult`'s _SyncSignalGuard stops its `_run-job` worker cleanly!
+            try:
+                os.kill(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=4.0)
+            except subprocess.TimeoutExpired:
+                acp_mod._terminate_process_group(proc, grace_sec=1.0, pgid_hint=pgid)
+            for st in (proc.stdout, proc.stderr):
+                if st is not None:
+                    try:
+                        st.close()
+                    except OSError:
+                        pass
             return {
                 "ok": False,
                 "to": target,
@@ -10578,7 +10607,72 @@ def cmd_fanout(args: argparse.Namespace) -> int:
                 "error": f"fanout target timed out after {timeout_sec}s",
             }
 
-    fanout_res = perf_mod.run_parallel_fanout(targets, _run_one, max_concurrency=concurrency)
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        parsed: dict[str, Any] = {}
+        for raw_s in (stdout_s, stderr_s):
+            s = (raw_s or "").strip()
+            if s.startswith("{"):
+                try:
+                    obj = json.loads(s)
+                    if isinstance(obj, dict):
+                        parsed = obj
+                        break
+                except json.JSONDecodeError:
+                    pass
+        ok = proc.returncode == 0 and bool(parsed.get("ok", True))
+        res: dict[str, Any] = {
+            "ok": ok,
+            "to": target,
+            "returncode": proc.returncode,
+            "elapsed_ms": elapsed_ms,
+            "dry_run": dry_run,
+            "job_id": parsed.get("job_id", ""),
+            "transport": parsed.get("transport", req_transport),
+            "readonly_enforcement": parsed.get("readonly_enforcement", ""),
+            "session_id": parsed.get("session_id", ""),
+            "model": parsed.get("model", ""),
+            "reply": parsed.get("reply", ""),
+        }
+        if dry_run and parsed.get("argv"):
+            res["argv"] = parsed["argv"]
+        if not ok:
+            res["error"] = str(
+                parsed.get("error")
+                or parsed.get("stderr")
+                or (stderr_s or stdout_s or f"exit {proc.returncode}").strip()
+            )[:500]
+        return res
+
+    try:
+        fanout_res = perf_mod.run_parallel_fanout(targets, _run_one, max_concurrency=concurrency)
+        # Post-barrier atomic ledger commit: publish all sibling replies ONLY AFTER every blind target has exited!
+        if not dry_run:
+            for r in fanout_res.get("results") or []:
+                r_sid = str(r.get("session_id") or "").strip()
+                r_to = str(r.get("to") or "").strip()
+                r_jid = str(r.get("job_id") or "").strip()
+                if r_sid and r_to:
+                    _record_consult_session_provenance(run_dir, r_sid, harness=r_to, job_id=r_jid)
+                if r.get("ok") and r_to:
+                    append_event(
+                        repo,
+                        run_dir,
+                        role=r_to,
+                        event="cross_feedback",
+                        summary=f"{r_to} 返回只读盲审意见（回复给 {args.from_role}）",
+                        body=str(r.get("reply") or ""),
+                        extra={
+                            "target": args.from_role,
+                            "model": str(r.get("model") or ""),
+                            "session_id": r_sid,
+                            "job_id": r_jid,
+                            "blind_isolated": True,
+                        },
+                    )
+    finally:
+        if blind_root is not None and blind_root.exists():
+            shutil.rmtree(str(blind_root), ignore_errors=True)
+
     fanout_res["from"] = args.from_role
     fanout_res["dry_run"] = dry_run
     fanout_res["blind_isolated"] = True
@@ -10648,6 +10742,10 @@ def cmd_consult(args: argparse.Namespace) -> int:
     if use_pool:
         if not (args.session_id or "").strip():
             raise ValueError("--pool requires an explicit non-empty --session-id (blind calls never share pooled workers)")
+        if trust_repo or to_spec.origin == "repo_config":
+            raise ValueError("--pool forbids --trust-repo / repo-defined harnesses; run without --pool")
+        if (getattr(args, "provider", "") or "").strip():
+            raise ValueError("--pool does not support per-job --provider override; run without --pool")
         if "acp" not in to_spec.transports:
             raise ValueError(f"--pool requires ACP transport, which harness {to_spec.id!r} does not support")
         if req_transport in ("", "auto"):
@@ -10672,13 +10770,15 @@ def cmd_consult(args: argparse.Namespace) -> int:
     ts_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
     rand4 = secrets.token_hex(2)
     job_id = f"consult-{args.to}-{ts_tag}-{rand4}"
-    jobs_dir = run_dir / JOBS_DIR
+    blind_scratch_raw = (getattr(args, "blind_scratch_dir", "") or "").strip()
+    blind_scratch_dir = Path(blind_scratch_raw).resolve() if blind_scratch_raw else None
+    jobs_dir = blind_scratch_dir if blind_scratch_dir is not None else (run_dir / JOBS_DIR)
     reply_file = jobs_dir / f"{job_id}-reply.md"
     stdout_log = jobs_dir / f"{job_id}.jsonl"
     pid_file = jobs_dir / f"{job_id}.pid.json"
     exit_file = jobs_dir / f"{job_id}.exit.json"
     spec_file = jobs_dir / f"{job_id}.spec.json"
-    prompt_file = run_dir / f"CONSULT-{job_id}.md"
+    prompt_file = (blind_scratch_dir / f"CONSULT-{job_id}.md") if blind_scratch_dir is not None else (run_dir / f"CONSULT-{job_id}.md")
 
     if not args.dry_run and not harness_bin(args.to, repo=repo, trust_repo=trust_repo):
         print(json.dumps({"ok": False, "error": f"{args.to} CLI not found"}, ensure_ascii=False), file=sys.stderr)
@@ -10781,6 +10881,10 @@ def cmd_consult(args: argparse.Namespace) -> int:
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
 
+    # Invariant (#4): determine write-session provenance BEFORE launch so BOTH pooled and normal consults
+    # preserve `reused_write_session` & NEVER taint a caller-supplied write session!
+    input_sid_is_known_write = bool(sid and _is_known_write_session_id(run_dir, manifest, sid))
+
     # Opt-in warm ACP worker pool via `loopd` (strictly requires explicit --session-id, never for blind calls)
     if use_pool:
         _cleanup_consult_prelaunch_artifacts()
@@ -10791,7 +10895,14 @@ def cmd_consult(args: argparse.Namespace) -> int:
             event="cross_consult",
             summary=args.summary or f"{args.from_role} 向 {args.to} 发起只读评审/咨询 (ACP Pool)",
             body=prompt_text,
-            extra={"target": args.to, "model": display_model, "workdir": str(workdir), "job_id": job_id, "pooled": True},
+            extra={
+                "target": args.to,
+                "model": display_model,
+                "workdir": str(workdir),
+                "job_id": job_id,
+                "pooled": True,
+                **({"reused_write_session": True} if input_sid_is_known_write else {}),
+            },
         )
         loopd_mod.start_daemon_background()
         pool_resp = loopd_mod.query_daemon(
@@ -10806,7 +10917,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 "model": cli_model,
                 "reasoning_effort": reasoning_effort,
                 "timeout": int(args.timeout),
-                "trust_repo": trust_repo,
+                "trust_repo": False,
                 "allow_cooperative_readonly": allow_coop_ro,
             },
             timeout=float(args.timeout) + 15.0,
@@ -10817,6 +10928,19 @@ def cmd_consult(args: argparse.Namespace) -> int:
             return 1
         reply_p = str(pool_resp.get("reply") or "")
         final_sid_p = str(pool_resp.get("session_id") or sid)
+        if sid and not input_sid_is_known_write:
+            input_sid_is_known_write = _is_known_write_session_id(run_dir, manifest, sid)
+        reused_write_sid_p = bool(input_sid_is_known_write and final_sid_p == sid)
+        if final_sid_p and final_sid_p != sid:
+            _record_consult_session_provenance(run_dir, final_sid_p, harness=args.to, job_id=job_id)
+        fb_extra_p: dict[str, Any] = {
+            "target": args.from_role,
+            "session_id": final_sid_p,
+            "job_id": job_id,
+            "pooled": True,
+        }
+        if reused_write_sid_p:
+            fb_extra_p["reused_write_session"] = True
         append_event(
             repo,
             run_dir,
@@ -10824,7 +10948,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
             event="cross_feedback",
             summary=f"{args.to} 返回只读评审意见（ACP Pool, reused={pool_resp.get('pool_reused')}）",
             body=reply_p,
-            extra={"target": args.from_role, "session_id": final_sid_p, "job_id": job_id, "pooled": True},
+            extra=fb_extra_p,
         )
         out_p = {
             "ok": True,
@@ -10843,29 +10967,26 @@ def cmd_consult(args: argparse.Namespace) -> int:
         print(json.dumps(out_p, ensure_ascii=False, indent=2) if args.json else reply_p)
         return 0
 
-    # Invariant (#4): determine write-session provenance BEFORE launch so early exits (SIGINT/TIMEOUT/error)
-    # ALSO preserve `reused_write_session` & `input_session_id` and NEVER taint a caller-supplied write session!
-    input_sid_is_known_write = bool(sid and _is_known_write_session_id(run_dir, manifest, sid))
-
     try:
         jobs_dir.mkdir(parents=True, exist_ok=True)
         _atomic_write_text(prompt_file, prompt_text)
-        append_event(
-            repo,
-            run_dir,
-            role=args.from_role,
-            event="cross_consult",
-            summary=args.summary or f"{args.from_role} 向 {args.to} 发起只读评审/咨询",
-            body=prompt_text,
-            extra={
-                "target": args.to,
-                "model": display_model,
-                "provider": (provider_summary or {}).get("name") or "",
-                "reasoning_effort": reasoning_effort,
-                "workdir": str(workdir),
-                "job_id": job_id,
-            },
-        )
+        if blind_scratch_dir is None:
+            append_event(
+                repo,
+                run_dir,
+                role=args.from_role,
+                event="cross_consult",
+                summary=args.summary or f"{args.from_role} 向 {args.to} 发起只读评审/咨询",
+                body=prompt_text,
+                extra={
+                    "target": args.to,
+                    "model": display_model,
+                    "provider": (provider_summary or {}).get("name") or "",
+                    "reasoning_effort": reasoning_effort,
+                    "workdir": str(workdir),
+                    "job_id": job_id,
+                },
+            )
     except BaseException:
         _cleanup_consult_prelaunch_artifacts()
         raise
@@ -10894,6 +11015,14 @@ def cmd_consult(args: argparse.Namespace) -> int:
     worker_still_running = False
     launch_attempted = False
     starting_consult_meta: dict[str, Any] = {}
+    def _rec_consult_job(meta: dict[str, Any], **kw: Any) -> None:
+        if blind_scratch_dir is None:
+            _record_job_in_manifest(repo, run_dir, meta, **kw)
+
+    def _cancel_consult_slot(**kw: Any) -> None:
+        if blind_scratch_dir is None:
+            _cancel_reserved_dispatch_slot(repo, run_dir, **kw)
+
     with _SyncSignalGuard() as sig_guard:
         try:
             # Invariant (#3): BOTH `consult --tmux` AND `consult --no-tmux` pre-register STARTING slot and run
@@ -10929,11 +11058,11 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 "status": "STARTING",
                 "started_at": now_iso(),
             }
-            _record_job_in_manifest(
-                repo, run_dir, starting_consult_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
+            _rec_consult_job(
+                starting_consult_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
             )
             if sig_guard.signum:
-                _cancel_reserved_dispatch_slot(repo, run_dir, job_id=job_id, spawn_token=spawn_token, final_status="CANCELLED")
+                _cancel_consult_slot(job_id=job_id, spawn_token=spawn_token, final_status="CANCELLED")
                 print(json.dumps({"ok": False, "job_id": job_id, "stopped": True, "interrupted_signal": sig_guard.signum}, ensure_ascii=False))
                 return 128 + sig_guard.signum
             spec_payload = {
@@ -10956,7 +11085,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 "repo": str(repo),
                 "run_dir": str(run_dir),
                 "force": True,
-                "require_active_slot": True,
+                "require_active_slot": blind_scratch_dir is None,
                 "quiet_console": not use_tmux,
                 "prompt_file": str(prompt_file),
                 "stdout_jsonl": str(stdout_log),
@@ -10964,7 +11093,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 "last_msg_file": str(reply_file),
                 "pid_file": str(pid_file),
                 "exit_file": str(exit_file),
-                "resume_hint": f'cd "{workdir}" && codex resume {sid}' if (args.to == "codex" and sid) else "",
+                "resume_hint": f"cd {shlex.quote(str(workdir))} && codex resume {shlex.quote(sid)}" if (args.to == "codex" and sid) else "",
             }
             _atomic_write_text(spec_file, json.dumps(spec_payload, ensure_ascii=False, indent=2))
             launch_attempted = True
@@ -10991,8 +11120,8 @@ def cmd_consult(args: argparse.Namespace) -> int:
                         tmux_sess=tmux_sess, win_name=win_name, pid_file=pid_file, sid=sid,
                     )
                     worker_still_running = not stop_u_c
-                    _cancel_reserved_dispatch_slot(
-                        repo, run_dir, job_id=job_id, spawn_token=spawn_token,
+                    _cancel_consult_slot(
+                        job_id=job_id, spawn_token=spawn_token,
                         final_status="STOPPED" if stop_u_c else "STOP_FAILED",
                         job_updates=starting_consult_meta,
                     )
@@ -11003,7 +11132,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
             else:
                 try:
                     consult_wrapper_proc = subprocess.Popen(
-                        [sys.executable, "-B", str(Path(__file__).resolve()), "_run-job", "--spec", str(spec_file)],
+                        [sys.executable, str(Path(__file__).resolve()), "_run-job", "--spec", str(spec_file)],
                         cwd=str(workdir),
                         env=proc_env,
                         stdin=subprocess.DEVNULL,
@@ -11019,8 +11148,8 @@ def cmd_consult(args: argparse.Namespace) -> int:
                         pid_file=pid_file, sid=sid,
                     )
                     worker_still_running = not stop_u_c
-                    _cancel_reserved_dispatch_slot(
-                        repo, run_dir, job_id=job_id, spawn_token=spawn_token,
+                    _cancel_consult_slot(
+                        job_id=job_id, spawn_token=spawn_token,
                         final_status="STOPPED" if stop_u_c else "STOP_FAILED",
                         job_updates=starting_consult_meta,
                     )
@@ -11097,8 +11226,8 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 worker_still_running = not stop_ok_i
                 job_meta["status"] = "STOPPED" if stop_ok_i else "STOP_FAILED"
                 job_meta["finished_at"] = now_iso()
-                _record_job_in_manifest(
-                    repo, run_dir, job_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
+                _rec_consult_job(
+                    job_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
                 )
                 print(json.dumps({"ok": False, "job_id": job_id, "stopped": stop_ok_i, "interrupted_signal": sig_guard.signum}, ensure_ascii=False))
                 return 128 + sig_guard.signum
@@ -11112,8 +11241,8 @@ def cmd_consult(args: argparse.Namespace) -> int:
                     worker_pgid=c_pgid,
                     wrapper_pid=c_wpid,
                 )
-            _record_job_in_manifest(
-                repo, run_dir, job_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
+            _rec_consult_job(
+                job_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
             )
 
             deadline = time.monotonic() + max(int(args.timeout), 1)
@@ -11133,8 +11262,8 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 worker_still_running = not int_stopped
                 job_meta["status"] = "STOPPED" if int_stopped else "STOP_FAILED"
                 job_meta["finished_at"] = now_iso()
-                _record_job_in_manifest(
-                    repo, run_dir, job_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
+                _rec_consult_job(
+                    job_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
                 )
                 print(json.dumps({"ok": False, "job_id": job_id, "stopped": int_stopped, "interrupted_signal": int_sig}, ensure_ascii=False))
                 return 128 + int_sig
@@ -11151,8 +11280,8 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 is_to = time.monotonic() >= deadline
                 job_meta["status"] = "TIMEOUT" if is_to else "PROCESS_EXITED_FAILED"
                 job_meta["finished_at"] = now_iso()
-                _record_job_in_manifest(
-                    repo, run_dir, job_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
+                _rec_consult_job(
+                    job_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
                 )
                 err_msg = f"consult timeout after {args.timeout}s" if is_to else "consult wrapper exited without exit_file"
                 print(json.dumps({"ok": False, "job_id": job_id, "tmux_target": tmux_info.get("tmux_target"), "stopped": stop_ok, "error": err_msg}, ensure_ascii=False))
@@ -11206,17 +11335,15 @@ def cmd_consult(args: argparse.Namespace) -> int:
                 try:
                     stop_target_c["status"] = "STOPPED" if stop_ok_c_ex else "STOP_FAILED"
                     stop_target_c["finished_at"] = now_iso()
-                    _record_job_in_manifest(
-                        repo, run_dir, stop_target_c, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
+                    _rec_consult_job(
+                        stop_target_c, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
                     )
                 except Exception:
                     pass
             elif not launch_attempted:
                 # Invariant (#2): pre-launch failure (e.g. ENOSPC writing `.spec.json`) MUST roll back STARTING slot!
                 try:
-                    _cancel_reserved_dispatch_slot(
-                        repo,
-                        run_dir,
+                    _cancel_consult_slot(
                         job_id=job_id,
                         spawn_token=spawn_token,
                         final_status="CANCELLED",
@@ -11266,7 +11393,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
     if sid and not input_sid_is_known_write:
         input_sid_is_known_write = _is_known_write_session_id(run_dir, manifest, sid)
     created_consult_sid = new_sid if (new_sid and (not sid or new_sid != sid)) else ""
-    if created_consult_sid:
+    if created_consult_sid and blind_scratch_dir is None:
         _record_consult_session_provenance(run_dir, created_consult_sid, harness=args.to, job_id=job_id)
     # Non-zero exit code MUST ALWAYS fail — never return ok=True or bind session on CLI failure!
     if returncode != 0:
@@ -11274,7 +11401,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
             job_meta["status"] = "PROCESS_EXITED_FAILED"
             if input_sid_is_known_write:
                 job_meta["reused_write_session"] = True
-            _record_job_in_manifest(repo, run_dir, job_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else "")
+            _rec_consult_job(job_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else "")
         print(
             json.dumps(
                 {
@@ -11298,9 +11425,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
         job_meta["session_id"] = final_sid
         if reused_write_sid:
             job_meta["reused_write_session"] = True
-        _record_job_in_manifest(
-            repo,
-            run_dir,
+        _rec_consult_job(
             job_meta,
             harness=args.to,
             session_id=final_sid,
@@ -11308,24 +11433,25 @@ def cmd_consult(args: argparse.Namespace) -> int:
             tmux_sess=tmux_sess if use_tmux else "",
         )
 
-    fb_extra: dict[str, Any] = {
-        "target": args.from_role,
-        "model": display_model,
-        "provider": (provider_summary or {}).get("name") or "",
-        "session_id": final_sid,
-        "job_id": job_id,
-    }
-    if reused_write_sid:
-        fb_extra["reused_write_session"] = True
-    append_event(
-        repo,
-        run_dir,
-        role=args.to,
-        event="cross_feedback",
-        summary=f"{args.to} 返回只读评审意见（回复给 {args.from_role}）",
-        body=reply_text,
-        extra=fb_extra,
-    )
+    if blind_scratch_dir is None:
+        fb_extra: dict[str, Any] = {
+            "target": args.from_role,
+            "model": display_model,
+            "provider": (provider_summary or {}).get("name") or "",
+            "session_id": final_sid,
+            "job_id": job_id,
+        }
+        if reused_write_sid:
+            fb_extra["reused_write_session"] = True
+        append_event(
+            repo,
+            run_dir,
+            role=args.to,
+            event="cross_feedback",
+            summary=f"{args.to} 返回只读评审意见（回复给 {args.from_role}）",
+            body=reply_text,
+            extra=fb_extra,
+        )
     out: dict[str, Any] = {
         "ok": True,
         "job_id": job_id,
@@ -16122,24 +16248,48 @@ def cmd_view(args: argparse.Namespace) -> int:
 
 
 def cmd_inspect_generic(args: argparse.Namespace) -> int:
-    """Inspect any extended/ACP/custom harness job from manifest, stdout_jsonl, and exit_file."""
+    """Inspect any extended/ACP/custom harness job with strict authoritative job-identity binding."""
     repo = Path(args.repo).resolve()
     harness = str(args.harness or "").strip().lower()
     run_dir = resolve_run_dir(repo, args.run_id)
-    manifest = load_manifest(run_dir)
+    with _manifest_lock(run_dir, readonly=True):
+        manifest = load_manifest(run_dir)
     jobs = [j for j in (manifest.get("jobs") or []) if isinstance(j, dict)]
     job: dict[str, Any] | None = None
     req_jid = str(getattr(args, "job_id", "") or "").strip()
+    req_wd_raw = str(getattr(args, "workdir", "") or "").strip()
+    req_sid = str(getattr(args, "session_id", "") or "").strip()
     if req_jid:
         job = _find_job_in_manifest(manifest, req_jid)
         if job is None:
             raise FileNotFoundError(f"Job not found: {req_jid}")
+        job_h = str(job.get("harness") or "").strip().lower()
+        if job_h and job_h != harness:
+            raise ValueError(f"Conflicting --job-id ({req_jid}: harness={job_h}) and --harness ({harness})")
     else:
         matched = [j for j in jobs if str(j.get("harness") or "").strip().lower() == harness]
+        if req_wd_raw:
+            req_wd_p = Path(req_wd_raw).resolve()
+            matched = [j for j in matched if _same_physical_dir(j.get("workdir"), req_wd_p)]
+        if req_sid:
+            matched = [j for j in matched if str(j.get("session_id") or "").strip() == req_sid]
         if matched:
             job = matched[-1]
-    workdir = Path(str(getattr(args, "workdir", "") or (job or {}).get("workdir") or repo)).resolve()
-    sid = str(getattr(args, "session_id", "") or (job or {}).get("session_id") or (manifest.get("sessions") or {}).get(harness, {}).get("session_id") or "").strip()
+
+    # Bind workdir & session_id authoritatively to `job`; reject conflicting overrides!
+    if job is not None:
+        job_wd_raw = str(job.get("workdir") or "").strip()
+        workdir = Path(job_wd_raw).resolve() if job_wd_raw else repo
+        if req_wd_raw and not _same_physical_dir(Path(req_wd_raw).resolve(), workdir):
+            raise ValueError(f"Conflicting --workdir ({req_wd_raw}) and job {job.get('job_id')} workdir ({workdir})")
+        job_sid = str(job.get("session_id") or "").strip()
+        if req_sid and job_sid and req_sid != job_sid:
+            raise ValueError(f"Conflicting --session-id ({req_sid}) and job {job.get('job_id')} session_id ({job_sid})")
+        sid = job_sid or req_sid
+    else:
+        workdir = Path(req_wd_raw).resolve() if req_wd_raw else repo
+        sid = req_sid or str((manifest.get("sessions") or {}).get(harness, {}).get("session_id") or "").strip()
+
     stdout_p = _safe_job_artifact_path((job or {}).get("stdout_jsonl"))
     lm_p = _safe_job_artifact_path((job or {}).get("last_msg_file"))
     ex_data = _is_job_exit_recorded(job) if job else None
@@ -16169,17 +16319,20 @@ def cmd_inspect_generic(args: argparse.Namespace) -> int:
 
     synced = False
     if bool(getattr(args, "sync_ledger", False)) and job is not None and norm_state == "IDLE_COMPLETED" and reply_txt:
+        auth_harness = str(job.get("harness") or "").strip().lower()
+        if auth_harness != harness:
+            raise ValueError(f"Refusing delivery sync for mismatched harness ({harness} != {auth_harness})")
         allow_sync, _ = _job_allows_delivery_sync(job, require_completed=False)
         if allow_sync and not _is_consult_job_or_session(run_dir, manifest, job=job, job_id=str(job.get("job_id") or ""), sid=sid):
             msg_ts = _stable_artifact_reply_ts(job, stdout_p, lm_p)
             synced = _sync_watch_delivery(
                 repo,
                 run_dir,
-                harness,
+                auth_harness,
                 sid=sid,
                 model=str(job.get("model") or ""),
                 log_path=stdout_p,
-                last_msg={"role": harness, "timestamp": msg_ts, "text": reply_txt},
+                last_msg={"role": auth_harness, "timestamp": msg_ts, "text": reply_txt},
                 commits_since_base=git_commits_since(workdir, manifest.get("base_commit_full") or manifest.get("base_commit") or ""),
                 workdir=workdir,
                 job_id=str(job.get("job_id") or ""),
@@ -17641,12 +17794,18 @@ class _WatchTarget:
                 }
                 return self.terminal
 
-        else:  # agy or generic script
+        else:  # agy or extended/ACP harness
+            if self._stdout_cursor is not None:
+                new_lines = self._stdout_cursor.read_new_lines()
+                if new_lines:
+                    cur_size = self._stdout_cursor.offset
+                    cur_event_ts = f"inc:{cur_size}:{len(new_lines)}"
             if log_path and log_path.exists():
                 try:
                     st = log_path.stat()
-                    cur_size = int(st.st_size)
-                    cur_event_ts = str(st.st_mtime)
+                    cur_size = max(cur_size, int(st.st_size))
+                    if not cur_event_ts:
+                        cur_event_ts = str(st.st_mtime)
                 except OSError:
                     pass
             if self.tracked_pid and not pid_alive and (
@@ -19726,7 +19885,7 @@ def cmd_harnesses_probe(args: argparse.Namespace) -> int:
         reg = hreg.load_harness_registry(repo=repo_arg, trust_repo=trust_repo)
         for r in rows:
             spec = reg.get(r["id"])
-            if r.get("installed") and spec and "acp" in spec.transports and r.get("path"):
+            if r.get("installed") and spec and spec.trusted and "acp" in spec.transports and r.get("path"):
                 r["acp_handshake"] = acp_mod.probe_acp_handshake([r["path"], *spec.acp_argv], wd, timeout=10.0)
     if args.json:
         print(json.dumps({"ok": True, "count": len(rows), "harnesses": rows}, ensure_ascii=False, indent=2))
@@ -19982,6 +20141,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cons.add_argument("--summary", default="")
     p_cons.add_argument("--timeout", type=int, default=300)
     _add_tmux_args(p_cons)
+    p_cons.add_argument("--blind-scratch-dir", default="", help=argparse.SUPPRESS)
     p_cons.add_argument("--allow-nested", action="store_true")
     p_cons.add_argument("--dry-run", action="store_true")
     p_cons.add_argument("--json", action="store_true")
@@ -20357,7 +20517,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     parser = build_parser()
-    args = parser.parse_args()
+    # Accept client-side `--no-daemon` flag harmlessly so `loopctl.py` and `loopctl-fast` share identical CLI syntax!
+    raw_argv = [a for a in sys.argv[1:] if a != "--no-daemon"]
+    args = parser.parse_args(raw_argv)
     try:
         return int(args.func(args))
     except (FileNotFoundError, ValueError, RuntimeError) as exc:

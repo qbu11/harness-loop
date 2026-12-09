@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -126,10 +127,13 @@ static void fallback_python(int argc, char **argv) {
     if (!py_argv) _exit(127);
     py_argv[0] = "python3";
     py_argv[1] = script_path;
+    int dst = 2;
     for (int i = 1; i < argc; ++i) {
-        py_argv[i + 1] = argv[i];
+        /* Strip client-only `--no-daemon` flag so Python CLI parser never rejects it! */
+        if (strcmp(argv[i], "--no-daemon") == 0) continue;
+        py_argv[dst++] = argv[i];
     }
-    py_argv[argc + 1] = NULL;
+    py_argv[dst] = NULL;
     execvp("python3", py_argv);
     perror("execvp python3");
     _exit(127);
@@ -170,6 +174,12 @@ static bool resolve_repo_abs(const char *raw_repo, const char *cwd, char *out, s
 }
 
 static bool query_loopd(const char *sock_path, const char *req_json) {
+    /* Endpoint verification: MUST be an actual Unix socket owned by our UID (never follow symlink)! */
+    struct stat st;
+    if (lstat(sock_path, &st) != 0 || !S_ISSOCK(st.st_mode) || st.st_uid != getuid()) {
+        return false;
+    }
+
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return false;
 
@@ -314,8 +324,6 @@ int main(int argc, char **argv) {
         daemon_cmd = "ping";
         wants_json = true;
         start_idx = 3;
-    } else if (strcmp(sub, "consult") == 0) {
-        daemon_cmd = "consult_dry_run";
     } else {
         fallback_python(argc, argv);
     }
@@ -343,6 +351,12 @@ int main(int argc, char **argv) {
     }
 
     if (!wants_json && !compact) fallback_python(argc, argv);
+    /* Never intercept `--trust-repo` through daemon; run directly in caller's Python CLI */
+    if (trust_repo) fallback_python(argc, argv);
+    /* Match `loopctl.py cmd_status`: passing `--since` selects compact delta output! */
+    if (strcmp(daemon_cmd, "status") == 0 && since[0] != '\0') compact = true;
+    /* Only compact doctor runs through daemon fast-path; full doctor uses CLI */
+    if (strcmp(daemon_cmd, "doctor") == 0 && !compact) fallback_python(argc, argv);
     if (strcmp(daemon_cmd, "view_events") == 0 && !compact && since[0] == '\0') fallback_python(argc, argv);
     if (strcmp(daemon_cmd, "consult_dry_run") == 0 && !dry_run) fallback_python(argc, argv);
     if (strchr(to_h, ',') != NULL) fallback_python(argc, argv);

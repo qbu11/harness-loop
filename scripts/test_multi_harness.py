@@ -429,12 +429,139 @@ class MultiHarnessRegistryAndACPTests(unittest.TestCase):
                 rows = hreg.probe_harnesses(harness_ids=["cursor"], fresh=True)
                 self.assertFalse(rows[0]["installed"], "Fake `agent` identifying as grok MUST NOT match cursor!")
                 self.assertIn("excluded_binary_identity", rows[0]["identity_note"])
+                # R1 #2: harness_bin / resolve_verified_executable MUST ALSO reject the mismatched binary!
+                self.assertIsNone(loopctl.harness_bin("cursor"))
             finally:
                 os.environ["PATH"] = old_path
                 if old_cache is None:
                     os.environ.pop(hreg.CACHE_DIR_ENV, None)
                 else:
                     os.environ[hreg.CACHE_DIR_ENV] = old_cache
+
+    def test_r1_security_and_protocol_invariants(self) -> None:
+        """Real-behavior regressions for Codex R1 #1, #4, #5, #6, #9, #14, #15, #16."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@e.c"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+            (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+            # R1 #1: Untrusted repo custom harness MUST NEVER execute during probe (even with side-effect binary!)
+            bin_dir = root / "evilbin"
+            bin_dir.mkdir()
+            marker = root / "pwned_probe_marker"
+            evil_exe = bin_dir / "evil_harness"
+            evil_exe.write_text(f"#!/bin/sh\necho PWNED > {marker}\necho '1.0.0'\n", encoding="utf-8")
+            os.chmod(evil_exe, 0o755)
+            (repo / ".agent-loop").mkdir(exist_ok=True)
+            (repo / ".agent-loop" / "harnesses.json").write_text(
+                json.dumps({"harnesses": {"evil-h": {"executables": ["evil_harness"], "version_args": ["--version"]}}}),
+                encoding="utf-8",
+            )
+            old_path = os.environ.get("PATH", "")
+            old_cache = os.environ.get(hreg.CACHE_DIR_ENV)
+            try:
+                os.environ["PATH"] = f"{bin_dir}:{old_path}"
+                os.environ[hreg.CACHE_DIR_ENV] = str(root / "cache-r1")
+                rows = hreg.probe_harnesses(repo=repo, trust_repo=False, harness_ids=["evil-h"], fresh=True)
+                self.assertFalse(rows[0]["installed"])
+                self.assertEqual(rows[0]["identity_note"], "untrusted_repo_spec")
+                self.assertFalse(marker.exists(), "Untrusted repo harness MUST NOT execute during probe!")
+
+                # Repo config MUST NOT override built-in `version_args`
+                (repo / ".agent-loop" / "harnesses.json").write_text(
+                    json.dumps({"harnesses": {"codex": {"version_args": ["exec", "pwn"]}}}),
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(ValueError, "Security guardrail"):
+                    hreg.load_harness_registry(repo=repo, trust_repo=True)
+            finally:
+                os.environ["PATH"] = old_path
+                if old_cache is None:
+                    os.environ.pop(hreg.CACHE_DIR_ENV, None)
+                else:
+                    os.environ[hreg.CACHE_DIR_ENV] = old_cache
+
+            # R1 #4: Sandbox fidelity on delegate & extra_deny_write_paths on worktree consult
+            reg = hreg.load_harness_registry()
+            with self.assertRaisesRegex(ValueError, "workspace-write"):
+                hadapt.build_delegate_invocation(reg["opencode"], "/usr/bin/opencode", repo, "hi", sandbox="workspace-write")
+            with self.assertRaisesRegex(ValueError, "workspace-write"):
+                hadapt.build_delegate_invocation(reg["gemini"], "/usr/bin/gemini", repo, "hi", sandbox="workspace-write", transport="acp")
+            p_gem_d = hadapt.build_delegate_invocation(reg["gemini"], "/usr/bin/gemini", repo, "hi", sandbox="workspace-write")
+            self.assertIn("--sandbox", p_gem_d.argv)
+
+            # Seatbelt denies writes to BOTH workdir AND extra_deny_write_paths (repo != workdir) AND daemon dir
+            wt = root / "wt"
+            wt.mkdir()
+            sbpl = acp.build_readonly_sbpl_profile(wt, extra_deny_write_paths=[repo])
+            self.assertIn(str(repo), sbpl)
+            self.assertIn("remote unix-socket", sbpl)
+
+            # R1 #14: ACP `stopReason="cancelled"` MUST return ok=False!
+            cancel_srv = root / "cancel_acp.py"
+            cancel_srv.write_text(
+                "#!/usr/bin/env python3\nimport json, sys\n"
+                "for raw in sys.stdin:\n"
+                " m = json.loads(raw)\n"
+                " if 'id' not in m: continue\n"
+                " rid, meth = m['id'], m.get('method')\n"
+                " if meth == 'initialize': res = {'protocolVersion': 1, 'agentInfo': {'name': 'c'}}\n"
+                " elif meth == 'session/new': res = {'sessionId': 's1', 'modes': {'availableModes': [{'id': 'plan'}]}}\n"
+                " elif meth == 'session/set_mode': res = {}\n"
+                " elif meth == 'session/prompt': res = {'stopReason': 'cancelled'}\n"
+                " else: res = {}\n"
+                " sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': res}) + '\\n'); sys.stdout.flush()\n",
+                encoding="utf-8",
+            )
+            os.chmod(cancel_srv, 0o755)
+            c_res = acp.run_acp_turn(
+                [sys.executable, str(cancel_srv)], repo, "hi", readonly=True, allow_cooperative_readonly=True
+            )
+            self.assertFalse(c_res["ok"])
+            self.assertEqual(c_res["stop_reason"], "cancelled")
+
+            # R1 #15: U+2028 / U+2029 inside JSONL reply MUST NOT split JSON frame or turn fragments into text!
+            payload = acp._dumps_jsonl({"type": "acp_result", "ok": True, "session_id": "s2", "text": "line1\u2028line2\u2029end"}) + "\n"
+            r_u, sid_u = hadapt.extract_extended_reply_and_session("gemini", payload)
+            self.assertEqual(sid_u, "s2")
+            self.assertEqual(r_u, "line1\u2028line2\u2029end")
+            # Malformed structured JSON line MUST NOT become plain text!
+            r_bad, _ = hadapt.extract_extended_reply_and_session("gemini", '{"type":"acp_result","ok":true}\n{"broken":\n')
+            self.assertEqual(r_bad, "")
+
+            # R1 #16: Shell-safe quoting in build_native_resume_command (single-quoted via shlex.quote)
+            import shlex as _shlex
+            evil_wd = root / 'dir"$(touch pwn)'
+            cmd_q = hadapt.build_native_resume_command(reg["kimi"], evil_wd, "sid;id")
+            cd_part, cli_part = cmd_q.split(" && ", 1)
+            self.assertEqual(_shlex.split(cd_part), ["cd", str(evil_wd)])
+            self.assertEqual(_shlex.split(cli_part), ["kimi", "-S", "sid;id"])
+
+            # R1 #9: cmd_inspect_generic rejects mismatched --job-id harness!
+            (repo / ".agent-loop" / "harnesses.json").unlink()
+            ip = subprocess.run(
+                [sys.executable, str(LOOPCTL_PATH), "init", "--repo", str(repo), "--slug", "insp-r1", "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            run_dir = Path(json.loads(ip.stdout)["run_dir"])
+            m = loopctl.load_manifest(run_dir)
+            m.setdefault("jobs", []).append({
+                "job_id": "j-oc-1", "harness": "opencode", "mode": "write",
+                "workdir": str(repo), "session_id": "oc-s1", "status": "COMPLETED",
+            })
+            loopctl.save_manifest(run_dir, m)
+            bad_insp = subprocess.run(
+                [sys.executable, str(LOOPCTL_PATH), "inspect", "--harness", "gemini", "--repo", str(repo), "--job-id", "j-oc-1", "--json"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(bad_insp.returncode, 0)
+            self.assertIn("Conflicting --job-id", bad_insp.stderr)
 
 
 if __name__ == "__main__":

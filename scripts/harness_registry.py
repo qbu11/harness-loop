@@ -21,6 +21,7 @@ Supports:
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
@@ -482,10 +483,11 @@ def _parse_custom_spec(
 
     is_repo = origin == "repo_config"
     if is_repo and base is not None and base.origin == "builtin":
-        # Guardrail 1: Repo config MUST NEVER override built-in commands/transports or weaken readonly_tier!
+        # Guardrail 1: Repo config MUST NEVER override built-in commands/probe args/identity/transports or weaken readonly_tier!
         forbidden_repo_keys = (
             "executables", "executable", "acp_argv", "custom_consult_argv", "custom_delegate_argv",
             "default_transport", "transports", "extra_search_paths", "acpx_agent_name",
+            "version_args", "identity_keywords", "identity_exclude_keywords", "acp_readonly_modes",
         )
         for fk in forbidden_repo_keys:
             if fk in raw:
@@ -738,8 +740,8 @@ def resolve_harness_spec(
     return reg[hid]
 
 
-def find_executable_for_spec(spec: HarnessSpec, *, env_path: str | None = None) -> str | None:
-    """Locate the first existing executable file for `spec` without invoking subprocesses."""
+def find_all_executables_for_spec(spec: HarnessSpec, *, env_path: str | None = None) -> list[str]:
+    """Return all deduplicated candidate executable paths matching `spec.executables` in priority order."""
     search_dirs: list[str] = []
     raw_path = env_path if env_path is not None else os.environ.get("PATH", "")
     if raw_path:
@@ -753,16 +755,54 @@ def find_executable_for_spec(spec: HarnessSpec, *, env_path: str | None = None) 
             search_dirs.append(ds)
     joined_path = os.pathsep.join(search_dirs)
 
+    out: list[str] = []
+    seen_real: set[str] = set()
     for exe in spec.executables:
+        cands: list[str] = []
         if os.path.isabs(exe):
             p = Path(exe)
             if p.exists() and os.access(str(p), os.X_OK):
-                return str(p)
+                cands.append(str(p))
         else:
-            found = shutil.which(exe, path=joined_path)
-            if found:
-                return found
-    return None
+            # Check PATH first, then walk search_dirs so an excluded alias doesn't shadow a real binary later in PATH
+            first = shutil.which(exe, path=joined_path)
+            if first:
+                cands.append(first)
+            for sdir in search_dirs:
+                cand_p = os.path.join(sdir, exe)
+                if os.path.isfile(cand_p) and os.access(cand_p, os.X_OK):
+                    cands.append(cand_p)
+        for c in cands:
+            try:
+                rp = os.path.realpath(c)
+            except OSError:
+                rp = c
+            if rp not in seen_real:
+                seen_real.add(rp)
+                out.append(c)
+    return out
+
+
+def find_executable_for_spec(spec: HarnessSpec, *, env_path: str | None = None) -> str | None:
+    """Locate the first existing executable file for `spec` without invoking subprocesses."""
+    cands = find_all_executables_for_spec(spec, env_path=env_path)
+    return cands[0] if cands else None
+
+
+def _probe_cache_key_for_candidate(spec: HarnessSpec, bin_path: str, real: str) -> str:
+    sig_payload = json.dumps(
+        {
+            "id": spec.id,
+            "real": real,
+            "alias": Path(bin_path).name,
+            "vargs": list(spec.version_args),
+            "kw": list(spec.identity_keywords),
+            "ex": list(spec.identity_exclude_keywords),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return f"v2:{spec.id}:{hashlib.sha256(sig_payload).hexdigest()[:24]}"
 
 
 def _binary_fingerprint(bin_path: str) -> tuple[str, int, int, int] | None:
@@ -798,37 +838,15 @@ def _save_probe_cache(entries: dict[str, dict[str, Any]]) -> None:
         pass
 
 
-def _probe_single_binary(
+def _probe_candidate_binary(
     spec: HarnessSpec,
-    bin_path: str | None,
+    bin_path: str,
     cache_entries: dict[str, dict[str, Any]],
     *,
     fresh: bool = False,
     timeout: float = 3.0,
 ) -> tuple[dict[str, Any], tuple[str, dict[str, Any]] | None]:
-    """Probe one harness binary, reusing `(realpath, mtime_ns, ino, size)` cache when valid."""
-    if not bin_path:
-        return (
-            {
-                "id": spec.id,
-                "display_name": spec.display_name,
-                "origin": spec.origin,
-                "installed": False,
-                "path": None,
-                "realpath": None,
-                "version": "",
-                "identity_ok": False,
-                "identity_note": "not_found",
-                "transports": list(spec.transports),
-                "default_transport": spec.default_transport,
-                "acp_supported": "acp" in spec.transports and bool(spec.acp_argv or spec.origin != "builtin"),
-                "readonly_tier": spec.readonly_tier,
-                "trusted": spec.trusted,
-                "cached": False,
-            },
-            None,
-        )
-
+    """Probe one concrete candidate binary for a TRUSTED spec, enforcing strict output-based identity rules."""
     fp = _binary_fingerprint(bin_path)
     if fp is None:
         return (
@@ -844,7 +862,7 @@ def _probe_single_binary(
                 "identity_note": "stat_failed",
                 "transports": list(spec.transports),
                 "default_transport": spec.default_transport,
-                "acp_supported": "acp" in spec.transports,
+                "acp_supported": "acp" in spec.transports and bool(spec.acp_argv or spec.origin != "builtin"),
                 "readonly_tier": spec.readonly_tier,
                 "trusted": spec.trusted,
                 "cached": False,
@@ -853,7 +871,7 @@ def _probe_single_binary(
         )
 
     real, mtime_ns, ino, size = fp
-    cache_key = f"{spec.id}|{real}"
+    cache_key = _probe_cache_key_for_candidate(spec, bin_path, real)
     if not fresh:
         cached = cache_entries.get(cache_key)
         if (
@@ -869,8 +887,8 @@ def _probe_single_binary(
                     "display_name": spec.display_name,
                     "origin": spec.origin,
                     "installed": identity_ok,
-                    "path": bin_path,
-                    "realpath": real,
+                    "path": bin_path if identity_ok else None,
+                    "realpath": real if identity_ok else None,
                     "version": str(cached.get("version") or ""),
                     "identity_ok": identity_ok,
                     "identity_note": str(cached.get("identity_note") or "ok"),
@@ -884,9 +902,9 @@ def _probe_single_binary(
                 None,
             )
 
-    # Cache miss or `--fresh`: run fast version/identity subprocess probe
+    # Cache miss or `--fresh`: execute version probe ONLY on trusted specs; match identity strictly on CLI output (never filename!).
     version_str = ""
-    combined_lower = f"{Path(bin_path).name} {Path(real).name}".lower()
+    out_lower = ""
     probe_args = list(spec.version_args) if spec.version_args else ["--version"]
     try:
         proc = subprocess.run(
@@ -904,7 +922,7 @@ def _probe_single_binary(
                 continue
             version_str = line_s[:120]
             break
-        combined_lower += "\n" + raw_out[:500].lower()
+        out_lower = raw_out[:600].lower()
     except (OSError, subprocess.TimeoutExpired) as exc:
         version_str = f"probe_error:{type(exc).__name__}"
 
@@ -912,12 +930,12 @@ def _probe_single_binary(
     identity_note = "ok"
     if spec.identity_exclude_keywords:
         for bad_kw in spec.identity_exclude_keywords:
-            if bad_kw.lower() in combined_lower:
+            if bad_kw.lower() in out_lower:
                 identity_ok = False
                 identity_note = f"excluded_binary_identity:{bad_kw}"
                 break
     if identity_ok and spec.identity_keywords:
-        if not any(kw.lower() in combined_lower for kw in spec.identity_keywords):
+        if not any(kw.lower() in out_lower for kw in spec.identity_keywords):
             # Fallback check: run --help snippet if --version didn't print product name
             try:
                 hp = subprocess.run(
@@ -928,7 +946,7 @@ def _probe_single_binary(
                     check=False,
                     stdin=subprocess.DEVNULL,
                 )
-                help_lower = f"{hp.stdout[:400]}\n{hp.stderr[:200]}".lower()
+                help_lower = f"{hp.stdout[:500]}\n{hp.stderr[:200]}".lower()
                 if any(bad_kw.lower() in help_lower for bad_kw in spec.identity_exclude_keywords):
                     identity_ok = False
                     identity_note = "excluded_binary_identity_via_help"
@@ -952,8 +970,8 @@ def _probe_single_binary(
         "display_name": spec.display_name,
         "origin": spec.origin,
         "installed": identity_ok,
-        "path": bin_path,
-        "realpath": real,
+        "path": bin_path if identity_ok else None,
+        "realpath": real if identity_ok else None,
         "version": version_str,
         "identity_ok": identity_ok,
         "identity_note": identity_note,
@@ -965,6 +983,99 @@ def _probe_single_binary(
         "cached": False,
     }
     return res, (cache_key, cache_val)
+
+
+def _probe_single_binary(
+    spec: HarnessSpec,
+    bin_path: str | None,
+    cache_entries: dict[str, dict[str, Any]],
+    *,
+    fresh: bool = False,
+    timeout: float = 3.0,
+    env_path: str | None = None,
+) -> tuple[dict[str, Any], list[tuple[str, dict[str, Any]]]]:
+    """Probe a harness spec across all candidate executables, NEVER executing untrusted repo specs."""
+    if not spec.trusted:
+        return (
+            {
+                "id": spec.id,
+                "display_name": spec.display_name,
+                "origin": spec.origin,
+                "installed": False,
+                "path": None,
+                "realpath": None,
+                "version": "",
+                "identity_ok": False,
+                "identity_note": "untrusted_repo_spec",
+                "transports": list(spec.transports),
+                "default_transport": spec.default_transport,
+                "acp_supported": "acp" in spec.transports and bool(spec.acp_argv or spec.origin != "builtin"),
+                "readonly_tier": spec.readonly_tier,
+                "trusted": False,
+                "cached": False,
+            },
+            [],
+        )
+
+    cands = [bin_path] if bin_path else find_all_executables_for_spec(spec, env_path=env_path)
+    if not cands:
+        return (
+            {
+                "id": spec.id,
+                "display_name": spec.display_name,
+                "origin": spec.origin,
+                "installed": False,
+                "path": None,
+                "realpath": None,
+                "version": "",
+                "identity_ok": False,
+                "identity_note": "not_found",
+                "transports": list(spec.transports),
+                "default_transport": spec.default_transport,
+                "acp_supported": "acp" in spec.transports and bool(spec.acp_argv or spec.origin != "builtin"),
+                "readonly_tier": spec.readonly_tier,
+                "trusted": spec.trusted,
+                "cached": False,
+            },
+            [],
+        )
+
+    updates: list[tuple[str, dict[str, Any]]] = []
+    last_res: dict[str, Any] | None = None
+    for cand in cands:
+        res, upd = _probe_candidate_binary(spec, cand, cache_entries, fresh=fresh, timeout=timeout)
+        if upd is not None:
+            updates.append(upd)
+        last_res = res
+        if res.get("identity_ok"):
+            return res, updates
+    assert last_res is not None
+    return last_res, updates
+
+
+def resolve_verified_executable(
+    spec: HarnessSpec,
+    *,
+    fresh: bool = False,
+    env_path: str | None = None,
+) -> str | None:
+    """Resolve and identity-verify the executable for `spec` (single authoritative launch gate).
+
+    - Untrusted repo specs ALWAYS return None without spawning any subprocess.
+    - Identity-excluded aliases (e.g. `agent` belonging to grok when resolving `cursor`) are skipped!
+    """
+    if not spec.trusted:
+        return None
+    cache = {} if fresh else _load_probe_cache()
+    res, updates = _probe_single_binary(spec, None, cache, fresh=fresh, env_path=env_path)
+    if updates:
+        merged = _load_probe_cache()
+        for k, v in updates:
+            merged[k] = v
+        _save_probe_cache(merged)
+    if res.get("installed") and res.get("identity_ok") and res.get("path"):
+        return str(res["path"])
+    return None
 
 
 def probe_harnesses(
@@ -986,49 +1097,56 @@ def probe_harnesses(
 
     cache_entries = {} if fresh else _load_probe_cache()
     env_path = os.environ.get("PATH", "")
-    resolved_bins = [(spec, find_executable_for_spec(spec, env_path=env_path)) for spec in selected]
 
-    # Fast path: if all present binaries hit cache and `fresh` is False, skip thread pool overhead!
-    results: list[dict[str, Any]] = []
-    misses: list[tuple[int, HarnessSpec, str | None]] = []
-    for idx, (spec, bpath) in enumerate(resolved_bins):
-        if bpath is None:
-            r, _ = _probe_single_binary(spec, None, cache_entries, fresh=fresh, timeout=timeout)
-            results.append(r)
-        elif not fresh:
-            fp = _binary_fingerprint(bpath)
-            ck = f"{spec.id}|{fp[0]}" if fp else ""
-            cval = cache_entries.get(ck) if ck else None
-            if (
-                fp is not None
-                and isinstance(cval, dict)
+    def _all_candidates_cached(spec: HarnessSpec, cands: list[str]) -> bool:
+        if fresh:
+            return False
+        for c in cands:
+            fp = _binary_fingerprint(c)
+            if fp is None:
+                continue
+            ck = _probe_cache_key_for_candidate(spec, c, fp[0])
+            cval = cache_entries.get(ck)
+            if not (
+                isinstance(cval, dict)
                 and cval.get("mtime_ns") == fp[1]
                 and cval.get("ino") == fp[2]
                 and cval.get("size") == fp[3]
             ):
-                r, _ = _probe_single_binary(spec, bpath, cache_entries, fresh=False, timeout=timeout)
-                results.append(r)
-            else:
-                results.append({})
-                misses.append((idx, spec, bpath))
+                return False
+            if cval.get("identity_ok"):
+                return True
+        return True
+
+    results: list[dict[str, Any]] = []
+    misses: list[tuple[int, HarnessSpec]] = []
+    for idx, spec in enumerate(selected):
+        if not spec.trusted:
+            r, _ = _probe_single_binary(spec, None, cache_entries, fresh=fresh, timeout=timeout, env_path=env_path)
+            results.append(r)
+            continue
+        cands = find_all_executables_for_spec(spec, env_path=env_path)
+        if not cands or _all_candidates_cached(spec, cands):
+            r, _ = _probe_single_binary(spec, None, cache_entries, fresh=fresh, timeout=timeout, env_path=env_path)
+            results.append(r)
         else:
             results.append({})
-            misses.append((idx, spec, bpath))
+            misses.append((idx, spec))
 
     if misses:
         new_cache_updates: dict[str, dict[str, Any]] = {}
         workers = min(max(len(misses), 1), max_workers)
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
             fut_map = {
-                ex.submit(_probe_single_binary, spec, bpath, cache_entries, fresh=fresh, timeout=timeout): idx
-                for idx, spec, bpath in misses
+                ex.submit(_probe_single_binary, spec, None, cache_entries, fresh=fresh, timeout=timeout, env_path=env_path): idx
+                for idx, spec in misses
             }
             for fut in concurrent.futures.as_completed(fut_map):
                 idx = fut_map[fut]
-                r, c_upd = fut.result()
+                r, c_upds = fut.result()
                 results[idx] = r
-                if c_upd is not None:
-                    new_cache_updates[c_upd[0]] = c_upd[1]
+                for k, v in c_upds:
+                    new_cache_updates[k] = v
         if new_cache_updates:
             merged_cache = _load_probe_cache()
             merged_cache.update(new_cache_updates)

@@ -497,14 +497,17 @@ def dialogue_is_clean(
     require_latest: bool = True,
 ) -> bool:
     sig_file = run_dir / ".dialogue.sig"
-    if not dialogue_path.exists() or not sig_file.exists():
-        return False
-    if require_latest and (latest_md_path is None or not latest_md_path.exists()):
-        return False
-    expected_tok = f"{sig}|{_file_stat_token(dialogue_path)}|{(_file_stat_token(latest_md_path) if (require_latest and latest_md_path) else 'na')}"
     try:
-        return sig_file.read_text(encoding="utf-8").strip() == expected_tok
-    except OSError:
+        if os.path.islink(str(sig_file)) or not sig_file.is_file():
+            return False
+        if not dialogue_path.exists():
+            return False
+        if require_latest and (latest_md_path is None or not latest_md_path.exists()):
+            return False
+        expected_tok = f"{sig}|{_file_stat_token(dialogue_path)}|{(_file_stat_token(latest_md_path) if (require_latest and latest_md_path) else 'na')}"
+        raw = sig_file.read_bytes().decode("utf-8").strip()
+        return raw == expected_tok
+    except (OSError, UnicodeDecodeError):
         return False
 
 
@@ -516,11 +519,23 @@ def write_dialogue_sig(
     *,
     require_latest: bool = True,
 ) -> None:
-    tok = f"{sig}|{_file_stat_token(dialogue_path)}|{(_file_stat_token(latest_md_path) if (require_latest and latest_md_path) else 'na')}"
+    sig_file = run_dir / ".dialogue.sig"
+    tok = f"{sig}|{_file_stat_token(dialogue_path)}|{(_file_stat_token(latest_md_path) if (require_latest and latest_md_path) else 'na')}\n"
+    tmp_path = run_dir / f".dialogue.sig.tmp.{os.getpid()}.{time.monotonic_ns()}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
-        (run_dir / ".dialogue.sig").write_text(tok + "\n", encoding="utf-8")
+        fd = os.open(str(tmp_path), flags, 0o600)
+        try:
+            os.write(fd, tok.encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(str(tmp_path), str(sig_file))
     except OSError:
-        pass
+        try:
+            if os.path.lexists(str(tmp_path)):
+                os.unlink(str(tmp_path))
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------------------

@@ -1,26 +1,32 @@
 #!/usr/bin/env python3
 """Stateless fingerprint-validated read-only query daemon (`loopd`) + opt-in warm ACPPool.
 
-Serves hot read-only CLI queries over a user-private 0700 Unix domain socket in ~1-2ms
-(when paired with `scripts/bin/loopctl-fast` C thin client or thin socket client),
-achieving genuine >100x CLI latency speedup with ZERO staleness:
-- Every request checks real `os.stat()` `(mtime_ns, ino, size)` fingerprints of all
-  relevant files (`manifest.json`, `events.jsonl`, `latest_run.txt`, `.git/HEAD` + ref,
-  harness binaries & configs) in <0.1ms and recomputes immediately on any drift.
-- `--fresh` / `--no-cache` always bypasses cache.
-- Same-UID peer verification (macOS `LOCAL_PEERCRED` / `SO_PEERCRED` + 0700 socket dir).
-- Automatic idle shutdown so no orphaned daemon lingers indefinitely.
-- NEVER serves write mutations, signoff, audit_commits, or lock acquisition.
+Serves hot read-only CLI queries over a user-private 0700 Unix domain socket in ~1-3ms
+(when paired with `scripts/bin/loopctl-fast` C thin client), achieving genuine >100x
+orchestrator speedup with ZERO staleness and strict security invariants:
+- Transactional parity: reads `manifest.json` & `events.jsonl` (incl. WAL committed events)
+  under the exact same shared `_manifest_lock(readonly=True)` as `loopctl.py`.
+- Fail-closed peer UID verification (macOS `LOCAL_PEERCRED` / Linux `SO_PEERCRED`),
+  plus per-instance 0600 auth token for control/pool RPCs (`shutdown`, `acp_pool_turn`).
+- Strictly read-only & zero trust elevation: NEVER executes writable turns or `--trust-repo`
+  configs over the daemon socket.
+- Owned endpoints: exclusive `<sock>.lock` prevents concurrent bind races; symlink-safe
+  `O_NOFOLLOW` atomic PID/token writes; inode-verified socket cleanup; verified PID stop.
 """
 
 from __future__ import annotations
 
 import argparse
+import errno
+import fcntl
+import hmac
 import json
 import os
 import platform
+import secrets
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -42,6 +48,7 @@ import perf_engine as perf  # noqa: E402
 DAEMON_SOCK_ENV = "HARNESS_LOOP_DAEMON_SOCK"
 DEFAULT_IDLE_TIMEOUT = 300.0
 MAX_REQ_BYTES = 1024 * 1024
+_PRIVILEGED_CMDS = frozenset({"shutdown", "acp_pool_turn"})
 
 
 def get_daemon_dir() -> Path:
@@ -61,9 +68,19 @@ def get_daemon_socket_path() -> Path:
     return get_daemon_dir() / "loopd.sock"
 
 
-def get_daemon_pid_path() -> Path:
-    sock = get_daemon_socket_path()
+def get_daemon_pid_path(sock_path: Path | None = None) -> Path:
+    sock = sock_path or get_daemon_socket_path()
     return sock.parent / f"{sock.stem}.pid"
+
+
+def get_daemon_token_path(sock_path: Path | None = None) -> Path:
+    sock = sock_path or get_daemon_socket_path()
+    return sock.parent / f"{sock.stem}.token"
+
+
+def get_daemon_lock_path(sock_path: Path | None = None) -> Path:
+    sock = sock_path or get_daemon_socket_path()
+    return sock.parent / f"{sock.stem}.lock"
 
 
 def _stat_sig(path: Path | None) -> str:
@@ -76,25 +93,67 @@ def _stat_sig(path: Path | None) -> str:
         return "missing"
 
 
+def _atomic_write_private_text(path: Path, text: str) -> None:
+    """Atomically write 0600 file using O_CREAT|O_EXCL|O_NOFOLLOW (never follows symlinks)."""
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp), flags, 0o600)
+    try:
+        try:
+            os.write(fd, text.encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(str(tmp), str(path))
+    except BaseException:
+        try:
+            if os.path.lexists(str(tmp)):
+                os.unlink(str(tmp))
+        except OSError:
+            pass
+        raise
+
+
+def _read_owned_token(sock_path: Path) -> str:
+    tp = get_daemon_token_path(sock_path)
+    try:
+        st = os.lstat(str(tp))
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            return ""
+        return tp.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def _verify_socket_endpoint_owned(sock_path: Path) -> bool:
+    """Ensure `sock_path` is an actual Unix socket owned by our UID (never a symlink or foreign file)."""
+    try:
+        st = os.lstat(str(sock_path))
+    except OSError:
+        return False
+    return stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid()
+
+
 def _verify_peer_same_uid(conn: socket.socket) -> bool:
-    """Verify connecting Unix socket peer belongs to our exact UID (defense in depth over 0700 dir)."""
+    """Fail-closed peer UID verification (macOS LOCAL_PEERCRED / Linux SO_PEERCRED)."""
     my_uid = os.getuid()
     sys_name = platform.system()
     try:
         if sys_name == "Darwin":
-            # macOS LOCAL_PEERCRED (level=0 SOL_LOCAL, opt=0x001) -> struct xucred { u_int cr_version; uid_t cr_uid; ... }
             raw = conn.getsockopt(0, 0x001, 76)
             if len(raw) >= 8:
                 _ver, peer_uid = struct.unpack("II", raw[:8])
                 return peer_uid == my_uid
-        elif sys_name == "Linux" and hasattr(socket, "SO_PEERCRED"):
+            return False
+        if sys_name == "Linux" and hasattr(socket, "SO_PEERCRED"):
             raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
             if len(raw) >= 12:
                 _pid, peer_uid, _gid = struct.unpack("iii", raw[:12])
                 return peer_uid == my_uid
+            return False
     except OSError:
         return False
-    return True
+    # Fail closed on unsupported platforms where peer UID cannot be proven!
+    return False
 
 
 def _resolve_run_dir_fast(repo: Path, run_id: str | None) -> Path:
@@ -112,29 +171,15 @@ def _resolve_run_dir_fast(repo: Path, run_id: str | None) -> Path:
     raise FileNotFoundError(f"No active harness-loop run in {repo}")
 
 
-def _load_events_fast(events_path: Path) -> list[dict[str, Any]]:
-    if not events_path.is_file():
-        return []
-    out: list[dict[str, Any]] = []
-    for raw in events_path.read_text(encoding="utf-8", errors="replace").split("\n"):
-        s = raw.strip()
-        if not s:
-            continue
-        try:
-            obj = json.loads(s)
-            if isinstance(obj, dict):
-                out.append(obj)
-        except json.JSONDecodeError:
-            continue
-    return out
-
-
 class LoopDaemon:
-    """In-memory fingerprint-validated read-only query server + warm ACPPool host."""
+    """In-memory fingerprint-validated read-only query server + authenticated read-only ACPPool host."""
 
     def __init__(self, sock_path: Path, *, idle_timeout: float = DEFAULT_IDLE_TIMEOUT) -> None:
         self.sock_path = sock_path
-        self.pid_path = sock_path.parent / f"{sock_path.stem}.pid"
+        self.pid_path = get_daemon_pid_path(sock_path)
+        self.token_path = get_daemon_token_path(sock_path)
+        self.lock_path = get_daemon_lock_path(sock_path)
+        self.auth_token = secrets.token_hex(32)
         self.idle_timeout = max(float(idle_timeout), 10.0)
         self.started_at = time.time()
         self.last_activity = time.monotonic()
@@ -143,8 +188,19 @@ class LoopDaemon:
         self.cache_misses = 0
         self._stop_event = threading.Event()
         self._cache_lock = threading.Lock()
-        self._cache: dict[str, tuple[str, Any, bytes]] = {}  # key -> (fingerprint, payload, preencoded_line)
+        self._cache: dict[str, tuple[str, Any, bytes]] = {}
+        self._turn_lock = threading.Lock()
+        self._active_turns = 0
+        self._bound_sock_id: tuple[int, int] | None = None
+        self._lc_mod: Any = None
         self.acp_pool = acp_mod.ACPPool(idle_ttl_sec=180.0, max_workers=4)
+
+    def _lc(self) -> Any:
+        """Lazily import `loopctl` once per daemon process for transactional & schema single-source-of-truth."""
+        if self._lc_mod is None:
+            import loopctl as lc  # noqa: E402
+            self._lc_mod = lc
+        return self._lc_mod
 
     def _get_cached_bytes(self, key: str, fp: str, *, fresh: bool) -> bytes | None:
         if fresh:
@@ -156,16 +212,6 @@ class LoopDaemon:
                 return entry[2]
         return None
 
-    def _get_cached(self, key: str, fp: str, *, fresh: bool) -> tuple[bool, Any]:
-        if fresh:
-            return False, None
-        with self._cache_lock:
-            entry = self._cache.get(key)
-            if entry is not None and entry[0] == fp:
-                self.cache_hits += 1
-                return True, entry[1]
-        return False, None
-
     def _put_cached(self, key: str, fp: str, val: Any) -> bytes:
         encoded = (json.dumps(val, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         with self._cache_lock:
@@ -175,29 +221,44 @@ class LoopDaemon:
             self.cache_misses += 1
         return encoded
 
-    def _handle_status(self, args: dict[str, Any], *, fresh: bool) -> dict[str, Any]:
+    def _check_client_path(self, args: dict[str, Any]) -> dict[str, Any] | None:
+        cpath = args.get("env_path")
+        if isinstance(cpath, str) and cpath != "" and cpath != os.environ.get("PATH", ""):
+            return {"ok": False, "fallback": True, "error": "env_path_mismatch"}
+        return None
+
+    def _handle_status(self, args: dict[str, Any], *, fresh: bool) -> dict[str, Any] | bytes:
+        lc = self._lc()
         repo = Path(str(args.get("repo") or ".")).resolve()
         run_id = args.get("run_id") or None
-        compact = bool(args.get("compact", False))
-        since = perf.parse_since_cursor(args.get("since"))
+        raw_since = str(args.get("since") or "").strip()
+        # Match `loopctl.py cmd_status`: passing `--since` automatically selects compact delta format!
+        compact = bool(args.get("compact", False)) or bool(raw_since)
+        since = perf.parse_since_cursor(raw_since)
         run_dir = _resolve_run_dir_fast(repo, run_id)
         m_path = run_dir / "manifest.json"
         e_path = run_dir / "events.jsonl"
         git_snap = perf.fast_git_snapshot(repo)
-        fp = "|".join([
-            _stat_sig(m_path),
-            _stat_sig(e_path),
-            str(git_snap.get("fingerprint") or ""),
-            f"c={int(compact)}:s={since}",
-        ])
-        ck = f"status:{run_dir}:{compact}:{since}"
-        hit_b = self._get_cached_bytes(ck, fp, fresh=fresh)
-        if hit_b is not None:
-            return hit_b
-
-        manifest = json.loads(m_path.read_text(encoding="utf-8"))
-        events = _load_events_fast(e_path)
+        if not git_snap.get("ok"):
+            return {"ok": False, "fallback": True, "error": "git_snapshot_fallback"}
         cur_head = str(git_snap.get("head_short") or "NO_GIT")
+
+        # Transactional parity: read stat fingerprints AND data under shared `_manifest_lock(readonly=True)`
+        # so daemon NEVER observes uncommitted `SIGNING_OFF` or misses WAL `pending_committed_events`!
+        ck = f"status:{run_dir}:{compact}:{since}"
+        with lc._manifest_lock(run_dir, readonly=True):
+            fp = "|".join([
+                _stat_sig(m_path),
+                _stat_sig(e_path),
+                str(git_snap.get("fingerprint") or ""),
+                f"c={int(compact)}:s={since}",
+            ])
+            hit_b = self._get_cached_bytes(ck, fp, fresh=fresh)
+            if hit_b is not None:
+                return hit_b
+            manifest = lc.load_manifest(run_dir)
+            events = lc.load_events(run_dir)
+
         if compact:
             out = perf.format_compact_status(manifest, events, cur_head=cur_head, since_cursor=since)
         else:
@@ -210,131 +271,116 @@ class LoopDaemon:
                 "delivery_generation": manifest.get("delivery_generation", 0),
                 "signed_off_head_full": manifest.get("signed_off_head_full", ""),
                 "round": manifest.get("round"),
-                "max_rounds": manifest.get("max_rounds", 2),
+                "max_rounds": manifest.get("max_rounds", lc.DEFAULT_MAX_ROUNDS),
                 "terminal_reason": manifest.get("terminal_reason", ""),
                 "base_commit": manifest.get("base_commit"),
                 "current_head": cur_head,
-                "tmux_session": manifest.get("tmux_session") or "",
+                "tmux_session": lc.default_tmux_session_name(manifest, repo),
                 "roster": manifest.get("roster"),
                 "failover": manifest.get("failover") or {},
                 "sessions": manifest.get("sessions"),
                 "jobs": manifest.get("jobs"),
                 "agy_conversation_id": manifest.get("agy_conversation_id"),
                 "cc_session_id": manifest.get("cc_session_id"),
-                "dialogue_md": str(run_dir / "DIALOGUE.md"),
-                "latest_md": str(repo / ".agent-loop" / "LATEST.md"),
+                "cc_commands": lc.format_cc_commands(manifest),
+                "harness_commands": lc.format_all_harness_commands(manifest),
+                "dialogue_md": str(run_dir / lc.DIALOGUE_FILE),
+                "latest_md": str(repo / lc.LOOP_DIR_NAME / lc.LATEST_MD_FILE),
                 "event_count": len(events),
                 "last_event": events[-1] if events else None,
                 "exit_policy": ep_mod.ensure_exit_policy(manifest),
             }
+        # Never cache transient mid-signoff states
+        if str(manifest.get("phase") or "") == "SIGNING_OFF":
+            return out
         return self._put_cached(ck, fp, out)
 
-    def _harnesses_fingerprint(self, repo_arg: str | None, *, trust_repo: bool, include_presets: bool) -> str:
+    def _harnesses_fingerprint(self, repo_arg: str | None, *, include_presets: bool) -> str:
         parts = [
             _stat_sig(hreg.get_user_config_path()),
             _stat_sig(hreg.get_synced_registry_path()),
             _stat_sig(hreg.get_probe_cache_path()),
-            f"tr={int(trust_repo)}:pr={int(include_presets)}",
+            f"pr={int(include_presets)}",
         ]
         if repo_arg:
             parts.append(_stat_sig(Path(repo_arg).resolve() / ".agent-loop" / "harnesses.json"))
-        # Include live stat of every builtin executable path in PATH
         env_p = os.environ.get("PATH", "")
         parts.append(f"PATH={hash(env_p)}")
-        for spec in hreg.BUILTIN_HARNESS_SPECS:
-            bp = hreg.find_executable_for_spec(spec, env_path=env_p)
-            parts.append(f"{spec.id}:{_stat_sig(Path(bp) if bp else None)}")
+        # Fingerprint ALL loaded specs (builtin + user + presets + untrusted repo entries), not just builtins!
+        reg = hreg.load_harness_registry(repo=repo_arg, trust_repo=False, include_presets=include_presets)
+        for spec in reg.values():
+            cands = hreg.find_all_executables_for_spec(spec, env_path=env_p)
+            cand_sigs = ",".join(_stat_sig(Path(c)) for c in cands[:3])
+            parts.append(f"{spec.id}:{int(spec.trusted)}:{cand_sigs}")
         return "|".join(parts)
 
-    def _check_client_path(self, args: dict[str, Any]) -> dict[str, Any] | None:
-        cpath = args.get("env_path")
-        if isinstance(cpath, str) and cpath != "" and cpath != os.environ.get("PATH", ""):
-            return {"ok": False, "fallback": True, "error": "env_path_mismatch"}
-        return None
-
-    def _handle_harnesses_list(self, args: dict[str, Any], *, fresh: bool) -> dict[str, Any]:
+    def _handle_harnesses_list(self, args: dict[str, Any], *, fresh: bool) -> dict[str, Any] | bytes:
         mismatch = self._check_client_path(args)
         if mismatch is not None:
             return mismatch
+        if bool(args.get("trust_repo", False)):
+            # Trust elevation MUST execute directly in the caller's CLI process, never via daemon!
+            return {"ok": False, "fallback": True, "error": "trust_repo_must_run_in_cli"}
         repo_arg = args.get("repo") or None
-        trust_repo = bool(args.get("trust_repo", False))
         include_presets = not bool(args.get("builtin_only", False))
         installed_only = bool(args.get("installed_only", False))
         compact = bool(args.get("compact", False))
-        fp = self._harnesses_fingerprint(repo_arg, trust_repo=trust_repo, include_presets=include_presets)
-        ck = f"hlist:{repo_arg}:{trust_repo}:{include_presets}:{installed_only}:{compact}"
+        fp = self._harnesses_fingerprint(repo_arg, include_presets=include_presets)
+        ck = f"hlist:{repo_arg}:{include_presets}:{installed_only}:{compact}"
         hit_b = self._get_cached_bytes(ck, fp, fresh=fresh)
         if hit_b is not None:
             return hit_b
-        rows = hreg.probe_harnesses(repo=repo_arg, trust_repo=trust_repo, include_presets=include_presets, fresh=fresh)
+        rows = hreg.probe_harnesses(repo=repo_arg, trust_repo=False, include_presets=include_presets, fresh=fresh)
         if installed_only:
             rows = [r for r in rows if r.get("installed")]
         out = perf.format_compact_harnesses(rows) if compact else {"ok": True, "count": len(rows), "harnesses": rows}
         return self._put_cached(ck, fp, out)
 
-    def _handle_doctor(self, args: dict[str, Any], *, fresh: bool) -> dict[str, Any]:
+    def _handle_doctor(self, args: dict[str, Any], *, fresh: bool) -> dict[str, Any] | bytes:
         mismatch = self._check_client_path(args)
         if mismatch is not None:
             return mismatch
+        if bool(args.get("trust_repo", False)):
+            return {"ok": False, "fallback": True, "error": "trust_repo_must_run_in_cli"}
         repo_arg = args.get("repo") or None
-        trust_repo = bool(args.get("trust_repo", False))
         compact = bool(args.get("compact", False))
-        fp = self._harnesses_fingerprint(repo_arg, trust_repo=trust_repo, include_presets=True)
-        ck = f"doctor:{repo_arg}:{trust_repo}:{compact}"
+        # Only compact doctor runs through daemon fast-path; full doctor has skill mounts/brain checks matching CLI
+        if not compact:
+            return {"ok": False, "fallback": True, "error": "doctor_full_uses_cli"}
+        fp = self._harnesses_fingerprint(repo_arg, include_presets=True)
+        ck = f"doctor:{repo_arg}:compact"
         hit_b = self._get_cached_bytes(ck, fp, fresh=fresh)
         if hit_b is not None:
             return hit_b
-        rows = hreg.probe_harnesses(repo=repo_arg, trust_repo=trust_repo, include_presets=True, fresh=fresh)
+        rows = hreg.probe_harnesses(repo=repo_arg, trust_repo=False, include_presets=True, fresh=fresh)
         installed = [r["id"] for r in rows if r.get("installed")]
-        if compact:
-            out = {
-                "ok": True,
-                "compact": True,
-                "installed_harnesses": installed,
-                "acp_harnesses": [r["id"] for r in rows if r.get("installed") and r.get("acp_supported")],
-                "sandbox_exec": acp_mod.sandbox_exec_available(),
-                "acpx": bool(hreg.detect_acpx_binary()),
-            }
-        else:
-            binaries = {
-                r["id"]: {
-                    "installed": bool(r.get("installed")),
-                    "path": r.get("path") or "",
-                    "version": r.get("version") or "",
-                    "acp_supported": bool(r.get("acp_supported")),
-                    "readonly_tier": r.get("readonly_tier") or "",
-                    "cached": bool(r.get("cached")),
-                }
-                for r in rows
-                if r.get("origin") == "builtin"
-            }
-            out = {
-                "ok": True,
-                "python_version": sys.version.split()[0],
-                "skill_root": str(SCRIPTS_DIR.parent),
-                "installed_harnesses": installed,
-                "harnesses_count": len(rows),
-                "harnesses": rows,
-                "binaries": binaries,
-                "sandbox_exec": acp_mod.sandbox_exec_available(),
-                "acpx_installed": bool(hreg.detect_acpx_binary()),
-            }
+        out = {
+            "ok": True,
+            "compact": True,
+            "installed_harnesses": installed,
+            "acp_harnesses": [r["id"] for r in rows if r.get("installed") and r.get("acp_supported")],
+            "sandbox_exec": acp_mod.sandbox_exec_available(),
+            "acpx": bool(hreg.detect_acpx_binary()),
+        }
         return self._put_cached(ck, fp, out)
 
-    def _handle_view_events(self, args: dict[str, Any], *, fresh: bool) -> dict[str, Any]:
+    def _handle_view_events(self, args: dict[str, Any], *, fresh: bool) -> dict[str, Any] | bytes:
+        lc = self._lc()
         repo = Path(str(args.get("repo") or ".")).resolve()
         run_id = args.get("run_id") or None
         since = perf.parse_since_cursor(args.get("since"))
         raw_last = args.get("last")
         last_n = 10 if (raw_last is None or raw_last == "") else max(int(raw_last), 0)
         run_dir = _resolve_run_dir_fast(repo, run_id)
+        m_path = run_dir / "manifest.json"
         e_path = run_dir / "events.jsonl"
-        fp = f"{_stat_sig(e_path)}:s={since}:l={last_n}"
         ck = f"view_ev:{run_dir}:{since}:{last_n}"
-        hit_b = self._get_cached_bytes(ck, fp, fresh=fresh)
-        if hit_b is not None:
-            return hit_b
-        events = _load_events_fast(e_path)
+        with lc._manifest_lock(run_dir, readonly=True):
+            fp = f"{_stat_sig(m_path)}|{_stat_sig(e_path)}:s={since}:l={last_n}"
+            hit_b = self._get_cached_bytes(ck, fp, fresh=fresh)
+            if hit_b is not None:
+                return hit_b
+            events = lc.load_events(run_dir)
         out = perf.format_compact_events(events, since_cursor=since, limit=last_n)
         return self._put_cached(ck, fp, out)
 
@@ -342,6 +388,8 @@ class LoopDaemon:
         mismatch = self._check_client_path(args)
         if mismatch is not None:
             return mismatch
+        if bool(args.get("trust_repo", False)):
+            return {"ok": False, "fallback": True, "error": "trust_repo_must_run_in_cli"}
         repo = Path(str(args.get("repo") or ".")).resolve()
         workdir = Path(str(args.get("workdir") or repo)).resolve()
         if not workdir.exists():
@@ -353,14 +401,15 @@ class LoopDaemon:
         prompt = str(args.get("prompt") or "")
         if not prompt.strip():
             raise ValueError("empty prompt")
-        trust_repo = bool(args.get("trust_repo", False))
-        # Verify an active run exists to match `loopctl.py consult --dry-run` preconditions!
         _resolve_run_dir_fast(repo, args.get("run_id") or None)
-        spec = hreg.resolve_harness_spec(to_h, repo=repo, trust_repo=trust_repo)
-        binary = hreg.find_executable_for_spec(spec) or (spec.executables[0] if spec.executables else to_h)
+        spec = hreg.resolve_harness_spec(to_h, repo=repo, trust_repo=False)
+        if not spec.trusted:
+            raise PermissionError(f"Untrusted repo harness {to_h!r}")
+        # Identity-verified executable resolution (NEVER launches mismatched aliases like `agent`->`grok` as `cursor`)!
+        binary = hreg.resolve_verified_executable(spec) or (spec.executables[0] if spec.executables else to_h)
+        extra_deny = [repo] if os.path.realpath(str(repo)) != os.path.realpath(str(workdir)) else None
         if kind == "consult_dry_run":
             if to_h in ("agy", "claude", "codex") and str(args.get("transport") or "auto") in ("", "auto", "native_cli"):
-                # Keep fast zero-import preview for trio too
                 if to_h == "codex":
                     argv = [binary, "exec", "-C", str(workdir), "-s", "read-only", "--json", prompt]
                 elif to_h == "claude":
@@ -382,6 +431,7 @@ class LoopDaemon:
                 reasoning_effort=str(args.get("reasoning_effort") or ""),
                 transport=str(args.get("transport") or ""),
                 allow_cooperative_readonly=bool(args.get("allow_cooperative_readonly", False)),
+                extra_deny_write_paths=extra_deny,
             )
             return {
                 "ok": True,
@@ -391,20 +441,14 @@ class LoopDaemon:
                 "readonly_enforcement": plan.readonly_enforcement,
                 "argv": plan.argv,
             }
-        plan = hadapt.build_delegate_invocation(
-            spec,
-            binary,
-            workdir,
-            prompt,
-            model=str(args.get("model") or ""),
-            session_id=str(args.get("session_id") or ""),
-            reasoning_effort=str(args.get("reasoning_effort") or ""),
-            sandbox=str(args.get("sandbox") or "workspace-write"),
-            transport=str(args.get("transport") or ""),
-        )
-        return {"ok": True, "dry_run": True, "to": spec.id, "transport": plan.transport, "argv": plan.argv}
+        return {"ok": False, "fallback": True, "error": "delegate_dry_run_uses_cli"}
 
     def _handle_acp_pool_turn(self, args: dict[str, Any]) -> dict[str, Any]:
+        # Hard security invariant: daemon ACPPool is STRICTLY read-only and NEVER executes repo-defined harnesses!
+        if args.get("readonly") is False:
+            raise PermissionError("loopd ACPPool strictly forbids writable (readonly=False) execution")
+        if bool(args.get("trust_repo", False)):
+            raise PermissionError("loopd ACPPool strictly forbids trust_repo execution")
         repo = Path(str(args.get("repo") or ".")).resolve()
         workdir = Path(str(args.get("workdir") or repo)).resolve()
         h_id = str(args.get("harness") or "").strip().lower()
@@ -412,47 +456,57 @@ class LoopDaemon:
         if not sid:
             raise ValueError("ACPPool requires an explicit non-empty --session-id (never shared for blind calls)")
         prompt = str(args.get("prompt") or "")
-        trust_repo = bool(args.get("trust_repo", False))
-        readonly = bool(args.get("readonly", True))
         allow_coop = bool(args.get("allow_cooperative_readonly", False))
-        spec = hreg.resolve_harness_spec(h_id, repo=repo, trust_repo=trust_repo)
+        spec = hreg.resolve_harness_spec(h_id, repo=None, trust_repo=False)
+        if not spec.trusted or spec.origin == "repo_config":
+            raise PermissionError(f"Refusing untrusted/repo-defined harness {h_id!r} in loopd ACPPool")
         if "acp" not in spec.transports:
             raise ValueError(f"Harness {h_id!r} does not support ACP pooling")
-        if readonly and spec.readonly_tier == "cooperative_only" and not allow_coop:
+        if spec.readonly_tier == "cooperative_only" and not allow_coop:
             raise ValueError(f"Harness {h_id!r} is cooperative-only read-only; pass allow_cooperative_readonly=True")
-        binary = hreg.find_executable_for_spec(spec)
+        binary = hreg.resolve_verified_executable(spec)
         if not binary:
-            raise FileNotFoundError(f"Binary not found for {h_id!r}")
+            raise FileNotFoundError(f"Verified executable not found for {h_id!r}")
+        extra_deny = [repo] if os.path.realpath(str(repo)) != os.path.realpath(str(workdir)) else None
         return self.acp_pool.run_pooled_turn(
             harness=spec.id,
             argv=[binary, *spec.acp_argv],
             workdir=workdir,
             session_id=sid,
             prompt_text=prompt,
-            readonly=readonly,
+            readonly=True,
             readonly_modes=spec.acp_readonly_modes,
             model=str(args.get("model") or ""),
             reasoning_effort=str(args.get("reasoning_effort") or ""),
             timeout=float(args.get("timeout") or 300.0),
             allow_cooperative_readonly=allow_coop,
+            extra_deny_write_paths=extra_deny,
         )
 
-    def dispatch(self, req: dict[str, Any]) -> dict[str, Any]:
+    def dispatch(self, req: dict[str, Any]) -> dict[str, Any] | bytes:
         self.last_activity = time.monotonic()
         self.requests_served += 1
         cmd = str(req.get("cmd") or "").strip()
         args = req.get("args") if isinstance(req.get("args"), dict) else {}
         fresh = bool(req.get("fresh") or args.get("fresh") or args.get("no_cache"))
 
+        # Privileged control/process-spawning RPCs require per-daemon 0600 auth token!
+        if cmd in _PRIVILEGED_CMDS:
+            tok = str(req.get("token") or "")
+            if not tok or not hmac.compare_digest(tok, self.auth_token):
+                return {"ok": False, "error": "auth_token_required"}
+
         if cmd == "ping":
             return {
                 "ok": True,
+                "running": True,
                 "pid": os.getpid(),
                 "socket": str(self.sock_path),
                 "uptime_sec": round(time.time() - self.started_at, 2),
                 "requests_served": self.requests_served,
                 "cache_hits": self.cache_hits,
                 "cache_misses": self.cache_misses,
+                "active_turns": self._active_turns,
                 "acp_pool": self.acp_pool.status(),
             }
         if cmd == "shutdown":
@@ -466,7 +520,7 @@ class LoopDaemon:
             return self._handle_doctor(args, fresh=fresh)
         if cmd == "view_events":
             return self._handle_view_events(args, fresh=fresh)
-        if cmd in ("consult_dry_run", "delegate_dry_run"):
+        if cmd == "consult_dry_run":
             return self._handle_dry_run(cmd, args)
         if cmd == "acp_pool_turn":
             return self._handle_acp_pool_turn(args)
@@ -474,7 +528,7 @@ class LoopDaemon:
             return {"ok": True, "acp_pool": self.acp_pool.status()}
         return {"ok": False, "fallback": True, "error": f"unsupported_daemon_cmd:{cmd}"}
 
-    def _finish_client_request(self, conn: socket.socket, req: dict[str, Any]) -> None:
+    def _finish_client_request(self, conn: socket.socket, req: dict[str, Any], *, is_turn: bool = False) -> None:
         try:
             try:
                 resp = self.dispatch(req)
@@ -488,6 +542,10 @@ class LoopDaemon:
         except OSError:
             pass
         finally:
+            if is_turn:
+                with self._turn_lock:
+                    self._active_turns = max(self._active_turns - 1, 0)
+                self.last_activity = time.monotonic()
             try:
                 conn.close()
             except OSError:
@@ -519,11 +577,14 @@ class LoopDaemon:
                 payload = (json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
                 conn.sendall(payload)
                 return
-            # Offload potentially long-running pooled ACP turns to a background thread so fast
-            # read-only queries (`status`, `doctor`, `ping`, `shutdown`) stay sub-millisecond!
             if str(req.get("cmd") or "").strip() == "acp_pool_turn":
+                with self._turn_lock:
+                    if self._stop_event.is_set():
+                        conn.sendall(b'{"ok":false,"error":"daemon_stopping"}\n')
+                        return
+                    self._active_turns += 1
                 conn.settimeout(None)
-                t = threading.Thread(target=self._finish_client_request, args=(conn, req), daemon=True)
+                t = threading.Thread(target=self._finish_client_request, args=(conn, req), kwargs={"is_turn": True}, daemon=True)
                 t.start()
                 handed_off = True
                 return
@@ -539,39 +600,61 @@ class LoopDaemon:
                     pass
 
     def serve_forever(self) -> None:
-        self.sock_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(str(self.sock_path.parent), 0o700)
-        except OSError:
-            pass
-        if self.sock_path.exists():
+        parent = self.sock_path.parent
+        existed_before = parent.exists()
+        parent.mkdir(parents=True, exist_ok=True)
+        # Only chmod parent dir if we just created it or it is the canonical cache daemon dir!
+        if (not existed_before) or (os.path.realpath(str(parent)) == os.path.realpath(str(get_daemon_dir()))):
             try:
-                os.unlink(str(self.sock_path))
+                os.chmod(str(parent), 0o700)
             except OSError:
                 pass
 
-        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(str(self.sock_path))
-        os.chmod(str(self.sock_path), 0o600)
-        srv.listen(32)
-        srv.settimeout(0.5)
+        # Refuse symlinked or non-socket pre-existing files at sock_path!
+        if os.path.lexists(str(self.sock_path)):
+            st_ex = os.lstat(str(self.sock_path))
+            if not stat.S_ISSOCK(st_ex.st_mode) or st_ex.st_uid != os.getuid():
+                raise RuntimeError(f"Refusing to overwrite non-socket or unowned path: {self.sock_path}")
 
-        self.pid_path.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        # Exclusive non-blocking endpoint lock prevents concurrent daemons from clobbering each other's socket!
+        lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        lock_fd = os.open(str(self.lock_path), lock_flags, 0o600)
         try:
-            os.chmod(str(self.pid_path), 0o600)
-        except OSError:
-            pass
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(lock_fd)
+            raise RuntimeError(f"Another loopd instance already owns {self.sock_path}") from exc
 
-        def _on_term(_signum: int, _frame: Any) -> None:
-            self._stop_event.set()
-
-        if threading.current_thread() is threading.main_thread():
-            signal.signal(signal.SIGTERM, _on_term)
-            signal.signal(signal.SIGINT, _on_term)
-
+        srv: socket.socket | None = None
         try:
+            # Safe to remove stale socket ONLY while holding exclusive endpoint lock & verified S_ISSOCK + UID!
+            if os.path.lexists(str(self.sock_path)):
+                if not _verify_socket_endpoint_owned(self.sock_path):
+                    raise RuntimeError(f"Refusing to remove non-socket path: {self.sock_path}")
+                os.unlink(str(self.sock_path))
+
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(self.sock_path))
+            os.chmod(str(self.sock_path), 0o600)
+            st_bound = os.lstat(str(self.sock_path))
+            self._bound_sock_id = (int(st_bound.st_dev), int(st_bound.st_ino))
+            srv.listen(32)
+            srv.settimeout(0.5)
+
+            _atomic_write_private_text(self.token_path, f"{self.auth_token}\n")
+            _atomic_write_private_text(self.pid_path, f"{os.getpid()}\n")
+
+            def _on_term(_signum: int, _frame: Any) -> None:
+                self._stop_event.set()
+
+            if threading.current_thread() is threading.main_thread():
+                signal.signal(signal.SIGTERM, _on_term)
+                signal.signal(signal.SIGINT, _on_term)
+
             while not self._stop_event.is_set():
-                if time.monotonic() - self.last_activity >= self.idle_timeout:
+                with self._turn_lock:
+                    busy = self._active_turns > 0
+                if (not busy) and (time.monotonic() - self.last_activity >= self.idle_timeout):
                     break
                 try:
                     conn, _ = srv.accept()
@@ -580,21 +663,37 @@ class LoopDaemon:
                     continue
                 except OSError:
                     break
-                # Handle fast read-only queries inline for sub-millisecond latency (no thread spawn overhead!),
-                # and offload long-running `acp_pool_turn` if needed inside _serve_client.
                 self._serve_client(conn)
         finally:
+            self._stop_event.set()
             self.acp_pool.close_all()
-            try:
-                srv.close()
-            except OSError:
-                pass
-            for p in (self.sock_path, self.pid_path):
+            if srv is not None:
                 try:
-                    if p.exists():
+                    srv.close()
+                except OSError:
+                    pass
+            # Only unlink socket if its (dev, ino) still matches the exact socket we bound!
+            if self._bound_sock_id is not None and os.path.lexists(str(self.sock_path)):
+                try:
+                    st_now = os.lstat(str(self.sock_path))
+                    if (int(st_now.st_dev), int(st_now.st_ino)) == self._bound_sock_id:
+                        os.unlink(str(self.sock_path))
+                except OSError:
+                    pass
+            for p in (self.pid_path, self.token_path):
+                try:
+                    if os.path.lexists(str(p)) and not os.path.islink(str(p)):
                         os.unlink(str(p))
                 except OSError:
                     pass
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
 
 
 def query_daemon(
@@ -605,15 +704,20 @@ def query_daemon(
     sock_path: Path | None = None,
     timeout: float = 2.0,
 ) -> dict[str, Any] | None:
-    """Send one JSON request to `loopd` over Unix domain socket; returns None if daemon unavailable."""
+    """Send one JSON request to `loopd` over an owned Unix socket; returns None if unavailable."""
     sp = sock_path or get_daemon_socket_path()
-    if not sp.exists():
+    if not _verify_socket_endpoint_owned(sp):
         return None
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
     try:
         s.connect(str(sp))
-        req = {"cmd": cmd, "args": args or {}, "fresh": bool(fresh)}
+        req: dict[str, Any] = {"cmd": cmd, "args": args or {}, "fresh": bool(fresh)}
+        if cmd in _PRIVILEGED_CMDS:
+            tok = _read_owned_token(sp)
+            if not tok:
+                return None
+            req["token"] = tok
         s.sendall((json.dumps(req, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
         chunks: list[bytes] = []
         while True:
@@ -639,6 +743,9 @@ def query_daemon(
 
 def start_daemon_background(*, idle_timeout: float = DEFAULT_IDLE_TIMEOUT, sock_path: Path | None = None) -> dict[str, Any]:
     sp = sock_path or get_daemon_socket_path()
+    # Refuse non-socket pre-existing path upfront before spawning!
+    if os.path.lexists(str(sp)) and not _verify_socket_endpoint_owned(sp):
+        return {"ok": False, "error": f"Refusing non-socket or unowned endpoint path: {sp}"}
     existing = query_daemon("ping", sock_path=sp, timeout=0.5)
     if existing and existing.get("ok"):
         return {"ok": True, "already_running": True, **existing}
@@ -646,7 +753,6 @@ def start_daemon_background(*, idle_timeout: float = DEFAULT_IDLE_TIMEOUT, sock_
     env[DAEMON_SOCK_ENV] = str(sp)
     cmd = [sys.executable, str(Path(__file__).resolve()), "serve", "--socket", str(sp), "--idle-timeout", str(idle_timeout)]
     if hasattr(os, "posix_spawn"):
-        # Detach without keeping a Python Popen object alive (zero ResourceWarning + faster launch).
         devnull_fd = os.open(os.devnull, os.O_RDWR)
         try:
             file_actions = [
@@ -667,7 +773,7 @@ def start_daemon_background(*, idle_timeout: float = DEFAULT_IDLE_TIMEOUT, sock_
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-        proc.returncode = 0  # detached daemon; avoid GC ResourceWarning
+        proc.returncode = 0
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
         info = query_daemon("ping", sock_path=sp, timeout=0.3)
@@ -677,22 +783,50 @@ def start_daemon_background(*, idle_timeout: float = DEFAULT_IDLE_TIMEOUT, sock_
     return {"ok": False, "error": f"loopd failed to become ready at {sp}"}
 
 
+def _pid_matches_loopd_socket(pid: int, sock_path: Path) -> bool:
+    """Verify via `ps` that `pid` is actually our `loopd.py serve --socket <sock_path>` process."""
+    if pid <= 1:
+        return False
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "uid=,args=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False
+        line = proc.stdout.strip()
+        if not line:
+            return False
+        parts = line.split(None, 1)
+        if len(parts) < 2 or int(parts[0]) != os.getuid():
+            return False
+        cmdline = parts[1]
+        return ("loopd.py" in cmdline) and ("serve" in cmdline) and (str(sock_path) in cmdline)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 def stop_daemon(*, sock_path: Path | None = None) -> dict[str, Any]:
     sp = sock_path or get_daemon_socket_path()
     resp = query_daemon("shutdown", sock_path=sp, timeout=1.0)
     if resp and resp.get("ok"):
         deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and sp.exists():
+        while time.monotonic() < deadline and os.path.lexists(str(sp)):
             time.sleep(0.02)
         return {"ok": True, "stopped": True, "pid": resp.get("pid")}
-    pid_p = sp.parent / f"{sp.stem}.pid"
-    if pid_p.exists():
-        try:
+    pid_p = get_daemon_pid_path(sp)
+    try:
+        st = os.lstat(str(pid_p))
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
             pid = int(pid_p.read_text(encoding="utf-8").strip())
-            os.kill(pid, signal.SIGTERM)
-            return {"ok": True, "stopped": True, "pid": pid}
-        except (OSError, ValueError):
-            pass
+            if _pid_matches_loopd_socket(pid, sp):
+                os.kill(pid, signal.SIGTERM)
+                return {"ok": True, "stopped": True, "pid": pid}
+    except (OSError, ValueError, UnicodeDecodeError):
+        pass
     return {"ok": True, "stopped": False, "detail": "not_running"}
 
 
