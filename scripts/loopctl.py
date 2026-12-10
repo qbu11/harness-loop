@@ -10208,6 +10208,117 @@ def _wait_for_wrapper_exit_with_signals(
             owned_guard.__exit__(None, None, None)
 
 
+DEFAULT_CONSULT_ROUNDS_BUSINESS = 3
+DEFAULT_CONSULT_ROUNDS_TOOLING = 2
+CONSULT_WINDOW_SECONDS = 6 * 3600
+TOOLING_ONLY_PREFIXES = (
+    "scripts/",
+    "tests/",
+    "infra/",
+    ".agents/",
+    ".github/",
+    "docs/",
+)
+EFFECTIVE_CONSULT_STATUSES = frozenset({"DONE", "COMPLETED", "RUNNING", "STARTING"})
+
+
+def _detect_consult_review_scope(workdir: Path, explicit_scope: str = "auto") -> str:
+    scope = (explicit_scope or "auto").strip().lower()
+    if scope in ("business", "tooling"):
+        return scope
+    changed: list[str] = []
+    try:
+        r1 = subprocess.run(
+            ["git", "-C", str(workdir), "diff", "--name-only", "HEAD"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        r2 = subprocess.run(
+            ["git", "-C", str(workdir), "ls-files", "--others", "--exclude-standard"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if r1.returncode == 0:
+            changed.extend(line.strip() for line in r1.stdout.splitlines() if line.strip())
+        if r2.returncode == 0:
+            changed.extend(line.strip() for line in r2.stdout.splitlines() if line.strip())
+        if not changed:
+            r3 = subprocess.run(
+                ["git", "-C", str(workdir), "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "HEAD"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            if r3.returncode == 0:
+                changed.extend(line.strip() for line in r3.stdout.splitlines() if line.strip())
+    except (OSError, subprocess.SubprocessError):
+        return "business"
+    if changed and all(any(p.startswith(prefix) for prefix in TOOLING_ONLY_PREFIXES) for p in changed):
+        return "tooling"
+    return "business"
+
+
+def _evaluate_consult_round_cap(
+    manifest: dict[str, Any],
+    *,
+    to_harness: str,
+    workdir: Path,
+    branch: str,
+    explicit_max: int | None,
+    explicit_scope: str = "auto",
+) -> dict[str, Any]:
+    review_scope = _detect_consult_review_scope(workdir, explicit_scope)
+    if explicit_max is not None:
+        max_rounds = max(int(explicit_max), 0)
+    else:
+        max_rounds = DEFAULT_CONSULT_ROUNDS_TOOLING if review_scope == "tooling" else DEFAULT_CONSULT_ROUNDS_BUSINESS
+
+    now_ts = time.time()
+    cutoff_ts = now_ts - CONSULT_WINDOW_SECONDS
+    for key in ("signed_off_at", "aborted_at"):
+        raw = str(manifest.get(key) or "").strip()
+        if raw:
+            try:
+                ts = datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+                if ts > cutoff_ts:
+                    cutoff_ts = ts
+            except ValueError:
+                pass
+
+    norm_workdir = str(workdir.resolve())
+    count = 0
+    for job in manifest.get("jobs") or []:
+        if not isinstance(job, dict):
+            continue
+        if str(job.get("mode") or "") != "consult":
+            continue
+        if str(job.get("harness") or "") != to_harness:
+            continue
+        if str(job.get("branch") or "") != branch:
+            continue
+        job_wd = str(job.get("workdir") or "")
+        try:
+            if str(Path(job_wd).resolve()) != norm_workdir:
+                continue
+        except OSError:
+            if job_wd != norm_workdir:
+                continue
+        if str(job.get("status") or "").upper() not in EFFECTIVE_CONSULT_STATUSES:
+            continue
+        started_raw = str(job.get("started_at") or "").strip()
+        if started_raw:
+            try:
+                started_ts = datetime.fromisoformat(started_raw.replace("Z", "+00:00")).timestamp()
+                if started_ts < cutoff_ts:
+                    continue
+            except ValueError:
+                pass
+        count += 1
+
+    return {
+        "review_scope": review_scope,
+        "consult_rounds": count,
+        "max_consult_rounds": max_rounds,
+        "exceeded": max_rounds > 0 and count >= max_rounds,
+    }
+
+
 def cmd_consult(args: argparse.Namespace) -> int:
     ok_depth, depth, next_env = check_recursion_depth(args.allow_nested)
     if not ok_depth:
@@ -10232,6 +10343,38 @@ def cmd_consult(args: argparse.Namespace) -> int:
     if not prompt_text.strip():
         print(json.dumps({"ok": False, "error": "empty prompt"}, ensure_ascii=False), file=sys.stderr)
         return 1
+
+    cap_info = _evaluate_consult_round_cap(
+        manifest,
+        to_harness=args.to,
+        workdir=workdir,
+        branch=branch,
+        explicit_max=getattr(args, "max_consult_rounds", None),
+        explicit_scope=getattr(args, "review_scope", "auto") or "auto",
+    )
+    if cap_info["exceeded"] and not args.dry_run and not getattr(args, "force", False):
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "exit_reason_code": "MAX_CONSULT_ROUNDS",
+                    "review_scope": cap_info["review_scope"],
+                    "consult_rounds": cap_info["consult_rounds"],
+                    "max_consult_rounds": cap_info["max_consult_rounds"],
+                    "branch": branch,
+                    "workdir": str(workdir),
+                    "error": (
+                        f"Consult review cap reached ({cap_info['consult_rounds']}/{cap_info['max_consult_rounds']} "
+                        f"for scope={cap_info['review_scope']} on branch {branch}). "
+                        "Stop opening new review rounds, adjudicate remaining items against the delivery spec "
+                        "(or record as TECH-DEBT), and escalate to the user before passing --force."
+                    ),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 2
 
     model = resolve_harness_model(manifest, args.to, args.model)
     reasoning_effort = (getattr(args, "reasoning_effort", "") or "").strip().lower()
@@ -19052,6 +19195,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_cons.add_argument("--prompt-file", default="")
     p_cons.add_argument("--summary", default="")
     p_cons.add_argument("--timeout", type=int, default=300)
+    p_cons.add_argument(
+        "--review-scope",
+        choices=("auto", "business", "tooling"),
+        default="auto",
+        help="Consult review scope: tooling caps at 2 rounds, business caps at 3 rounds (auto detects from git diff)",
+    )
+    p_cons.add_argument(
+        "--max-consult-rounds",
+        type=int,
+        default=None,
+        help="Hard cap on effective consult rounds per branch/workdir (0 disables; defaults to 2 for tooling, 3 for business)",
+    )
+    p_cons.add_argument("--force", action="store_true", help="Override MAX_CONSULT_ROUNDS after explicit user approval")
     _add_tmux_args(p_cons)
     p_cons.add_argument("--allow-nested", action="store_true")
     p_cons.add_argument("--dry-run", action="store_true")

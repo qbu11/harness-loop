@@ -18,6 +18,7 @@
 | `NO_PROGRESS` | 连续 `--no-progress-limit`（默认 2）次采样无 `HEAD` 或 `git diff` 变化 | `ESCALATED` |
 | `REGRESSION` | 连续 2 次验证通过数低于历史最佳值 | `ESCALATED` |
 | `MAX_ROUNDS` | 业务返工轮次达到 `--max-rounds` 上限 | `ESCALATED` |
+| `MAX_CONSULT_ROUNDS` | 同分支同工作区 `consult` 有效对抗审查轮次达到硬上限（`tooling` 2 轮 / `business` 3 轮；基础设施失败/超时不计数），禁止自动开下一轮 | `ESCALATED` |
 | `MAX_INFRA_RETRIES` | 基础设施重试（429 / 网络 / failover）超过 `--max-infra-retries`（默认 4） | `ESCALATED` |
 | `REACTION_ESCALATED` | 某类 Reaction 超过自身重试上限或持续超时 | `ESCALATED` |
 | `CIRCUIT_OPEN` | 三态熔断器进入 `OPEN` 或 `HALF_OPEN` 主控复核超时（默认 600s） | `ESCALATED` |
