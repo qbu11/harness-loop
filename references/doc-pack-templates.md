@@ -179,7 +179,7 @@ Post-Verifier 独立审查发现以下问题，请在 `<workdir>` 逐条修复�
 
 ---
 
-## 5. 跨端对抗性审查提示词模板（只读 `consult`，默认 Codex `gpt-6.2-astra` `xhigh`）
+## 5. 跨端对抗性审查提示词模板（只读 `consult`，默认 Codex `gpt-6.3-astra` `xhigh`）
 
 > 适用场景：分支合并或核心改动落地前由独立审查端过一遍；默认 `--reasoning-effort xhigh`（轻量内部脚本或快速二审可按需用 `high`）。受 `MAX_CONSULT_ROUNDS` 硬上限保护（内部脚本/测试/门禁 ≤2 轮，业务代码 ≤3 轮）。
 

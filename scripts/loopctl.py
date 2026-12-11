@@ -2,7 +2,7 @@
 """Cross-harness bridge and traceable dialogue ledger CLI for harness-loop.
 
 Coordinates multiple AI coding harnesses — built-in Antigravity (agy), Claude Code
-(claude), and Codex (codex, incl. GPT-6.2-Astra / GPT-6.2-Sol), extensible to future harnesses —
+(claude), and Codex (codex, incl. GPT-6.3-Astra / GPT-6.2-Astra), extensible to future harnesses —
 as interchangeable Architect / Executor / Verifier / Advisor roles, supporting
 cross-harness read-only consultation (`consult`), write delegation (`delegate`),
 live progress inspection (`inspect*`), and git-ignored traceable dialogue logs
@@ -169,6 +169,10 @@ EVENT_LABELS = {
 
 MODEL_ALIASES: dict[str, dict[str, str]] = {
     "codex": {
+        "codex gpt 6 3 astra": "gpt-6.3-astra",
+        "gpt 6 3 astra": "gpt-6.3-astra",
+        "gpt6 3 astra": "gpt-6.3-astra",
+        "6 3 astra": "gpt-6.3-astra",
         "codex gpt 6 2 sol": "gpt-6.2-sol",
         "gpt 6 2 solver": "gpt-6.2-sol",
         "gpt 6 2 sol": "gpt-6.2-sol",
@@ -18404,7 +18408,7 @@ AGENTS_SNIPPET = f"""{AGENTS_SNIPPET_START}
 
 - **Antigravity（`agy`）**：默认任 **Architect + Post-Verifier + 体验官**——负责项目审查、撰写 PRD/Tech-Spec/Test-Plan/Handoff 规格包，用 `loopctl.py delegate`（默认跑进 `tmux` 总览看板与分窗）派活并挂 `loopctl.py watch` 后台守候等待退出通知（严禁设定时器或轮询），完工后独立四维终审、实机体验并向用户结项。
 - **Claude Code（`claude`，沿用当前全局默认模型，不传 `--model`）**：默认任 **Executor**（复杂需求默认首行 `ultracode`）——严格按规格包 CUI-First 分阶段施工与提交，遇口径疑问可 `loopctl.py consult` 取经，收口前自跑 `audit_commits.py` 并回写 `.agent-loop/LATEST.md`。
-- **Codex（`codex`，默认 `GPT-6.2-Astra` `xhigh`）**：按用户指定任 **Executor / 审校顾问**——承担独立模块实现或合并前两级对抗性代码审校（默认 `--reasoning-effort xhigh`，轻量脚本可降为 `high`，按根因收口至阻断清零），保持原生会话可追溯（`codex resume`），进度与交付同步至 `.agent-loop/LATEST.md`。
+- **Codex（`codex`，默认 `GPT-6.3-Astra` `xhigh`）**：按用户指定任 **Executor / 审校顾问**——承担独立模块实现或合并前两级对抗性代码审校（默认 `--reasoning-effort xhigh`，轻量脚本可降为 `high`，按根因收口至阻断清零），保持原生会话可追溯（`codex resume`），进度与交付同步至 `.agent-loop/LATEST.md`。
 {AGENTS_SNIPPET_END}
 """
 
@@ -18415,15 +18419,16 @@ KNOWN_STOCK_SNIPPET_HEADINGS: frozenset[str] = frozenset(
     }
 )
 
-# Exact verbatim shipped role bullets (baseline 92f44f0 + prior GPT-6.2-Sol + current AGENTS_SNIPPET) for zero-loss legacy migration.
+# Exact verbatim shipped role bullets (baseline 92f44f0 + prior GPT-6.2-Sol/Astra + current AGENTS_SNIPPET) for zero-loss legacy migration.
 KNOWN_STOCK_ROLE_BULLETS: dict[str, str] = {
     # Baseline 92f44f0 verbatim lines
     "- **Antigravity（`agy`）**：默认任 **Architect + Post-Verifier + 体验官**——负责项目审查、撰写 PRD/Tech-Spec/Test-Plan/Handoff 规格包，用 `loopctl.py delegate`（默认跑进 `tmux` 总览看板与分窗）派活并挂 `loopctl.py watch` 后台守候等待退出通知（严禁设定时器或轮询），完工后独立四维终审、实机体验并向用户结项。": "agy",
     "- **Claude Code（`claude`，沿用当前全局默认模型，不传 `--model`）**：默认任 **Executor**（复杂需求默认首行 `ultracode`）——严格按规格包 CUI-First 分阶段施工与提交，遇口径疑问可 `loopctl.py consult` 取经，收口前自跑 `audit_commits.py` 并回写 `.agent-loop/LATEST.md`。": "claude",
     "- **Codex（`codex`，如 `GPT-6.2-Sol`）**：按用户指定任 **Executor / 审校顾问**——承担独立模块实现或合并前两级对抗性代码审校（可用 `--reasoning-effort high|xhigh` 分级、默认最多 2 轮），保持原生会话可追溯（`codex resume`），进度与交付同步至 `.agent-loop/LATEST.md`。": "codex",
     "- **Codex（`codex`，如 `GPT-6.2-Sol`）**：按用户指定任 **Executor / 审校顾问**——承担独立模块实现或合并前两级对抗性代码审校（可用 `--reasoning-effort high|xhigh` 分级，按根因收口至阻断清零），保持原生会话可追溯（`codex resume`），进度与交付同步至 `.agent-loop/LATEST.md`。": "codex",
-    # Current AGENTS_SNIPPET verbatim lines (if markers were manually removed)
     "- **Codex（`codex`，默认 `GPT-6.2-Astra` `xhigh`）**：按用户指定任 **Executor / 审校顾问**——承担独立模块实现或合并前两级对抗性代码审校（默认 `--reasoning-effort xhigh`，轻量脚本可降为 `high`，按根因收口至阻断清零），保持原生会话可追溯（`codex resume`），进度与交付同步至 `.agent-loop/LATEST.md`。": "codex",
+    # Current AGENTS_SNIPPET verbatim lines (if markers were manually removed)
+    "- **Codex（`codex`，默认 `GPT-6.3-Astra` `xhigh`）**：按用户指定任 **Executor / 审校顾问**——承担独立模块实现或合并前两级对抗性代码审校（默认 `--reasoning-effort xhigh`，轻量脚本可降为 `high`，按根因收口至阻断清零），保持原生会话可追溯（`codex resume`），进度与交付同步至 `.agent-loop/LATEST.md`。": "codex",
 }
 
 

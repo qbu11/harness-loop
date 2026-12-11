@@ -47,7 +47,7 @@
 # 1. 初始化闭环并声明各赛道默认分工
 python3 -B "$HOME/.agents/skills/harness-loop/scripts/loopctl.py" init \
   --repo "<repo>" --slug "<slug>" --agy-id "<agy-id>" \
-  --track backend_claude=claude --track backend_codex=codex:GPT-6.2-Astra \
+  --track backend_claude=claude --track backend_codex=codex:GPT-6.3-Astra \
   --track frontend=claude --json
 
 # 2. 在两个隔离 Git Worktree 中并波派活（自动进入 tmux 分窗 + 看板）
@@ -68,7 +68,8 @@ python3 -B "$HOME/.agents/skills/harness-loop/scripts/loopctl.py" watch \
 
 | Harness | 常见简称 | 真实 CLI slug | 说明 |
 |---|---|---|---|
-| **Codex** | `GPT-6.2-Astra` / `6.2-astra` | `gpt-6.2-astra` | **默认主力**：高推理深度实现、设计、对抗性代码审校（默认 `xhigh`） |
+| **Codex** | `GPT-6.3-Astra` / `6.3-astra` | `gpt-6.3-astra` | **默认主力**：高推理深度实现、设计、对抗性代码审校（默认 `xhigh`） |
+| **Codex** | `GPT-6.2-Astra` / `6.2-astra` | `gpt-6.2-astra` | 上代 Astra 型号 |
 | **Codex** | `GPT-6.2-Sol` / `6.2-sol` | `gpt-6.2-sol` | 备选后端实现与代码审校 |
 | **Codex** | `GPT-6-Astra` | `gpt-6-astra` | 上代 Astra 型号 |
 | **Codex** | `Codex Auto Review` | `codex-auto-review` | 独立只读审校 |
