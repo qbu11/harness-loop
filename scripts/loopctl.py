@@ -19147,6 +19147,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         except OSError:
             return False
 
+    setup_status: dict[str, Any]
+    try:
+        import setup_wizard as sw_mod
+
+        setup_status = sw_mod.inspect_host_setup(skill_root=skill_root)
+    except Exception as exc:
+        setup_status = {"ok": False, "error": str(exc)}
+
     report = {
         "ok": True,
         "python_version": sys.version.split()[0],
@@ -19157,6 +19165,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "desktop": {"path": str(AGY_BRAIN_ROOT), "exists": _safe_exists(AGY_BRAIN_ROOT)},
             "cli": {"path": str(AGY_CLI_BRAIN_ROOT), "exists": _safe_exists(AGY_CLI_BRAIN_ROOT)},
         },
+        "setup_status": setup_status,
     }
 
     if args.json:
@@ -19180,6 +19189,43 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print("\n[AGY Brain Roots]")
     for k, info in report["agy_brain_roots"].items():
         print(f"  {'OK' if info['exists'] else '--':4s} {k}: {info['path']}")
+    print("\n[Setup Status]")
+    if setup_status.get("ok"):
+        cli_bin = setup_status.get("cli_bin") or {}
+        cli_mark = "OK" if cli_bin.get("matches_expected") else ("WARN" if cli_bin.get("exists") else "--")
+        print(f"  {cli_mark:4s} cli_bin: {cli_bin.get('path', '')} -> {cli_bin.get('realpath') or 'missing'}")
+
+        mcp_info = setup_status.get("mcp") or {}
+        for host in ("claude", "codex", "antigravity"):
+            entry = mcp_info.get(host) or {}
+            mark = "OK" if entry.get("matches_expected") else ("WARN" if entry.get("configured") else "--")
+            state = "configured" if entry.get("matches_expected") else ("mismatch" if entry.get("configured") else "missing")
+            print(f"  {mark:4s} mcp.{host}: {state} ({entry.get('path', '')})")
+
+        chooks = setup_status.get("claude_hooks") or {}
+        gg_mark = "OK" if chooks.get("git_guard") else "--"
+        lt_mark = (
+            "OK"
+            if chooks.get("live_telemetry")
+            else ("WARN" if (chooks.get("live_telemetry_pretooluse") or chooks.get("live_telemetry_stop")) else "--")
+        )
+        print(f"  {gg_mark:4s} claude_hooks.git_guard: {'enabled' if chooks.get('git_guard') else 'missing'}")
+        print(f"  {lt_mark:4s} claude_hooks.live_telemetry: {'enabled' if chooks.get('live_telemetry') else 'missing/partial'}")
+
+        cnotify = setup_status.get("codex_notify") or {}
+        if cnotify.get("harness_loop_owned"):
+            cn_mark, cn_state = "OK", "harness-loop"
+        elif cnotify.get("custom_existing"):
+            cn_mark, cn_state = "INFO", "custom_existing"
+        else:
+            cn_mark, cn_state = "--", "missing"
+        print(f"  {cn_mark:4s} codex_notify: {cn_state} ({cnotify.get('path', '')})")
+
+        reg_count = setup_status.get("registered_harnesses_count", 0)
+        reg_list = ", ".join(setup_status.get("registered_harnesses") or []) or "none"
+        print(f"  INFO registered_harnesses ({reg_count}): {reg_list}")
+    else:
+        print(f"  WARN setup_status unavailable: {setup_status.get('error', 'unknown')}")
     return 0
 
 

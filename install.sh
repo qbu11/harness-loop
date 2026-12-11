@@ -9,17 +9,19 @@ SKILL_NAME="harness-loop"
 AGENTS_SKILLS_DIR="$HOME/.agents/skills"
 CANONICAL_DIR="$AGENTS_SKILLS_DIR/$SKILL_NAME"
 INIT_AGENTS_DIR=""
+RUN_SETUP=0
 
 usage() {
   cat <<'EOF'
-Usage: install.sh [--init-agents <repo_dir>] [--help]
+Usage: install.sh [--setup] [--init-agents <repo_dir>] [--help]
 
-Installs harness-loop into ~/.agents/skills/harness-loop and mounts symlinks
-for Claude Code (~/.claude/skills), Codex (~/.codex/skills), Antigravity
-(~/.gemini/config/skills), and Antigravity CLI (~/.gemini/antigravity-cli/skills),
-then runs `loopctl.py doctor`.
+Installs harness-loop into ~/.agents/skills/harness-loop, mounts symlinks for
+Claude Code (~/.claude/skills), Codex (~/.codex/skills), Antigravity
+(~/.gemini/config/skills), Antigravity CLI (~/.gemini/antigravity-cli/skills),
+and ~/.local/bin/harness-loop, then runs `loopctl.py doctor`.
 
 Options:
+  --setup                   Run `loopctl.py setup --yes` (MCP, hooks, symlinks, CLI wrapper) before doctor
   --init-agents <repo_dir>  Also append the 3-line role template to <repo_dir>/AGENTS.md
   -h, --help                Show this help message
 EOF
@@ -27,6 +29,10 @@ EOF
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --setup)
+      RUN_SETUP=1
+      shift
+      ;;
     --init-agents)
       if [ $# -lt 2 ]; then
         echo "ERROR: --init-agents requires a repository path argument" >&2
@@ -49,15 +55,15 @@ done
 
 PY_BIN="$(command -v python3 || true)"
 if [ -z "$PY_BIN" ]; then
-  echo "ERROR: python3 (>= 3.10) is required." >&2
+  echo "ERROR: python3 (>= 3.9) is required." >&2
   exit 1
 fi
-if ! "$PY_BIN" -B -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'; then
-  echo "ERROR: python3 >= 3.10 is required (found $("$PY_BIN" --version 2>&1))." >&2
+if ! "$PY_BIN" -B -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'; then
+  echo "ERROR: python3 >= 3.9 is required (found $("$PY_BIN" --version 2>&1))." >&2
   exit 1
 fi
 if ! "$PY_BIN" -B -c 'import importlib.util, sys; sys.exit(0 if (importlib.util.find_spec("tomllib") or importlib.util.find_spec("tomli")) else 1)'; then
-  echo "WARN: Python 3.10 detected without 'tomli'. Core orchestration works, but Codex provider isolation/failover requires Python 3.11+ (stdlib tomllib) or 'pip install tomli'." >&2
+  echo "INFO: Python < 3.11 detected without 'tomli'. Core orchestration and setup wizard work with pure stdlib; optional Codex provider isolation/failover TOML parsing requires Python 3.11+ (stdlib tomllib) or 'pip install tomli'." >&2
 fi
 
 realpath_py() {
@@ -190,6 +196,40 @@ link_skill_dir() {
   echo "  OK  $label: linked $target -> $CANONICAL_DIR"
 }
 
+link_bin_wrapper() {
+  local target_bin="$CANONICAL_DIR/bin/$SKILL_NAME"
+  if [ ! -f "$target_bin" ]; then
+    return 0
+  fi
+  chmod +x "$target_bin"
+  local bin_dir="$HOME/.local/bin"
+  local link_path="$bin_dir/$SKILL_NAME"
+  mkdir -p "$bin_dir"
+
+  local expected_real
+  expected_real="$(realpath_py "$target_bin")"
+  local had_existing=0
+  if [ -L "$link_path" ] || [ -e "$link_path" ]; then
+    local current_real
+    current_real="$(realpath_py "$link_path")"
+    if [ "$current_real" = "$expected_real" ]; then
+      echo "  OK  CLI wrapper: $link_path -> $expected_real"
+      return 0
+    fi
+    local bak="${link_path}.bak.${TS}"
+    echo "  WARN CLI wrapper: backing up existing $link_path -> $bak"
+    mv "$link_path" "$bak"
+    LINK_BACKUPS+=("${link_path}|${bak}")
+    had_existing=1
+  fi
+
+  ln -s "$target_bin" "$link_path"
+  if [ "$had_existing" -eq 0 ]; then
+    CREATED_LINKS+=("$link_path")
+  fi
+  echo "  OK  CLI wrapper: linked $link_path -> $target_bin"
+}
+
 mount_all_symlinks() {
   CANON_REAL="$(realpath_py "$CANONICAL_DIR")"
   AGENTS_REAL="$(realpath_py "$AGENTS_SKILLS_DIR")"
@@ -286,9 +326,20 @@ chmod +x \
   "$CANONICAL_DIR/scripts/audit_commits.py" \
   "$CANONICAL_DIR/scripts/test_loopctl.py" 2>/dev/null || true
 
+if [ -f "$CANONICAL_DIR/bin/$SKILL_NAME" ]; then
+  chmod +x "$CANONICAL_DIR/bin/$SKILL_NAME"
+  link_bin_wrapper
+fi
+
 # Mark installation succeeded only after copy/clone/update AND all symlink mounts succeed
 INSTALL_SUCCESS=1
 release_install_lock
+
+if [ "$RUN_SETUP" -eq 1 ]; then
+  echo ""
+  echo "Running host onboarding setup (MCP, hooks, symlinks, CLI wrapper)..."
+  "$PY_BIN" -B "$CANONICAL_DIR/scripts/loopctl.py" setup --yes
+fi
 
 if [ -n "$INIT_AGENTS_DIR" ]; then
   echo ""

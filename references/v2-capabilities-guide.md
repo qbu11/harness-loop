@@ -4,6 +4,20 @@
 
 ---
 
+## 0. 日常零摩擦入口（`ui` / `setup` / `pick` / `install.sh --setup`）
+
+- **`install.sh --setup`**：安装到 `~/.agents/skills/harness-loop`，挂载 4 端技能软链与 `~/.local/bin/harness-loop`（`chmod +x bin/harness-loop`），并在 `doctor` 前自动执行 `loopctl.py setup --yes`。
+- **`harness-loop setup`**：引导式幂等宿主配置（支持 `--dry-run` 预览、`.bak.<ts>` 自动备份、原子写）：
+  - 注册 Claude（`~/.claude.json`）、Codex（`~/.codex/config.toml`）与 Antigravity（`~/.gemini/config/mcp_config.json`）的 `harness-loop` MCP Server；
+  - 为 Claude（`~/.claude/settings.json`）配置 `PreToolUse` `git-guard hook` 与 `PreToolUse` / `Stop` live telemetry（`hooks emit`）；
+  - 在 Codex `config.toml` 顶层 preamble 注入 `notify`（若用户已有自定义 `notify` 默认保留，加 `--force-codex-notify` 才覆盖）；
+  - 常用参数：`--dry-run` `--yes` `--skip-scan` `--no-mcp` `--no-hooks` `--no-symlinks` `--no-bin` `--force-codex-notify` `--init-agents <repo>` `--json`。
+- **`harness-loop pick`**：纯标准库终端交互选择器（支持方向键、`--plain` / 管道数字选择与 `--task "..."`），引导进入 `cast`、`resume`（自动排除只读 `consult` 会话）、`handoff` 或 `ui`；支持 `--action <act> --dry-run --json`。
+- **`harness-loop ui`**（别名 `workbench`）：一键启动交互式实时控制台（`127.0.0.1:8765`，端口冲突自动退避到空闲端口除非 `--strict-port`；未 `init` 的新仓库可直接启动并通过面板或 `POST /api/run/init` 初始化）：
+  - 参数：`[--repo .] [--run-id id] [--port 8765] [--strict-port] [--token t] [--open|--no-open] [--auto-init] [--json]`。
+
+---
+
 ## 1. 可扩展多 Harness 注册表与内置 ACP 客户端（`harness`）
 
 - 内置 `agents.json` 覆盖 15 个主流 CLI/ACP Agent（Codex、Claude、Antigravity、Gemini CLI、Grok Build、OpenCode、Hermes、OpenClaw、pi-acp、DeepSeek Harness、ZCode、CodeBuddy、Qwen Code、Kimi Code、MiniMax Code）。
@@ -56,6 +70,9 @@ loopctl.py checkpoint restore --repo . --ref refs/harness-loop/checkpoints/run-1
 ## 3. 声明式场景调用（`cast`）与跨 Harness 预算化交接（`handoff`）
 
 - 内置 5 个场景位于 `scenes/{plan,check,work,review,ask}.md`；用户可在 `~/.config/harness-loop/scenes/` 放同名或新场景覆盖（升级 Skill 永不覆盖）。
+- **中英文口语意图路由（`harness-loop scene match --text "..." --json`）**：
+  - 识别 `kind: "scene"`（`plan`/`check`/`work`/`review`/`ask` 或自定义场景）并自动提取目标 Harness `targets`（`codex`/`gpt`、`claude`、`agy`/`antigravity`、`gemini`、`opencode`、`qwen`、`kimi` 等）与深度 `effort`（`low`/`medium`/`high`/`xhigh`）；
+  - 识别 `kind: "command"` 直达控制台与主控运维命令：`ui`（“打开实时控制台 / open web workbench”）、`setup`（“一键配置环境 / run setup”）、`pick`（“打开选择器 / pick”）、`context`（“查上下文体积 / context size”）、`slot`（“查槽位 / request slot”）、`handoff`（“做个交接 / handoff”）、`wrapup`（“交卷预检 / wrapup check”）、`board`（“打开任务看板 / task board”）。
 - 支持口语操作与按场景持久化指定 Harness/模型/深度（四层优先级：单次 `--model/--effort` > `scene set --for` 场景专属 > 成员默认 > 场景默认 `effort`）：
   ```bash
   # 查看口语触发菜单、默认顺位与生效模型/深度
@@ -100,8 +117,13 @@ loopctl.py task retro --repo . --json
 
 ---
 
-## 5. Stdio MCP Server、Loopback Hook 接收器、实时看板与通知
+## 5. Stdio MCP Server、Web Workbench（SSE 实时流）、Hooks 与通知
 
-- **MCP Server（`loopctl.py mcp --repo <dir>`）**：纯标准库 JSON-RPC 2.0（同时兼容 newline JSON 与 `Content-Length` 帧），暴露 10 个编排工具与 2 个只读资源（`harness-loop://latest`、`harness-loop://board`）。
-- **Loopback Hook 接收器 + 轻量 Web 看板（`loopctl.py serve --repo <dir> --port 8765`）**：仅绑定 `127.0.0.1`，高熵 Bearer Token 写 `0600` 文件，250ms 防抖落盘，浏览器访问 `http://127.0.0.1:8765/` 实时查看任务板、三态熔断器、Worktree、Checkpoint 与 Hook 活动流。
-- **Hook 配置片段与主动通知**：`loopctl.py hooks snippet --repo .` 生成带 `curl --max-time 1.5` 死端点防挂起保护的 Claude/Codex 配置；`loopctl.py notify` 及 `watch --notify` 支持 macOS 通知与飞书/通用 Webhook（3s 超时失败静默降级）。
+- **MCP Server（`harness-loop mcp --repo <dir>`）**：纯标准库 JSON-RPC 2.0（同时兼容 newline JSON 与 `Content-Length` 帧），暴露 **15 个编排工具**（含 `hl_status`、`hl_harness_scan`、`hl_cast`、`hl_worktree`、`hl_checkpoint`、`hl_handoff`、`hl_task_board`、`hl_evaluate_exit`、`hl_consult`、`hl_delegate`、`hl_context_size`、`hl_slot`、`hl_git_guard`、`hl_wrapup_check`、`hl_scene`）与 2 个只读资源（`harness-loop://latest`、`harness-loop://board`）。
+- **交互式 Web Workbench（`harness-loop ui --repo <dir>` / `serve`）**：仅绑定 `127.0.0.1`（校验 `Host`/`Origin`，写接口采用 `X-HL-Token` / `Bearer` 双模鉴权），通过 `GET /api/events` SSE 实时推送任务日志流（含 `stdout_jsonl`、`claude_bg` JSONL、`cast` 日志与 `DIALOGUE.md`）、Hook 事件、看板与主控状态。涵盖 5 大交互面板：
+  1. **Threads & Cast**：发派 `cast`/`delegate`（含扩展成员异步 `202` 流式运行）、续聊回复、取消作业与跨端切换（`handoff` / `failover`）；
+  2. **Diff & Review**：查看工作区（含未跟踪文件）、Worktree 或 Checkpoint 区间 Diff，点击 `file:line` 挂审查 finding 并一键生成/派发返工；
+  3. **Task DAG & Decisions**：管理 `backlog → done` 列、`depends_on` / `BLOCKING` 门禁、待人类决策与 `retro` 经验沉淀；
+  4. **Worktrees & Checkpoints**：Worktree Arena 跑分对比/合并/清理与隐藏 Ref Checkpoint 保存/Diff/回滚；
+  5. **Coordinator & Harnesses**：上下文扫描（250k/400k）、互斥槽位、交卷预检（`wrapup`）、6 规则退出评估、Harness 扫描/探针/冷却重置、Hook 片段与实时通知配置/测试。
+- **Live Hook 发射与主动通知**：`harness-loop hooks emit --harness <h> --event <e>` 支持读取 Claude stdin JSON 与 Codex `notify` 参数，未运行 Server 时 `<50ms` 静默退出 0；`hooks snippet --repo .` 生成防挂起片段；`notify` 及 `watch --notify` 支持 macOS 与飞书/通用 Webhook 通知。

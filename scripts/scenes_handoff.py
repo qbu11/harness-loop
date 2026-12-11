@@ -12,9 +12,11 @@ import datetime
 import json
 import os
 import re
+import subprocess
+import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import harness_registry as hr
 import workspace_ops as wops
@@ -391,9 +393,114 @@ def render_spoken_guide(reg: dict[str, Any], me: Optional[str] = None) -> dict[s
     return {"ok": True, "me": host, "user_scenes_dir": str(hr.config_path().parent / "scenes"), "builtin_scenes_dir": str(BUILTIN_SCENES_DIR), "scenes": items, "guide_text": "\n".join(lines)}
 
 
+_HARNESS_TARGET_ALIASES: tuple[tuple[str, str], ...] = (
+    (r"(?<![a-z0-9_])(?:codex|gpt(?:-[0-9]+(?:\.[0-9]+)*(?:-[a-z0-9]+)*)?)(?![a-z0-9_])", "codex"),
+    (r"(?<![a-z0-9_])claude(?:\s*code)?(?![a-z0-9_])", "claude"),
+    (r"(?<![a-z0-9_])(?:agy|antigravity)(?![a-z0-9_])", "agy"),
+    (r"(?<![a-z0-9_])gemini(?:\s*cli)?(?![a-z0-9_])", "gemini"),
+    (r"(?<![a-z0-9_])opencode(?![a-z0-9_])", "opencode"),
+    (r"(?<![a-z0-9_])grok(?:\s*build)?(?![a-z0-9_])", "grok"),
+    (r"(?<![a-z0-9_])hermes(?![a-z0-9_])", "hermes"),
+    (r"(?<![a-z0-9_])openclaw(?![a-z0-9_])", "openclaw"),
+    (r"(?<![a-z0-9_])pi-acp(?![a-z0-9_])", "pi"),
+    (r"(?<![a-z0-9_])(?:dsh|deepseek)(?![a-z0-9_])", "dsh"),
+    (r"(?<![a-z0-9_])zcode(?![a-z0-9_])|智谱", "zcode"),
+    (r"(?<![a-z0-9_])(?:codebuddy|cbc)(?![a-z0-9_])", "codebuddy"),
+    (r"(?<![a-z0-9_])qwen(?![a-z0-9_])|通义千问|千问", "qwen"),
+    (r"(?<![a-z0-9_])kimi(?![a-z0-9_])", "kimi"),
+    (r"(?<![a-z0-9_])(?:minimax|mcode)(?![a-z0-9_])", "minimax"),
+)
+
+_EFFORT_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("xhigh", r"(?<![a-z0-9_])(?:xhigh|extra[- ]?high)(?![a-z0-9_])|最高深度|超高深度|极高深度"),
+    ("high", r"(?<![a-z0-9_])high(?![a-z0-9_])|高深度"),
+    ("medium", r"(?<![a-z0-9_])medium(?![a-z0-9_])|中(?:等)?深度"),
+    ("low", r"(?<![a-z0-9_])low(?![a-z0-9_])|低深度"),
+)
+
+_COMMAND_PATTERNS: tuple[tuple[str, str], ...] = (
+    (
+        "ui",
+        r"(?:打开|启动|开启|进入|查看)(?:一下)?(?:实时)?(?:web\s*)?(?:控制台|工作台|workbench|ui)"
+        r"|(?<![a-z0-9_])(?:open|launch|start|show)\s+(?:the\s+)?(?:web\s+)?(?:ui|workbench|dashboard|console)(?![a-z0-9_])"
+        r"|web\s*workbench|实时控制台",
+    ),
+    (
+        "setup",
+        r"(?:一键)?(?:安装|配置|初始化|挂载)(?:一下)?(?:环境|向导|mcp|hooks?|harness-loop)"
+        r"|(?:运行|跑一下)\s*setup"
+        r"|(?<![a-z0-9_])(?:run\s+)?(?:setup|onboard(?:ing)?)(?![a-z0-9_])",
+    ),
+    (
+        "pick",
+        r"交互(?:式)?选择|(?:打开|运行)?选择器|挑一下(?:会话|任务|成员)"
+        r"|(?<![a-z0-9_])(?:interactive\s+)?(?:picker|pick)(?![a-z0-9_])",
+    ),
+    (
+        "context",
+        r"(?:查|看|扫描|检查|测)(?:一下)?(?:上下文|context)(?:大小|体积|占用|长度)?"
+        r"|上下文(?:是不是快满了|超了|多大|阈值|扫描|监测)"
+        r"|(?<![a-z0-9_])context\s*(?:size|usage|threshold|scan|check)(?![a-z0-9_])",
+    ),
+    (
+        "slot",
+        r"(?:查|看|申请|占|抢|释放|归还)(?:一下)?(?:重资源)?(?:槽位|互斥锁|slot)|并发槽位|槽位状态"
+        r"|(?<![a-z0-9_])(?:slot\s+(?:status|request|release)|request\s+slot|release\s+slot|slots?)(?![a-z0-9_])",
+    ),
+    (
+        "handoff",
+        r"(?:做个|生成|发起)?(?:交接|换班)|主控换班|把(?:当前)?(?:进度|上下文|工作)(?:交接|转交)(?:给)?"
+        r"|(?<![a-z0-9_])(?:handoff|handover|hand\s*off)(?![a-z0-9_])",
+    ),
+    (
+        "wrapup",
+        r"交卷(?:前)?(?:预检|检查)|(?:收尾|结项|合入前)(?:预检|检查)|(?:运行|跑一下)\s*wrapup"
+        r"|(?<![a-z0-9_])wrap[- ]?up(?:\s+check)?(?![a-z0-9_])",
+    ),
+    (
+        "board",
+        r"(?:看|查|打开|更新)(?:一下)?(?:任务)?(?:看板|task\s*board|问题单|待决策)|待决策事项|阻塞项|任务板"
+        r"|(?<![a-z0-9_])(?:task\s+board|dag\s+board|board\s+status|open\s+findings|pending\s+decisions)(?![a-z0-9_])",
+    ),
+)
+
+
+def _extract_spoken_targets(q: str) -> list[str]:
+    hits: list[tuple[int, str]] = []
+    for pat, canonical in _HARNESS_TARGET_ALIASES:
+        for m in re.finditer(pat, q, re.I):
+            hits.append((m.start(), canonical))
+    if hr.config_path().exists():
+        try:
+            reg = hr.load_registry(auto_scan=False)
+            known_ids = {canon for _, canon in _HARNESS_TARGET_ALIASES}
+            for member_name in reg.get("members") or {}:
+                if member_name not in known_ids and len(member_name) >= 2:
+                    pat = rf"(?<![a-z0-9_]){re.escape(member_name)}(?![a-z0-9_])"
+                    for m in re.finditer(pat, q, re.I):
+                        hits.append((m.start(), member_name))
+        except hr.RegistryError:
+            pass
+    hits.sort(key=lambda item: item[0])
+    targets: list[str] = []
+    for _, canonical in hits:
+        if canonical not in targets:
+            targets.append(canonical)
+    return targets
+
+
+def _extract_spoken_effort(q: str) -> str:
+    for level, pat in _EFFORT_PATTERNS:
+        if re.search(pat, q, re.I):
+            return level
+    return ""
+
+
 def match_spoken_scene(text: str) -> dict[str, Any]:
-    """Match natural Chinese/English spoken intent to a scene id (including custom scenes)."""
+    """Match natural Chinese/English spoken intent to a scene id or workbench command."""
     q = (text or "").strip().lower()
+    targets = _extract_spoken_targets(q)
+    effort = _extract_spoken_effort(q)
     rules: list[tuple[str, str]] = [
         ("review", r"审(?:一下|查|核|阅).*(?:改动|代码|diff|pr|变更)|code\s*review|审改动|对抗审"),
         ("plan", r"独立出(?:一份|一版)?(?:方案)?|各出(?:一份|一版)(?:方案)?|另出一版方案|盲出方案"),
@@ -403,12 +510,51 @@ def match_spoken_scene(text: str) -> dict[str, Any]:
     ]
     for sid, pat in rules:
         if re.search(pat, q, re.I):
-            return {"ok": True, "matched": True, "scene": sid, "reason": f"matched builtin spoken pattern for {sid}"}
+            return {
+                "ok": True,
+                "matched": True,
+                "kind": "scene",
+                "scene": sid,
+                "command": "",
+                "targets": targets,
+                "effort": effort,
+                "reason": f"matched builtin spoken pattern for {sid}",
+            }
+    for cmd_id, pat in _COMMAND_PATTERNS:
+        if re.search(pat, q, re.I):
+            return {
+                "ok": True,
+                "matched": True,
+                "kind": "command",
+                "scene": "",
+                "command": cmd_id,
+                "targets": targets,
+                "effort": effort,
+                "reason": f"matched spoken command pattern for {cmd_id}",
+            }
     # Fallback: match custom scene names or `say` phrases
     for sc in list_scenes():
         if sc["id"] in q or (sc["name"] and sc["name"].lower() in q):
-            return {"ok": True, "matched": True, "scene": sc["id"], "reason": f"matched scene name {sc['name']}"}
-    return {"ok": True, "matched": False, "scene": "ask", "reason": "no strict pattern matched; defaulting to ask"}
+            return {
+                "ok": True,
+                "matched": True,
+                "kind": "scene",
+                "scene": sc["id"],
+                "command": "",
+                "targets": targets,
+                "effort": effort,
+                "reason": f"matched scene name {sc['name']}",
+            }
+    return {
+        "ok": True,
+        "matched": False,
+        "kind": "scene",
+        "scene": "ask",
+        "command": "",
+        "targets": targets,
+        "effort": effort,
+        "reason": "no strict pattern matched; defaulting to ask",
+    }
 
 
 def run_cast(
@@ -426,6 +572,10 @@ def run_cast(
     force: bool = False,
     timeout_minutes: float = hr.DEFAULT_TIMEOUT_MINUTES,
     learnings_block: str = "",
+    log_dir: Optional[Path] = None,
+    log_paths: Optional[dict[str, Path]] = None,
+    on_process: Optional[Callable[[str, subprocess.Popen[Any]], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
     """Execute a declarative scene on one or more members with dirty guard, diff auto-attach,
     cooldown enforcement, max-round guard, and post-run read-only tamper verification."""
@@ -525,6 +675,12 @@ def run_cast(
 
         def _invoke_one(member_name: str) -> dict[str, Any]:
             t0 = time.monotonic()
+            member_log_path: Optional[Path] = None
+            if log_paths and member_name in log_paths:
+                member_log_path = Path(log_paths[member_name])
+            elif log_dir is not None:
+                member_log_path = Path(log_dir) / f"{member_name}.log"
+            proc_cb = (lambda p, m=member_name: on_process(m, p)) if on_process is not None else None
             try:
                 eff_model, eff_effort, firm_eff = resolve_scene_member_params(
                     reg, scene, member_name, once_model=model, once_effort=effort
@@ -541,21 +697,28 @@ def run_cast(
                     firm_effort=firm_eff,
                     resume=resume_sid or None,
                     timeout_minutes=timeout_minutes,
+                    log_path=member_log_path,
+                    on_process=proc_cb,
+                    cancel_event=cancel_event,
                 )
             except hr.RegistryError as err:
-                if err.code == 2:
+                cancelled = bool(cancel_event is not None and cancel_event.is_set())
+                if err.code == 2 and not cancelled:
                     hr.note_member_failure(member_name, str(err))
-                return {
+                entry: dict[str, Any] = {
                     "ok": False,
                     "member": member_name,
                     "error": str(err),
                     "exit_code": err.code,
                     "duration_sec": round(time.monotonic() - t0, 2),
                 }
+                if cancelled:
+                    entry["cancelled"] = True
+                return entry
             sid = str(got.get("session") or "")
             skey = f"{member_name}:{sid}" if sid else ""
             hr.note_member_success(member_name, skey, next_round)
-            return {
+            entry = {
                 "ok": True,
                 "member": member_name,
                 "kind": got.get("kind", ""),
@@ -568,6 +731,9 @@ def run_cast(
                 "log_path": got.get("log_path", ""),
                 "duration_sec": round(time.monotonic() - t0, 2),
             }
+            if cancel_event is not None and cancel_event.is_set():
+                entry["cancelled"] = True
+            return entry
 
         if len(targets) == 1:
             results = [_invoke_one(targets[0])]

@@ -683,7 +683,11 @@ def _run_subprocess(
     stdin_data: Optional[str],
     stderr: TextIO,
     timeout: float,
+    on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> tuple[int, str]:
+    if cancel_event is not None and cancel_event.is_set():
+        raise RegistryError("Cancelled by user", 2)
     launch = _normalize_launch_cmd(args)
     try:
         proc = subprocess.Popen(
@@ -703,11 +707,75 @@ def _run_subprocess(
             raise RegistryError("Prompt exceeds OS command-line length limit", 1)
         raise
     try:
-        stdout, _ = proc.communicate(stdin_data, timeout=timeout)
-        return proc.returncode, stdout or ""
+        if on_process is not None:
+            on_process(proc)
+        if cancel_event is None:
+            stdout, _ = proc.communicate(stdin_data, timeout=timeout)
+            return proc.returncode, stdout or ""
+
+        stdout_chunks: list[str] = []
+
+        def _read_stdout() -> None:
+            assert proc.stdout is not None
+            try:
+                while True:
+                    chunk = proc.stdout.read(4096)
+                    if not chunk:
+                        break
+                    stdout_chunks.append(chunk)
+            except (OSError, ValueError):
+                pass
+
+        reader = threading.Thread(target=_read_stdout, daemon=True)
+        reader.start()
+
+        writer: Optional[threading.Thread] = None
+        if stdin_data is not None:
+            def _write_stdin() -> None:
+                assert proc.stdin is not None
+                try:
+                    if stdin_data:
+                        proc.stdin.write(stdin_data)
+                    proc.stdin.flush()
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except (OSError, ValueError):
+                        pass
+
+            writer = threading.Thread(target=_write_stdin, daemon=True)
+            writer.start()
+
+        deadline_at = time.monotonic() + max(0.0, timeout)
+        while True:
+            if cancel_event.is_set():
+                _terminate_process(proc)
+                raise RegistryError("Cancelled by user", 2)
+            remaining = deadline_at - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(launch, timeout)
+            try:
+                proc.wait(timeout=min(0.2, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+
+        if writer is not None:
+            writer.join(timeout=1.0)
+        reader.join(timeout=2.0)
+        return proc.returncode, "".join(stdout_chunks)
     except BaseException:
         _terminate_process(proc)
         raise
+    finally:
+        for pipe in (proc.stdin, proc.stdout):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except (OSError, ValueError):
+                    pass
 
 
 def _format_acp_error(error: Any) -> str:
@@ -741,6 +809,9 @@ def call_codex(
     resume: Optional[str],
     log: TextIO,
     deadline: float,
+    *,
+    on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
     sandbox = "workspace-write" if write else "read-only"
     fd, out = tempfile.mkstemp(prefix="hl-codex-answer.", suffix=".md")
@@ -748,6 +819,8 @@ def call_codex(
     env, env_warnings = build_member_env(member)
     for w in env_warnings:
         log.write(f"[warn] {w}\n")
+    if env_warnings:
+        log.flush()
     try:
         args = (
             list(member["cmd"])
@@ -768,6 +841,8 @@ def call_codex(
             stdin_data=prompt or "",
             stderr=log,
             timeout=max(1.0, deadline - time.time()),
+            on_process=on_process,
+            cancel_event=cancel_event,
         )
         header = _strip_ansi(_log_slice(log, start, 65536))
         file_answer = Path(out).read_text(encoding="utf-8", errors="replace") if os.path.exists(out) else ""
@@ -800,10 +875,15 @@ def call_claude(
     resume: Optional[str],
     log: TextIO,
     deadline: float,
+    *,
+    on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
     env, env_warnings = build_member_env(member)
     for w in env_warnings:
         log.write(f"[warn] {w}\n")
+    if env_warnings:
+        log.flush()
     args = list(member["cmd"]) + ["-p", "--output-format", "json"]
     if model:
         args += ["--model", model]
@@ -826,6 +906,8 @@ def call_claude(
         stdin_data=prompt or "",
         stderr=log,
         timeout=max(1.0, deadline - time.time()),
+        on_process=on_process,
+        cancel_event=cancel_event,
     )
     data = _extract_json_object(stdout)
     if not data:
@@ -856,10 +938,15 @@ def call_agy(
     resume: Optional[str],
     log: TextIO,
     deadline: float,
+    *,
+    on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
     env, env_warnings = build_member_env(member)
     for w in env_warnings:
         log.write(f"[warn] {w}\n")
+    if env_warnings:
+        log.flush()
     cli_prompt, temp_prompt = _prepare_cli_prompt(prompt or "", member["cmd"])
     try:
         remaining_sec = max(60, int(deadline - time.time()))
@@ -888,6 +975,8 @@ def call_agy(
             stdin_data=None,
             stderr=log,
             timeout=remaining_sec + 60.0,
+            on_process=on_process,
+            cancel_event=cancel_event,
         )
     finally:
         if temp_prompt and os.path.exists(temp_prompt):
@@ -921,10 +1010,17 @@ def call_zcode(
     resume: Optional[str],
     log: TextIO,
     deadline: float,
+    *,
+    on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
     if model:
         raise RegistryError("ZCode selects models in its own settings; --model override is not supported", 1)
     env, env_warnings = build_member_env(member)
+    for w in env_warnings:
+        log.write(f"[warn] {w}\n")
+    if env_warnings:
+        log.flush()
     builtin = os.path.join(
         os.path.dirname(os.path.realpath(member["cmd"][0])),
         "..",
@@ -945,6 +1041,8 @@ def call_zcode(
             stdin_data=None,
             stderr=log,
             timeout=max(1.0, deadline - time.time()),
+            on_process=on_process,
+            cancel_event=cancel_event,
         )
     finally:
         if temp_prompt and os.path.exists(temp_prompt):
@@ -973,10 +1071,17 @@ def call_openclaw(
     resume: Optional[str],
     log: TextIO,
     deadline: float,
+    *,
+    on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
     if resume:
         raise RegistryError("OpenClaw headless mode does not support --resume; start a new run with summary", 1)
     env, env_warnings = build_member_env(member)
+    for w in env_warnings:
+        log.write(f"[warn] {w}\n")
+    if env_warnings:
+        log.flush()
     args = list(member["cmd"]) + ["agent", "exec", "--message-file", "-", "--cwd", folder, "--json"]
     if model:
         args += ["--model", model]
@@ -990,6 +1095,8 @@ def call_openclaw(
         stdin_data=prompt or "",
         stderr=log,
         timeout=max(1.0, deadline - time.time()),
+        on_process=on_process,
+        cancel_event=cancel_event,
     )
     data = _extract_json_object(stdout)
     final_ans = str(data.get("final") or "").strip()
@@ -1023,11 +1130,18 @@ def call_acp(
     resume: Optional[str],
     log: TextIO,
     deadline: float,
+    *,
+    on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
     """Zero-dependency JSON-RPC 2.0 Agent Client Protocol (ACP) client over stdio."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise RegistryError("Cancelled by user", 2)
     env, env_warnings = build_member_env(member)
     for w in env_warnings:
         log.write(f"[warn] {w}\n")
+    if env_warnings:
+        log.flush()
     start = log.tell()
     proc = subprocess.Popen(
         _normalize_launch_cmd(list(member["cmd"])),
@@ -1050,8 +1164,14 @@ def call_acp(
             inbox.put(line)
         inbox.put(None)
 
-    threading.Thread(target=pump, daemon=True).start()
-    state: dict[str, Any] = {"id": 0, "parts": [""], "mute": False, "problems": []}
+    state: dict[str, Any] = {"id": 0, "parts": [""], "mute": False, "problems": [], "at_line_start": True}
+
+    def write_log_line(line: str) -> None:
+        if not state["at_line_start"]:
+            log.write("\n")
+        log.write(line if line.endswith("\n") else line + "\n")
+        log.flush()
+        state["at_line_start"] = True
 
     def exited_error() -> RegistryError:
         tail = _log_tail(log, start)
@@ -1074,18 +1194,21 @@ def call_acp(
             update = params.get("update") or {}
             kind = update.get("sessionUpdate")
             if kind == "agent_message_chunk" and (update.get("content") or {}).get("type") == "text":
-                state["parts"][-1] += str(update["content"].get("text") or "")
+                chunk_text = str(update["content"].get("text") or "")
+                state["parts"][-1] += chunk_text
+                if chunk_text:
+                    log.write(chunk_text)
+                    log.flush()
+                    state["at_line_start"] = chunk_text.endswith("\n")
             elif kind == "tool_call":
-                log.write(f"[acp:tool] {update.get('kind', '')} {update.get('title', '')}\n")
-                log.flush()
+                write_log_line(f"[acp:tool] {update.get('kind', '')} {update.get('title', '')}")
                 state["parts"].append("")
         elif method == "session/request_permission":
             asked = params.get("toolCall") or {}
             opts = params.get("options") or []
             denied_reason = _acp_permission_is_denied(asked, write=write, exec_allowed=exec_allowed)
             if denied_reason:
-                log.write(f"[acp:deny] {denied_reason}\n")
-                log.flush()
+                write_log_line(f"[acp:deny] {denied_reason}")
                 state["problems"].append(denied_reason)
                 reject_opt = next(
                     (o for k in ("reject_once", "reject_always", "deny") for o in opts if o.get("kind") == k),
@@ -1102,8 +1225,7 @@ def call_acp(
                     (o for k in ("allow_once", "allow_always") for o in opts if o.get("kind") == k),
                     None,
                 )
-                log.write(f"[acp:allow] {asked.get('kind', '')} {asked.get('title', '')}\n")
-                log.flush()
+                write_log_line(f"[acp:allow] {asked.get('kind', '')} {asked.get('title', '')}")
                 outcome = (
                     {"outcome": "selected", "optionId": allow_opt["optionId"]}
                     if allow_opt
@@ -1118,10 +1240,12 @@ def call_acp(
         req_id = state["id"]
         send({"id": req_id, "method": method, "params": params})
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RegistryError("Cancelled by user", 2)
             if time.time() > deadline:
                 raise RegistryError("ACP request timed out", 2)
             try:
-                line = inbox.get(timeout=2.0)
+                line = inbox.get(timeout=0.25)
             except queue.Empty:
                 continue
             if line is None:
@@ -1154,6 +1278,9 @@ def call_acp(
         return flat
 
     try:
+        if on_process is not None:
+            on_process(proc)
+        threading.Thread(target=pump, daemon=True).start()
         hello = request(
             "initialize",
             {
@@ -1194,7 +1321,7 @@ def call_acp(
             return None, [{"value": v} for v in legacy[what][2] if v]
 
         info = {what: [c.get("value") for c in offered(what)[1] if c.get("value")] for what in keys}
-        log.write(f"[acp:info] {json.dumps(info, ensure_ascii=False)}\n")
+        write_log_line(f"[acp:info] {json.dumps(info, ensure_ascii=False)}")
 
         def pick(what: str, value: str) -> None:
             option, have = offered(what)
@@ -1221,9 +1348,13 @@ def call_acp(
             if member.get("firm") or effort in info["effort"]:
                 pick("effort", effort)
             else:
-                log.write(f"[acp:effort] '{effort}' not advertised; keeping agent default\n")
+                write_log_line(f"[acp:effort] '{effort}' not advertised; keeping agent default")
 
         finished = request("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]})
+        if not state["at_line_start"]:
+            log.write("\n")
+            log.flush()
+            state["at_line_start"] = True
         stop_reason = finished.get("stopReason")
         if stop_reason not in (None, "end_turn"):
             state["problems"].append(f"ACP stopReason={stop_reason}")
@@ -1272,6 +1403,9 @@ def call_registered_member(
     resume: Optional[str] = None,
     timeout_minutes: float = DEFAULT_TIMEOUT_MINUTES,
     log: Optional[TextIO] = None,
+    log_path: Optional[Path] = None,
+    on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
     if name not in reg.get("members", {}):
         raise RegistryError(f"Unknown member {name!r}; run `harness scan` or `harness add`", 1)
@@ -1289,17 +1423,25 @@ def call_registered_member(
     log_handle: TextIO
     log_path_str = ""
     if own_log:
-        tmp = tempfile.NamedTemporaryFile(
-            mode="w+", prefix=f"hl-member-{name}-", suffix=".log", delete=False, encoding="utf-8"
-        )
-        log_handle = tmp
-        log_path_str = tmp.name
+        if log_path is not None:
+            target_log = Path(log_path)
+            target_log.parent.mkdir(parents=True, exist_ok=True)
+            log_handle = open(target_log, mode="w+", encoding="utf-8", buffering=1)
+            log_path_str = str(target_log)
+        else:
+            tmp = tempfile.NamedTemporaryFile(
+                mode="w+", prefix=f"hl-member-{name}-", suffix=".log", delete=False, encoding="utf-8", buffering=1
+            )
+            log_handle = tmp
+            log_path_str = tmp.name
     else:
         assert log is not None
         log_handle = log
         log_path_str = str(getattr(log, "name", ""))
 
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RegistryError("Cancelled by user", 2)
         caller = CALLERS[member["kind"]]
         res = caller(
             member,
@@ -1312,6 +1454,8 @@ def call_registered_member(
             resume,
             log_handle,
             deadline,
+            on_process=on_process,
+            cancel_event=cancel_event,
         )
         res["log_path"] = log_path_str
         res["member"] = name
@@ -1323,6 +1467,10 @@ def call_registered_member(
         raise RegistryError(f"Executable not found for {name}: {resolved_bin}", 1)
     finally:
         if own_log:
+            try:
+                log_handle.flush()
+            except OSError:
+                pass
             try:
                 log_handle.close()
             except OSError:

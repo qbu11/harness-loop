@@ -11,17 +11,23 @@ import json
 import os
 import re
 import secrets
+import signal
+import subprocess
 import sys
+import threading
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+import cli_picker as picker_mod
 import exit_policy as ep_mod
 import coordinator_ops as cop_mod
 import harness_registry as hr_mod
 import live_server as live_mod
 import mcp_server as mcp_mod
 import scenes_handoff as sh_mod
+import setup_wizard as setup_mod
 import workflow_board as wb_mod
 import workspace_ops as wops_mod
 
@@ -1044,8 +1050,8 @@ def register_v2_subcommands(
 
     p_srv.set_defaults(func=_cmd_serve)
 
-    # 9. `hooks` subcommand (Generate dead-endpoint-safe hook snippets)
-    p_hk = sub.add_parser("hooks", help="Generate Claude/Codex/shell hook snippets for the local LiveServer")
+    # 9. `hooks` subcommand (Generate dead-endpoint-safe hook snippets & emit live hook events)
+    p_hk = sub.add_parser("hooks", help="Generate Claude/Codex/shell hook snippets or emit live hook events")
     hk_sub = p_hk.add_subparsers(dest="hooks_cmd", required=True)
     p_hks = hk_sub.add_parser("snippet", help="Print curl --max-time 1.5 hook snippets")
     p_hks.add_argument("--repo", default=".")
@@ -1057,16 +1063,28 @@ def register_v2_subcommands(
     def _cmd_hooks_snippet(a: argparse.Namespace) -> int:
         url = a.url
         tok = a.token
+        repo = Path(a.repo).expanduser().resolve()
         if not (url and tok):
+            candidates: list[Path] = []
             try:
-                rd = resolve_run_dir(Path(a.repo).resolve(), a.run_id)
-                meta_file = rd / live_mod.LIVE_SERVER_FILE
-                if meta_file.exists():
-                    meta = json.loads(meta_file.read_text(encoding="utf-8"))
-                    url = url or str(meta.get("hook_url") or "")
-                    tok = tok or str(meta.get("token") or "")
+                rd = resolve_run_dir(repo, a.run_id)
+                candidates.append(rd / live_mod.LIVE_SERVER_FILE)
             except Exception:
                 pass
+            if not a.run_id:
+                candidates.append(repo / ".agent-loop" / "live" / live_mod.LIVE_SERVER_FILE)
+            for meta_file in candidates:
+                if not meta_file.is_file():
+                    continue
+                try:
+                    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if isinstance(meta, dict):
+                        url = url or str(meta.get("hook_url") or "")
+                        tok = tok or str(meta.get("token") or "")
+                    if url and tok:
+                        break
+                except Exception:
+                    continue
         url = url or "http://127.0.0.1:8765/api/hooks/event"
         tok = tok or "<LIVE_SERVER_TOKEN>"
         res = live_mod.generate_hook_snippets(url, tok)
@@ -1074,6 +1092,37 @@ def register_v2_subcommands(
         return 0
 
     p_hks.set_defaults(func=_cmd_hooks_snippet)
+
+    p_hke = hk_sub.add_parser(
+        "emit",
+        help="Emit live telemetry hook event to active LiveServer (degrades fast when absent)",
+    )
+    p_hke.add_argument("--repo", default=".")
+    p_hke.add_argument("--harness", default="unknown")
+    p_hke.add_argument("--event", default="")
+    p_hke.add_argument("--status", default="")
+    p_hke.add_argument("--session-id", default="")
+    p_hke.add_argument("--job-id", default="")
+    p_hke.add_argument("--tool-name", default="")
+    p_hke.add_argument("payload_args", nargs="*", help="Optional trailing JSON payload (e.g. Codex notify)")
+    p_hke.add_argument("--json", action="store_true")
+
+    def _cmd_hooks_emit(a: argparse.Namespace) -> int:
+        res = setup_mod.emit_live_hook(
+            repo=a.repo,
+            harness=a.harness,
+            event=a.event,
+            status=a.status,
+            session_id=a.session_id,
+            job_id=a.job_id,
+            tool_name=a.tool_name,
+            payload_args=a.payload_args,
+        )
+        if a.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    p_hke.set_defaults(func=_cmd_hooks_emit)
 
     # 10. `notify` subcommand
     p_nt = sub.add_parser("notify", help="Send macOS or Webhook/Lark notification (bounded timeout, non-fatal)")
@@ -1358,3 +1407,197 @@ def register_v2_subcommands(
     p_scmatch.set_defaults(
         func=lambda a: (_print_out(sh_mod.match_spoken_scene(a.text), bool(a.json)) or 0)
     )
+
+    # 17. `ui` / `workbench` subcommand (Interactive Live Web Workbench)
+    p_ui = sub.add_parser(
+        "ui",
+        aliases=["workbench"],
+        help="Start interactive Live Web Workbench (127.0.0.1 with ephemeral port fallback)",
+    )
+    p_ui.add_argument("--repo", default=".")
+    p_ui.add_argument("--run-id", default=None)
+    p_ui.add_argument("--port", type=int, default=8765)
+    p_ui.add_argument("--strict-port", action="store_true")
+    p_ui.add_argument("--token", default="")
+    ui_open_grp = p_ui.add_mutually_exclusive_group()
+    ui_open_grp.add_argument("--open", dest="open_browser", action="store_true", default=None)
+    ui_open_grp.add_argument("--no-open", dest="open_browser", action="store_false")
+    p_ui.add_argument("--auto-init", action="store_true", help="Initialize a new run if repo has no active run")
+    p_ui.add_argument("--json", action="store_true")
+
+    def _cmd_ui(a: argparse.Namespace) -> int:
+        repo = Path(a.repo).expanduser().resolve()
+        rd: Optional[Path] = None
+        if a.run_id:
+            rd = resolve_run_dir(repo, a.run_id)
+        else:
+            try:
+                rd = resolve_run_dir(repo, None)
+            except FileNotFoundError:
+                rd = None
+            if rd is None and a.auto_init:
+                slug = re.sub(r"[^A-Za-z0-9._-]+", "-", repo.name or "loop").strip(".-") or "loop"
+                proc = subprocess.run(
+                    [sys.executable, "-B", str(mcp_mod.LOOPCTL_PATH), "init", "--repo", str(repo), "--slug", slug, "--json"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    raise RuntimeError(f"Auto-init failed: {(proc.stderr or proc.stdout).strip()}")
+                rd = resolve_run_dir(repo, None)
+
+        try:
+            srv = live_mod.LiveServer(repo, rd, port=a.port, token=a.token)
+        except OSError:
+            if a.strict_port or a.port == 0:
+                raise
+            srv = live_mod.LiveServer(repo, rd, port=0, token=a.token)
+
+        should_open = (
+            a.open_browser
+            if a.open_browser is not None
+            else (sys.stdout.isatty() and not os.environ.get("HARNESS_LOOP_NO_OPEN"))
+        )
+
+        stop_event = threading.Event()
+        prev_sigterm = None
+        if threading.current_thread() is threading.main_thread():
+            def _handle_sigterm(_signum: int, _frame: Any) -> None:
+                stop_event.set()
+                raise KeyboardInterrupt()
+
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+
+        bg_started = False
+        try:
+            bg_info = srv.start_background()
+            bg_started = True
+            has_active = bool(getattr(srv, "has_active_run", rd is not None))
+            meta_file = str(
+                bg_info.get("metadata_file")
+                or getattr(srv, "metadata_file", None)
+                or (srv.run_dir / live_mod.LIVE_SERVER_FILE)
+            )
+            info = {
+                "ok": True,
+                "dashboard_url": srv.base_url,
+                "hook_url": srv.hook_url,
+                "metadata_file": meta_file,
+                "has_active_run": has_active,
+                "port": srv.port,
+            }
+            print(json.dumps(info, ensure_ascii=False, indent=2), flush=True)
+            if should_open:
+                try:
+                    webbrowser.open(srv.base_url)
+                except Exception:
+                    pass
+            while not stop_event.wait(0.25):
+                pass
+        except (KeyboardInterrupt, SystemExit):
+            pass
+        finally:
+            if bg_started and getattr(srv, "_thread", None) is not None:
+                srv.stop()
+            else:
+                try:
+                    srv._httpd.server_close()
+                except OSError:
+                    pass
+                srv.store.flush()
+                for cand in (
+                    srv.run_dir / live_mod.LIVE_SERVER_FILE,
+                    repo / ".agent-loop" / "live" / live_mod.LIVE_SERVER_FILE,
+                ):
+                    if cand.exists():
+                        try:
+                            meta_obj = json.loads(cand.read_text(encoding="utf-8"))
+                            if isinstance(meta_obj, dict) and meta_obj.get("pid") == os.getpid():
+                                os.unlink(cand)
+                        except (OSError, ValueError):
+                            pass
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+        return 0
+
+    p_ui.set_defaults(func=_cmd_ui)
+
+    # 18. `setup` subcommand (Idempotent Host Onboarding Wizard)
+    p_setup = sub.add_parser(
+        "setup",
+        help="Run idempotent host onboarding wizard (symlinks, CLI bin, MCP, hooks, Codex notify)",
+    )
+    p_setup.add_argument("--dry-run", action="store_true")
+    p_setup.add_argument("--yes", "--non-interactive", dest="yes", action="store_true")
+    p_setup.add_argument("--skip-scan", action="store_true")
+    p_setup.add_argument("--no-mcp", action="store_true")
+    p_setup.add_argument("--no-hooks", action="store_true")
+    p_setup.add_argument("--no-symlinks", action="store_true")
+    p_setup.add_argument("--no-bin", action="store_true")
+    p_setup.add_argument("--force-codex-notify", action="store_true")
+    p_setup.add_argument("--init-agents", default="")
+    p_setup.add_argument("--json", action="store_true")
+
+    def _cmd_setup(a: argparse.Namespace) -> int:
+        res = setup_mod.run_setup(
+            dry_run=bool(a.dry_run),
+            yes=bool(a.yes),
+            skip_scan=bool(a.skip_scan),
+            no_mcp=bool(a.no_mcp),
+            no_hooks=bool(a.no_hooks),
+            no_symlinks=bool(a.no_symlinks),
+            no_bin=bool(a.no_bin),
+            force_codex_notify=bool(a.force_codex_notify),
+            init_agents=a.init_agents or None,
+        )
+        steps = res.get("steps") or {}
+        mode_tag = " (dry-run)" if res.get("dry_run") else ""
+        lines = [
+            f"=== harness-loop setup{mode_tag} ===",
+            f"Skill Root: {res.get('skill_root', '')}",
+        ]
+        for key, val in steps.items():
+            if key == "skill_symlinks" and isinstance(val, dict) and "status" not in val:
+                lines.append("  skill_symlinks:")
+                for lbl, info in val.items():
+                    lines.append(f"    - {lbl}: {info.get('status')} ({info.get('path', '')})")
+            elif isinstance(val, dict):
+                extra = ""
+                if "mcp_status" in val or "notify_status" in val:
+                    extra = f" [mcp={val.get('mcp_status')}, notify={val.get('notify_status')}]"
+                elif "members_count" in val:
+                    extra = f" [members={val.get('members_count')}]"
+                lines.append(f"  {key}: {val.get('status')}{extra} ({val.get('path', val.get('config_path', ''))})")
+        _print_out(res, bool(a.json), "\n".join(lines))
+        return 0 if res.get("ok") else 1
+
+    p_setup.set_defaults(func=_cmd_setup)
+
+    # 19. `pick` subcommand (Interactive Terminal Picker)
+    p_pick = sub.add_parser("pick", help="Interactive terminal picker (cast / resume / handoff / ui)")
+    p_pick.add_argument("--repo", default=".")
+    p_pick.add_argument("--run-id", default=None)
+    p_pick.add_argument("--action", choices=("", "cast", "resume", "handoff", "ui"), default="")
+    p_pick.add_argument("--task", default="")
+    p_pick.add_argument("--plain", action="store_true")
+    p_pick.add_argument("--dry-run", action="store_true")
+    p_pick.add_argument("--json", action="store_true")
+
+    def _cmd_pick(a: argparse.Namespace) -> int:
+        res = picker_mod.run_picker(
+            repo=a.repo,
+            run_id=a.run_id,
+            action=a.action,
+            task=a.task,
+            plain=bool(a.plain),
+            dry_run=bool(a.dry_run),
+            as_json=bool(a.json),
+        )
+        if a.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(res.get("message") or json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    p_pick.set_defaults(func=_cmd_pick)

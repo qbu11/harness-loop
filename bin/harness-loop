@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+
+SELF="$0"
+case "$SELF" in
+  */*) ;;
+  *)
+    RESOLVED_PATH="$(command -v -- "$SELF" 2>/dev/null || true)"
+    if [ -n "$RESOLVED_PATH" ]; then
+      SELF="$RESOLVED_PATH"
+    fi
+    ;;
+esac
+
+while [ -L "$SELF" ]; do
+  LINK_DIR="$(cd -P -- "$(dirname -- "$SELF")" && pwd -P)"
+  if command -v readlink >/dev/null 2>&1; then
+    TARGET="$(readlink -- "$SELF" 2>/dev/null || readlink "$SELF")"
+  else
+    TARGET="$(ls -ld -- "$SELF" | awk -F ' -> ' '{print $NF}')"
+  fi
+  case "$TARGET" in
+    /*) SELF="$TARGET" ;;
+    *) SELF="$LINK_DIR/$TARGET" ;;
+  esac
+done
+
+BIN_DIR="$(cd -P -- "$(dirname -- "$SELF")" && pwd -P)"
+SKILL_ROOT="$(cd -P -- "$BIN_DIR/.." && pwd -P)"
+
+exec python3 -B "$SKILL_ROOT/scripts/loopctl.py" "$@"

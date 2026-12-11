@@ -1,16 +1,26 @@
 ---
 name: harness-loop
-description: Orchestrates multi-harness AI coding workflows across Antigravity (agy), Claude Code, Codex (incl. GPT-6.3-Astra), and extensible CLI/ACP harnesses with tmux live dashboards, isolated git worktree waves, declarative scenes (plan/check/work/review/ask), zero-token monitoring, and bidirectional session traceability. Activate when planning doc packs, running parallel worktrees in tmux, consulting or delegating across harnesses, or on natural spoken requests like "让 GPT 审一下改动", "也让 Gemini 独立出一份方案", "让某某看看方案", "这块交给 Codex 做", "问问另一个模型", "以后审改动默认找 Codex", "自定义场景".
+description: Orchestrates multi-harness AI coding workflows across Antigravity (agy), Claude Code, Codex (incl. GPT-6.3-Astra), and 15+ CLI/ACP harnesses with an interactive Web Workbench (ui), guided MCP/hook setup, terminal picker, tmux dashboards, isolated git worktree Arena, hidden checkpoints, declarative scenes (plan/check/work/review/ask), Task DAG, and zero-token watch. Activate for cross-harness planning, parallel worktrees, code review, or spoken requests in Chinese/English like "打开实时控制台 / open web workbench", "一键配置环境 / run setup", "打开选择器 / pick", "让 GPT 审一下改动", "也让 Gemini 独立出一份方案", "这块交给 Codex 做", "查上下文体积", "申请槽位", "做个交接", "交卷预检", "打开任务看板".
 metadata:
-  short-description: Multi-harness tmux loop, worktree waves, and traceable audit
+  short-description: Multi-harness Web Workbench, tmux loop, worktree Arena, and NL routing
 ---
 
-# 多 Harness 动态闭环与 Tmux 并行编排工作流（`harness-loop`）
+# 多 Harness 动态闭环与实时控制台（`harness-loop`）
 
 本 Skill 用于协调多个 AI 编程 Harness 协同开发——内置 **Antigravity（`agy`）**、**Claude Code（`claude`）** 与 **Codex（`codex`，默认 `gpt-6.3-astra` `xhigh`）**，角色花名册、共享台账 `.agent-loop/` 与 `tmux` 编排均与具体 Harness 解耦，可平顺扩展更多 CLI/ACP Harness。
 
+## 0. 日常高频入口（安装后直接使用 `harness-loop`）
+
+运行 `./install.sh --setup`（或 `harness-loop setup --yes`）后，CLI 包装器会自动挂载至 `~/.local/bin/harness-loop`：
+
+| 入口命令 | 作用 | 常用参数 |
+|---|---|---|
+| `harness-loop ui`（别名 `workbench`） | **一键启动实时 Web Workbench**（`127.0.0.1`，端口冲突自动降级，未 `init` 仓库也可直接进场；SSE 实时流 + 行级 Diff 审查 + Task DAG + Worktree Arena + Checkpoints + Coordinator 运维） | `[--repo .] [--port 8765] [--strict-port] [--open\|--no-open] [--auto-init]` |
+| `harness-loop setup` | **引导式幂等挂载**（带 `.bak.<ts>` 备份：扫本机 Harness、挂软链与 CLI、注册 Claude/Codex/AGY MCP、配 Claude `git-guard` + live telemetry Hooks 与 Codex preamble `notify`） | `[--dry-run] [--yes] [--no-mcp] [--no-hooks] [--no-symlinks] [--no-bin] [--force-codex-notify] [--init-agents <repo>] [--json]` |
+| `harness-loop pick` | **纯标准库终端交互选择器**（支持方向键与 `--plain` 数字兜底，在 `cast` / `resume` / `handoff` / `ui` 间一步直达；`resume` 自动排除只读 `consult` 会话） | `[--repo .] [--action cast\|resume\|handoff\|ui] [--task "..."] [--plain] [--dry-run] [--json]` |
+
 > **两条核心保障**：
-> 1. **全程 Tmux 可视化**：派发与咨询会话默认自动运行在 `hl-<slug>` `tmux` 会话中（Window 0 为总览看板，每个工作流占独立命名窗），随时 `tmux attach` 或 `loopctl.py tmux tail` 查进度；
+> 1. **实时控制台 + Tmux 双视角**：写任务与咨询会话默认进 `hl-<slug>` `tmux` 窗，同时可通过 `harness-loop ui` 在浏览器实时查看日志流、Hook 活动与审改闭环；
 > 2. **全链路可追溯台账**：每次闭环都在目标仓库生成 Git 自动忽略的 `<repo>/.agent-loop/LATEST.md`，留存角色/赛道分配、提示词、交付实测、终审裁决与全端原生恢复命令。
 
 ---
@@ -44,12 +54,15 @@ metadata:
 
 ---
 
-## 3. `loopctl.py` 与 `audit_commits.py` 速查
+## 3. `harness-loop`（`loopctl.py`）与 `audit_commits.py` 速查
 
-脚本目录：`"$HOME/.agents/skills/harness-loop/scripts"`
+CLI 包装器：`~/.local/bin/harness-loop`（直连 `"$HOME/.agents/skills/harness-loop/scripts/loopctl.py"`）。
 
 | 命令 | 用途 | 核心参数 |
 |---|---|---|
+| `harness-loop ui` | **一键启动实时 Web Workbench（SSE 实时推流 + 5 大交互面板）** | `[--repo <d>] [--run-id id] [--port 8765] [--strict-port] [--open\|--no-open] [--auto-init] [--json]` |
+| `harness-loop setup` | **一键挂载 MCP / Claude Hooks / Codex Notify / 软链 / CLI** | `[--dry-run] [--yes] [--skip-scan] [--no-mcp] [--no-hooks] [--force-codex-notify] [--init-agents <d>] [--json]` |
+| `harness-loop pick` | **终端交互选择器（`cast` / `resume` / `handoff` / `ui`）** | `[--repo <d>] [--run-id id] [--action <act>] [--task txt] [--plain] [--dry-run] [--json]` |
 | `loopctl.py init` | 初始化闭环、花名册、赛道与退出策略 | `--repo <dir> --slug <slug> [--architect/--executor/--verifier] [--track k=h[:m]] [--max-rounds 2] [--max-wall-seconds 0] [--no-progress-limit 2] [--same-error-limit 2] [--max-infra-retries 4] [--require-contract] [--tmux-session s] --json` |
 | `loopctl.py set-roster` | 运行中动态改角色/赛道/模型 | `--repo <dir> [--executor ...] [--track k=h[:m]] --json` |
 | `loopctl.py delegate` | **派发写任务（默认进 tmux 窗，支持注册表扩展成员）** | `--repo <dir> --from <h> [--workdir <wt>] [--wave w] [--track t] [--label lbl] [--to h] [--with-learnings] (--prompt\|--prompt-file) [--provider p] [--fallback csv] [--model m] [--reasoning-effort low\|medium\|high\|xhigh] [--rework] [--force] [--tmux\|--no-tmux] --json` |
@@ -66,8 +79,8 @@ metadata:
 | `loopctl.py git-guard` | **Worker Git 策略硬守卫 & Claude PreToolUse Hook** | `check --branch b --cmd "..." \| hook \| snippet` |
 | `loopctl.py batch` | **幂等批次脚手架与 Worker 黑匣子交接页** | `init --repo <d> --boss b --workers a,b [--intent txt] --json` |
 | `loopctl.py wrapup` | **交卷预检（白名单越界/密钥扫描/槽位/Base 漂移）** | `--repo <d> [--workdir wt] [--base main] [--allow glob] --json` |
-| `loopctl.py mcp` | **零依赖 Stdio MCP Server（供外部 Agent 直连）** | `--repo <dir>` |
-| `loopctl.py serve` / `hooks` / `notify` | **Loopback Hook 接收器、实时 Web 看板与通知** | `serve --repo <d> [--port 8765] \| hooks snippet --repo <d> \| notify --title t --message m [--webhook url] [--macos]` |
+| `loopctl.py mcp` | **零依赖 Stdio MCP Server（暴露 15 个编排工具）** | `--repo <dir>` |
+| `loopctl.py hooks` / `serve` / `notify` | **Live Telemetry Hook 发射、Loopback 接收与通知** | `hooks emit --harness h --event e [--status s] [--repo .] \| hooks snippet --repo <d> \| serve --repo <d> [--port 8765] \| notify --title t --message m [--webhook url] [--macos]` |
 | `loopctl.py providers` | **查看 CC Switch 上游 / 设备用链 / 清理** | `list [--harness h] [--queue-only] \| show --repo <d> \| set-fallback --harness h --providers csv \| cleanup` |
 | `loopctl.py failover` | **手动/故障热切上游并两级断点恢复** | `--repo <d> (--job-id id \| --harness h) [--to-provider p] [--recovery-mode auto\|resume\|checkpoint] [--reason txt] --json` |
 | `loopctl.py watch` | **零 Token 守候单任务/整波（自动联动退出策略与通知）** | `--repo <dir> (--job-id id \| --wave w \| --jobs id1,id2 \| --all-active \| --harness h) [--auto-failover --fallback csv] [--auto-escalate] [--notify] [--stall-timeout 600] --json` |
@@ -84,22 +97,37 @@ metadata:
 
 ---
 
-## 3.5 口语驱动场景文件夹（`scenes/`，对标 `agent-cast`）
+## 3.5 口语驱动与双语路由（`agent-cast` 场景 + `coordinator-dispatch` 运维）
 
-内置场景存放在 Skill 根目录 `scenes/`（用户自定义或覆盖文件存放在 `~/.config/harness-loop/scenes/`，升级 Skill 永不覆盖）。收到用户日常口语直接映射执行，无需用户背命令：
+内置场景存放在 Skill 根目录 `scenes/`（用户自定义或覆盖文件存放在 `~/.config/harness-loop/scenes/`，升级 Skill 永不覆盖）。`harness-loop scene match --text "..." --json` 同时识别中英文口语，返回 `kind`（`scene` / `command`）、提取目标成员 `targets`（如 `codex`/`gpt`、`claude`、`agy`/`antigravity`、`gemini`、`opencode`、`qwen`、`kimi` 等）及深度 `effort`（`low`/`medium`/`high`/`xhigh`）：
 
-| 日常口语示例 | 对应场景 | 默认模式与自动护栏 | 实际执行命令 |
+### A. 声明式场景（`kind: "scene"` → `harness-loop cast`）
+
+| 中英文口语示例 | 对应场景 | 默认模式与自动护栏 | 实际执行命令 |
 |---|---|---|---|
-| “这个方案也让 Gemini 独立出一份” | `plan` | 只读盲出方案（不传己方草稿）+ 事后防篡改 | `loopctl.py cast plan --repo <r> --task ...` |
-| “让 GPT 看看我的方案有没有漏洞” | `check` | 只读、不跑项目代码、最多 2 轮复核 | `loopctl.py cast check --repo <r> --task ...` |
-| “这块独立模块交给 Codex 去做” | `work` | 可写、强制检查干净目录/worktree | `loopctl.py cast work --repo <r> --workdir <wt> --task ...` |
-| “让 GPT 审一下刚才的改动” | `review` | 只读、自动附带未提交改动及新建未跟踪文件 diff、最多 2 轮 | `loopctl.py cast review --repo <r> --task ...` |
-| “问问另一个模型怎么看” | `ask` | 快速只读第二视角咨询 | `loopctl.py cast ask --repo <r> --task ...` |
-| “看看现在默认都是怎么安排的” | — | 输出全部场景口语菜单、成员顺位与生效模型/深度 | `loopctl.py scene show` |
-| “以后审改动默认找 Codex，用 xhigh” | — | 持久化写入 `~/.config/harness-loop/registry.json`（单次“这次”则只传 `cast --to --model --effort`） | `loopctl.py scene set review --first codex --for codex --effort xhigh` |
-| “帮我加一个‘审文案’的专属场景” | — | 写入 `~/.config/harness-loop/scenes/copy-review.md` | `loopctl.py scene new copy-review --name 审文案 ...` |
+| “这个方案也让 Gemini 独立出一份” | `plan` | 只读盲出方案（不传己方草稿）+ 事后防篡改 | `harness-loop cast plan --repo <r> --to gemini --task ...` |
+| “让 GPT 看看我的方案有没有漏洞” | `check` | 只读、不跑项目代码、最多 2 轮复核 | `harness-loop cast check --repo <r> --to codex --task ...` |
+| “这块独立模块交给 Codex 去做” | `work` | 可写、强制检查干净目录/worktree | `harness-loop cast work --repo <r> --workdir <wt> --to codex --task ...` |
+| “让 GPT 用 xhigh 审一下刚才的改动” / `code review` | `review` | 只读、自动附带未提交改动及未跟踪文件 diff、最多 2 轮 | `harness-loop cast review --repo <r> --to codex --effort xhigh --task ...` |
+| “问问另一个模型怎么看” | `ask` | 快速只读第二视角咨询 | `harness-loop cast ask --repo <r> --task ...` |
+| “看看现在默认都是怎么安排的” | — | 输出全部场景口语菜单、成员顺位与生效模型/深度 | `harness-loop scene show` |
+| “以后审改动默认找 Codex，用 xhigh” | — | 持久化写入 `~/.config/harness-loop/registry.json`（单次则只传 `cast --to --model --effort`） | `harness-loop scene set review --first codex --for codex --effort xhigh` |
+| “帮我加一个‘审文案’的专属场景” | — | 写入 `~/.config/harness-loop/scenes/copy-review.md` | `harness-loop scene new copy-review --name 审文案 ...` |
 
 模型与深度解析遵循四层优先级：**本次 `cast --model/--effort` > 场景专属 `scene set --for` > 成员默认配置 > 场景默认 `effort`**。
+
+### B. 主控运维与控制台直达（`kind: "command"`）
+
+| 中英文口语示例 | 识别 `command` | 对应操作与命令 |
+|---|---|---|
+| “打开实时控制台” / `open web workbench` / `start ui` | `ui` | `harness-loop ui --repo <r>`（含行级 Diff 评论、Task DAG、Arena 与 Live SSE） |
+| “一键配置环境” / “挂载 MCP” / `run setup` / `onboarding` | `setup` | `harness-loop setup`（幂等配齐 MCP、Hooks、软链与 CLI 包装器） |
+| “打开选择器” / “交互式选择” / `pick` | `pick` | `harness-loop pick --repo <r>`（`cast` / `resume` / `handoff` / `ui`） |
+| “查一下上下文体积” / “上下文是不是快满了” / `context size` | `context` | `harness-loop context --repo <r>`（标出 250k/400k 轮换阈值） |
+| “查槽位状态” / “申请重资源槽位” / `slot status` / `request slot` | `slot` | `harness-loop slot status\|request\|release --repo <r>` |
+| “做个交接” / “主控换班” / `handoff` / `handover` | `handoff` | `harness-loop handoff --repo <r> (--to <h> \| --coordinator)` |
+| “交卷前预检” / “跑一下 wrapup” / `wrapup check` | `wrapup` | `harness-loop wrapup --repo <r> [--workdir <wt>] [--allow <glob>]` |
+| “打开任务看板” / “查待决策事项” / `task board` / `pending decisions` | `board` | `harness-loop task list --repo <r>` / `task decision-list` / Web Workbench「Task DAG & Decisions」 |
 
 ---
 
