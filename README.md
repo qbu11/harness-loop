@@ -50,7 +50,8 @@ curl -fsSL https://raw.githubusercontent.com/qbu11/harness-loop/main/install.sh 
    - **托管 Worktree & 隐藏 Git Ref Checkpoints（`worktree` / `checkpoint`）**：一键建删/竞跑对比（Arena Compare + 验收命令跑分）/择优合并；隐藏引用 `refs/harness-loop/checkpoints/...` 无污染快照与无损隔离恢复；只读调用事后快照防篡改（Exit Code 3）与未跟踪文件完整 diff 自动打包。
    - **声明式场景 `cast` + 预算化跨端 `handoff` + `watch` 自动熔断联动**：内置 5 个场景模板（支持 `~/.config/harness-loop/scenes/` 覆盖）；16k token 预算跨 Harness 无缝接力（永不截断原始需求与新指令）；`watch` 异常自动写入 `exit_policy` Reaction 触发三态熔断与通知。
    - **Task DAG 任务板、行级审查闭环与经验复利（`task`）**：`depends_on` 依赖调度、未闭环 `BLOCKING` finding 阻断 `signoff`、`retro` 沉淀跨运行 `.agent-loop/learnings.md` 并自动检索注入。
-   - **Stdio MCP Server + Loopback Hook 接收器 + 轻量实时看板（`mcp` / `serve` / `hooks` / `notify`）**：零依赖对外暴露 10 个 MCP 工具、127.0.0.1 Bearer 鉴权 Hook 接收器（250ms 防抖）、零外链浏览器实时控制台与 macOS/飞书 Webhook 通知。
+   - **Stdio MCP Server + Loopback Hook 接收器 + 轻量实时看板（`mcp` / `serve` / `hooks` / `notify`）**：零依赖对外暴露 14 个 MCP 工具、127.0.0.1 Bearer 鉴权 Hook 接收器（250ms 防抖）、零外链浏览器实时控制台与 macOS/飞书 Webhook 通知。
+   - **主控运维与硬守卫（`context` / `slot` / `git-guard` / `batch` / `wrapup` / `handoff --coordinator`）**：借鉴 `coordinator-dispatch`：倒序快扫 Claude+Codex 上下文体积（250k/400k 自动轮换提示）与主控自我换班包、单机重资源互斥槽位 FIFO 队列（PID/TTL 自动回收）、零依赖 Python Worker Git `PreToolUse` 硬拦截 Hook、幂等批次脚手架与待人类决策聚合、以及白名单越界/密钥泄露交卷预检。
 
 ---
 
@@ -94,6 +95,7 @@ harness-loop/
 ├── agents/openai.yaml                   # Agents UI 元数据
 ├── install.sh                           # macOS/Linux 一键安装与软链脚本
 ├── references/
+│   ├── coordinator-ops-and-failure-matrix.md # 上下文轮换、重资源槽位、Git 硬守卫与故障矩阵
 │   ├── cross-harness-mesh.md            # 跨端互调、tmux 编排、赛道模型与沙箱边界
 │   ├── doc-pack-templates.md            # 六件套文档骨架 + 3 套执行提示词 + 返工模板
 │   ├── exit-policy-and-circuit-breaker.md # 退出策略、三态熔断器、Reaction 与机器验收合约
@@ -103,6 +105,7 @@ harness-loop/
 └── scripts/
     ├── loopctl.py                       # 核心引擎（init/delegate/consult/watch/contract/react/view）
     ├── v2_cli.py                        # v2 子命令路由与 watch↔exit_policy 联动胶水层
+    ├── coordinator_ops.py               # 上下文监测、主控换班、重资源槽位、Git 硬守卫、批次与交卷检查
     ├── harness_registry.py              # 多 Harness 注册表、内置 ACP 客户端、探针与冷却
     ├── workspace_ops.py                 # Worktree 托管/竞跑对比、隐藏 Checkpoints、防篡改与完整 Diff
     ├── scenes_handoff.py                # 声明式场景编排（cast）与预算化跨端交接（handoff）

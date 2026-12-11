@@ -2,7 +2,7 @@
 
 > 版本：v2.0  
 > 基线提交：`09088ac`（已具备 tmux 看板、CC Switch 故障转移、Composio AO 风格三态熔断器、SHA-256 机器验收合约、`MAX_CONSULT_ROUNDS` 审查硬上限）  
-> 对标参考：`stablyai/orca`、`pingdotgg/t3code`、`multica-ai/multica`、`KKKKhazix/khazix-skills/agent-cast`
+> 对标参考：`stablyai/orca`、`pingdotgg/t3code`、`multica-ai/multica`、`KKKKhazix/khazix-skills/agent-cast`、`AllenChen-Xingan/skills/coordinator-dispatch`
 
 ---
 
@@ -103,6 +103,15 @@
   - `POST /api/hooks/event`（校验 `Authorization: Bearer <token>`）：接收外部 CLI Hook 实时事件（`PreToolUse / PostToolUse / Notify / WaitingApproval / Done`），250ms 防抖落盘至 `.agent-loop/<run>/live-hooks.json`；提供 `loopctl.py hooks snippet` 生成带 1.5s 超时防死锁的 Claude/Codex/AGY hook 配置片段。
   - `GET /` 与 `GET /api/state`：零构建单页 HTML 实时仪表盘，展示当前 Run、熔断器三态、Task DAG 看板、Worktree 列表、Checkpoints、最近 Hook 活动与 `LATEST.md` 日志，支持浏览器一键查看。
 - **AC-18（事件主动通知）**：`loopctl.py notify` 支持在波次完工、熔断升级（`ESCALATED`）或等待审批时触发 macOS 本地通知（`osascript`）与通用 HTTPS Webhook（含飞书群机器人文本/卡片格式），失败静默降级绝不阻塞主流程。
+
+### M6：主控运维守卫（取长补短自 `coordinator-dispatch`，v2.1 已交付）
+
+- **AC-19（跨 Harness 上下文体积监测与双阈值轮换）**：`loopctl.py context` 以 1 MiB 倒序扫描本仓库及所有 worktree 的 Claude Code 与 Codex JSONL 会话日志，输出实时 token 体积并按 250k（阶段轮换）/ 400k（强制轮换）分级提示（`OK / ROTATE_AT_STAGE / ROTATE_NOW`）。
+- **AC-20（Coordinator 自我换班交接包）**：`loopctl.py handoff --coordinator` 自动汇总活跃作业、重资源槽位占有/排队、后台进程、待人类决策队列、未闭环 `BLOCKING` findings、Worktrees 与最近 Checkpoints，写出无密钥的 `COORDINATOR-HANDOFF.md` 与单行接班首消息。
+- **AC-21（单机重资源互斥槽位 FIFO 队列）**：`loopctl.py slot request|release|status` 协调全量 `cargo test` / 全量构建 / E2E 互斥执行，支持 FIFO 排队、释放自动晋升、PID 存活与 TTL 超时防死锁回收。
+- **AC-22（Worker Git 策略硬守卫 & Claude PreToolUse Hook）**：`loopctl.py git-guard check|hook|snippet` 以纯 Python 零依赖实现 15+ 条分支/远端/`gh`/禁 `rm`/分支漂移硬拦截规则，Hook 违规返回 Exit Code 2 直接阻断模型执行。
+- **AC-23（幂等批次脚手架、待决策聚合与三次同类错规则棘轮）**：`loopctl.py batch init` 生成不覆盖已有文件的 `common.md`、`<worker>.md`、`msg-<worker>.txt` 及黑匣子状态页；`task decision-add|list|resolve` 批量聚合待人拍板选项；同 `root_cause` 第 3 次出现自动触发规则建议提示。
+- **AC-24（结构化交卷预检）**：`loopctl.py wrapup` 一次机检文件白名单越界、密钥/Token 正则泄露、Base 落后提交数、未释放槽位与未闭环 `BLOCKING` findings。
 
 ---
 

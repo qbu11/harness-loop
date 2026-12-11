@@ -92,6 +92,7 @@ def load_board(run_dir: Path) -> dict[str, Any]:
                 raw.setdefault("schema", "harness-loop.board.v1")
                 raw.setdefault("tasks", [])
                 raw.setdefault("findings", [])
+                raw.setdefault("decisions", [])
                 raw.setdefault("workflow", DEFAULT_COLUMN_HANDOFFS)
                 return raw
         except (OSError, ValueError):
@@ -103,6 +104,7 @@ def load_board(run_dir: Path) -> dict[str, Any]:
         "workflow": dict(DEFAULT_COLUMN_HANDOFFS),
         "tasks": [],
         "findings": [],
+        "decisions": [],
     }
 
 
@@ -290,6 +292,7 @@ def list_board(run_dir: Path) -> dict[str, Any]:
     for t in board["tasks"]:
         by_col.setdefault(t.get("column", "todo"), []).append(t)
     open_blocking = [f for f in board["findings"] if f.get("status") == "open" and f.get("severity") == "BLOCKING"]
+    pending_decisions = [d for d in (board.get("decisions") or []) if d.get("status") == "pending"]
     return {
         "ok": True,
         "board_path": str(board_path(run_dir)),
@@ -299,6 +302,8 @@ def list_board(run_dir: Path) -> dict[str, Any]:
         "findings_total": len(board["findings"]),
         "open_blocking_findings": len(open_blocking),
         "findings": board["findings"],
+        "pending_decisions_count": len(pending_decisions),
+        "decisions": board.get("decisions") or [],
     }
 
 
@@ -342,7 +347,72 @@ def add_finding(
     }
     board["findings"].append(item)
     save_board(run_dir, board)
-    return {"ok": True, "finding": item}
+    same_rc_count = sum(1 for f in board["findings"] if f.get("root_cause") == item["root_cause"] and item["root_cause"] != "unspecified")
+    res: dict[str, Any] = {"ok": True, "finding": item, "same_root_cause_count": same_rc_count}
+    if same_rc_count >= 3:
+        res["rule_suggestion_triggered"] = True
+        res["rule_suggestion"] = (
+            f"Root cause '{item['root_cause']}' occurred {same_rc_count} times: "
+            "convert into a mechanical guard test or handbook rule via `task retro`."
+        )
+    return res
+
+
+def add_decision(
+    run_dir: Path,
+    question: str,
+    *,
+    options: list[str],
+    recommended: str = "",
+    raised_by: str = "",
+    task_id: str = "",
+) -> dict[str, Any]:
+    """Queue a human decision item so parallel workers never interrupt the user one by one."""
+    if not question.strip():
+        raise BoardError("Decision question cannot be empty", 1)
+    cleaned_opts = [o.strip() for o in options if o.strip()]
+    if not cleaned_opts:
+        raise BoardError("Decision must provide at least one option", 1)
+    board = load_board(run_dir)
+    decisions = board.setdefault("decisions", [])
+    did = f"D-{len(decisions) + 1:03d}"
+    item = {
+        "id": did,
+        "question": question.strip(),
+        "options": cleaned_opts,
+        "recommended": recommended.strip() or cleaned_opts[0],
+        "raised_by": raised_by.strip(),
+        "task_id": task_id.strip(),
+        "status": "pending",
+        "choice": "",
+        "created_at": _now_iso(),
+        "decided_at": "",
+    }
+    decisions.append(item)
+    save_board(run_dir, board)
+    return {"ok": True, "decision": item}
+
+
+def resolve_decision(run_dir: Path, decision_id: str, *, choice: str) -> dict[str, Any]:
+    if not choice.strip():
+        raise BoardError("Decision choice cannot be empty", 1)
+    board = load_board(run_dir)
+    target = next((d for d in (board.get("decisions") or []) if d.get("id") == decision_id), None)
+    if target is None:
+        raise BoardError(f"Decision not found: {decision_id!r}", 1)
+    target["status"] = "decided"
+    target["choice"] = choice.strip()
+    target["decided_at"] = _now_iso()
+    save_board(run_dir, board)
+    return {"ok": True, "decision": target}
+
+
+def list_decisions(run_dir: Path, *, pending_only: bool = False) -> dict[str, Any]:
+    board = load_board(run_dir)
+    items = list(board.get("decisions") or [])
+    if pending_only:
+        items = [d for d in items if d.get("status") == "pending"]
+    return {"ok": True, "count": len(items), "decisions": items}
 
 
 def resolve_finding(

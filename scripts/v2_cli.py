@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import exit_policy as ep_mod
+import coordinator_ops as cop_mod
 import harness_registry as hr_mod
 import live_server as live_mod
 import mcp_server as mcp_mod
@@ -727,12 +728,15 @@ def register_v2_subcommands(
 
     p_cast.set_defaults(func=_cmd_cast)
 
-    # 5. `handoff` subcommand (Cross-harness budgeted Portable Handoff)
-    p_ho = sub.add_parser("handoff", help="Build budgeted cross-harness Portable Handoff packet (e.g. Claude -> Codex)")
+    # 5. `handoff` subcommand (Cross-harness Portable Handoff OR Coordinator self-handover)
+    p_ho = sub.add_parser("handoff", help="Build budgeted cross-harness Portable Handoff OR Coordinator self-handover packet")
     p_ho.add_argument("--repo", default=".")
     p_ho.add_argument("--run-id", default=None)
+    p_ho.add_argument("--coordinator", action="store_true", help="Generate Coordinator self-handover page before rotating coordinator context")
+    p_ho.add_argument("--doing-now", default="", help="One-line coordinator current status (with --coordinator)")
+    p_ho.add_argument("--from-window", default="coordinator")
     p_ho.add_argument("--from-job", default="")
-    p_ho.add_argument("--to", dest="to_harness", required=True)
+    p_ho.add_argument("--to", dest="to_harness", default="")
     p_ho.add_argument("--workdir", default="")
     p_ho.add_argument("--instruction", default="")
     p_ho.add_argument("--instruction-file", default="")
@@ -744,6 +748,18 @@ def register_v2_subcommands(
         repo = Path(a.repo).resolve()
         run_dir = resolve_run_dir(repo, a.run_id)
         manifest = load_manifest(run_dir)
+        if a.coordinator:
+            res = cop_mod.build_coordinator_handover(
+                repo,
+                run_dir,
+                manifest,
+                doing_now=a.doing_now,
+                from_window=a.from_window,
+            )
+            _print_out(res, bool(a.json), f"Coordinator handover written to: {res['latest_handover_file']}\nNext prompt: {res['first_message']}")
+            return 0
+        if not a.to_harness:
+            raise ValueError("Specify --to <target_harness> (or pass --coordinator for coordinator self-handover)")
         inst = read_prompt_or_body(a.instruction, a.instruction_file) if (a.instruction or a.instruction_file) else ""
         open_findings = wb_mod.list_open_findings(run_dir)
         learnings = wb_mod.search_learnings(repo, inst or str(manifest.get("slug") or "")) if a.with_learnings else []
@@ -943,6 +959,63 @@ def register_v2_subcommands(
 
     p_tlrn.set_defaults(func=_cmd_learnings)
 
+    p_tda = tk_sub.add_parser("decision-add", help="Queue a pending human decision (batched, never interrupts mid-wave)")
+    p_tda.add_argument("--repo", default=".")
+    p_tda.add_argument("--run-id", default=None)
+    p_tda.add_argument("--question", required=True)
+    p_tda.add_argument("--option", action="append", required=True, help="Option text (repeatable)")
+    p_tda.add_argument("--recommended", default="")
+    p_tda.add_argument("--raised-by", default="")
+    p_tda.add_argument("--task-id", default="")
+    p_tda.add_argument("--json", action="store_true")
+    p_tda.set_defaults(
+        func=lambda a: (
+            _print_out(
+                wb_mod.add_decision(
+                    resolve_run_dir(Path(a.repo).resolve(), a.run_id),
+                    a.question,
+                    options=a.option,
+                    recommended=a.recommended,
+                    raised_by=a.raised_by,
+                    task_id=a.task_id,
+                ),
+                bool(a.json),
+            )
+            or 0
+        )
+    )
+
+    p_tdl = tk_sub.add_parser("decision-list", help="List pending/decided human decision items")
+    p_tdl.add_argument("--repo", default=".")
+    p_tdl.add_argument("--run-id", default=None)
+    p_tdl.add_argument("--pending-only", action="store_true")
+    p_tdl.add_argument("--json", action="store_true")
+    p_tdl.set_defaults(
+        func=lambda a: (
+            _print_out(
+                wb_mod.list_decisions(resolve_run_dir(Path(a.repo).resolve(), a.run_id), pending_only=bool(a.pending_only)),
+                bool(a.json),
+            )
+            or 0
+        )
+    )
+
+    p_tdr = tk_sub.add_parser("decision-resolve", help="Record human choice for a pending decision")
+    p_tdr.add_argument("--repo", default=".")
+    p_tdr.add_argument("--run-id", default=None)
+    p_tdr.add_argument("--id", dest="decision_id", required=True)
+    p_tdr.add_argument("--choice", required=True)
+    p_tdr.add_argument("--json", action="store_true")
+    p_tdr.set_defaults(
+        func=lambda a: (
+            _print_out(
+                wb_mod.resolve_decision(resolve_run_dir(Path(a.repo).resolve(), a.run_id), a.decision_id, choice=a.choice),
+                bool(a.json),
+            )
+            or 0
+        )
+    )
+
     # 7. `mcp` subcommand (Stdio MCP Server)
     p_mcp = sub.add_parser("mcp", help="Run zero-dependency Stdio MCP Server for external agents")
     p_mcp.add_argument("--repo", default=".")
@@ -1027,3 +1100,171 @@ def register_v2_subcommands(
             or 0
         )
     )
+
+    # 11. `context` subcommand (Cross-harness session context size & rotation advice)
+    p_ctx = sub.add_parser("context", help="Measure live Claude/Codex session context tokens and flag rotation thresholds")
+    p_ctx.add_argument("--repo", default=".")
+    p_ctx.add_argument("--hours", type=float, default=3.0)
+    p_ctx.add_argument("--over", type=int, default=None, help="Only show sessions >= N tokens")
+    p_ctx.add_argument("--stage-threshold", type=int, default=cop_mod.DEFAULT_STAGE_ROTATE_TOKENS)
+    p_ctx.add_argument("--hard-threshold", type=int, default=cop_mod.DEFAULT_HARD_ROTATE_TOKENS)
+    p_ctx.add_argument("--json", action="store_true")
+
+    def _cmd_context(a: argparse.Namespace) -> int:
+        res = cop_mod.scan_context_sizes(
+            Path(a.repo),
+            hours=a.hours,
+            over=a.over,
+            stage_threshold=a.stage_threshold,
+            hard_threshold=a.hard_threshold,
+        )
+        lines = [f"{'harness':<7} {'session':<8} {'dir':<24} {'context':>8}  {'advice':<16} last"]
+        for s in res["sessions"]:
+            lines.append(
+                f"{s['harness']:<7} {s['session_short']:<8} {s['where'][:24]:<24} {s['context_k']:>7.0f}k  {s['advice']:<16} {s['last_change']}"
+            )
+        if not res["sessions"]:
+            lines = [f"No active Claude/Codex sessions matched in the last {a.hours:g}h."]
+        _print_out(res, bool(a.json), "\n".join(lines))
+        return 0
+
+    p_ctx.set_defaults(func=_cmd_context)
+
+    # 12. `slot` subcommand (Machine-wide Heavy-Work Slot FIFO Queue)
+    p_slot = sub.add_parser("slot", help="Manage heavy-work mutual-exclusion slot queue (cargo test / full build / e2e)")
+    slot_sub = p_slot.add_subparsers(dest="slot_cmd", required=True)
+
+    p_sreq = slot_sub.add_parser("request", help="Request heavy-work slot (grants immediately or queues FIFO)")
+    p_sreq.add_argument("--repo", default=".")
+    p_sreq.add_argument("--owner", required=True)
+    p_sreq.add_argument("--command", default="")
+    p_sreq.add_argument("--pid", type=int, default=0)
+    p_sreq.add_argument("--ttl-sec", type=int, default=1800)
+    p_sreq.add_argument("--capacity", type=int, default=None)
+    p_sreq.add_argument("--json", action="store_true")
+    p_sreq.set_defaults(
+        func=lambda a: (
+            _print_out(
+                cop_mod.slot_request(
+                    Path(a.repo), a.owner, command=a.command, pid=a.pid, ttl_sec=a.ttl_sec, capacity=a.capacity
+                ),
+                bool(a.json),
+            )
+            or 0
+        )
+    )
+
+    p_srel = slot_sub.add_parser("release", help="Release held heavy-work slot and promote next queued worker")
+    p_srel.add_argument("--repo", default=".")
+    p_srel.add_argument("--owner", required=True)
+    p_srel.add_argument("--result", default="")
+    p_srel.add_argument("--json", action="store_true")
+    p_srel.set_defaults(
+        func=lambda a: (_print_out(cop_mod.slot_release(Path(a.repo), a.owner, result=a.result), bool(a.json)) or 0)
+    )
+
+    p_sstat = slot_sub.add_parser("status", help="Show active slot holders and waiting queue (auto-reclaims dead PIDs)")
+    p_sstat.add_argument("--repo", default=".")
+    p_sstat.add_argument("--json", action="store_true")
+    p_sstat.set_defaults(func=lambda a: (_print_out(cop_mod.slot_status(Path(a.repo)), bool(a.json)) or 0))
+
+    # 13. `git-guard` subcommand (Worker Git Policy checker + Claude PreToolUse Hook)
+    p_gg = sub.add_parser("git-guard", help="Hard worker Git policy guard (check / Claude PreToolUse hook / snippet)")
+    gg_sub = p_gg.add_subparsers(dest="git_guard_cmd", required=True)
+
+    p_ggc = gg_sub.add_parser("check", help="Check whether a shell/git command obeys worker branch guardrails")
+    p_ggc.add_argument("--cmd", required=True)
+    p_ggc.add_argument("--branch", default="")
+    p_ggc.add_argument("--base", default="")
+    p_ggc.add_argument("--current-branch", default="")
+    p_ggc.add_argument("--allow-push-own", action="store_true")
+    p_ggc.add_argument("--json", action="store_true")
+
+    def _cmd_gg_check(a: argparse.Namespace) -> int:
+        res = cop_mod.check_git_policy(
+            a.cmd,
+            worker_branch=a.branch,
+            base_branch=a.base,
+            allow_push_own_branch=bool(a.allow_push_own),
+            current_checked_out_branch=a.current_branch,
+        )
+        _print_out(res, bool(a.json), "ALLOW" if res["allowed"] else f"BLOCK: {res['reason']}")
+        return 0 if res["allowed"] else 2
+
+    p_ggc.set_defaults(func=_cmd_gg_check)
+
+    p_ggh = gg_sub.add_parser("hook", help="Claude Code PreToolUse Bash hook entrypoint (reads JSON from stdin; exit 2 blocks)")
+
+    def _cmd_gg_hook(_a: argparse.Namespace) -> int:
+        code, msg = cop_mod.run_claude_pretooluse_hook(sys.stdin.read())
+        if msg:
+            sys.stderr.write(msg)
+        return code
+
+    p_ggh.set_defaults(func=_cmd_gg_hook)
+
+    p_ggs = gg_sub.add_parser("snippet", help="Print Claude Code --settings PreToolUse hook JSON")
+    p_ggs.add_argument("--json", action="store_true")
+    p_ggs.set_defaults(
+        func=lambda a: (_print_out(cop_mod.generate_git_guard_settings(mcp_mod.LOOPCTL_PATH), True) or 0)
+    )
+
+    # 14. `batch` subcommand (Idempotent batch skeleton + black-box handoff pages)
+    p_bt = sub.add_parser("batch", help="Generate idempotent wave briefs, first messages, and worker black-box handoff pages")
+    bt_sub = p_bt.add_subparsers(dest="batch_cmd", required=True)
+    p_bti = bt_sub.add_parser("init", help="Create common.md, <worker>.md, msg-<worker>.txt, and handoff/<worker>.md (never overwrites)")
+    p_bti.add_argument("--repo", default=".")
+    p_bti.add_argument("--run-id", default=None)
+    p_bti.add_argument("--batch-dir", default="")
+    p_bti.add_argument("--boss", default="coordinator")
+    p_bti.add_argument("--workers", required=True, help="Comma-separated worker names")
+    p_bti.add_argument("--intent", default="", help="Verbatim user intent")
+    p_bti.add_argument("--dry-run", action="store_true")
+    p_bti.add_argument("--json", action="store_true")
+
+    def _cmd_batch_init(a: argparse.Namespace) -> int:
+        repo = Path(a.repo).resolve()
+        try:
+            rd = resolve_run_dir(repo, a.run_id)
+        except Exception:
+            rd = repo / ".agent-loop" / "default"
+        bdir = Path(a.batch_dir).resolve() if a.batch_dir else (rd / "batch")
+        hdir = rd / "handoff"
+        workers = [w.strip() for w in a.workers.split(",") if w.strip()]
+        res = cop_mod.scaffold_batch(
+            bdir, boss=a.boss, workers=workers, handoff_dir=hdir, intent=a.intent, dry_run=bool(a.dry_run)
+        )
+        _print_out(res, bool(a.json))
+        return 0
+
+    p_bti.set_defaults(func=_cmd_batch_init)
+
+    # 15. `wrapup` subcommand (Structured acceptance pre-flight: allowlist + secrets + slots + rebase + findings)
+    p_wu = sub.add_parser("wrapup", help="Run structured worker wrap-up gate (allowlist, secret scan, slots, base drift, findings)")
+    p_wu.add_argument("--repo", default=".")
+    p_wu.add_argument("--run-id", default=None)
+    p_wu.add_argument("--workdir", default="")
+    p_wu.add_argument("--base", default="")
+    p_wu.add_argument("--allow", action="append", default=[], help="Allowed file glob/dir prefix (repeatable)")
+    p_wu.add_argument("--handoff-file", default="")
+    p_wu.add_argument("--json", action="store_true")
+
+    def _cmd_wrapup(a: argparse.Namespace) -> int:
+        repo = Path(a.repo).resolve()
+        rd: Optional[Path] = None
+        try:
+            rd = resolve_run_dir(repo, a.run_id)
+        except Exception:
+            rd = None
+        res = cop_mod.run_wrapup_check(
+            repo,
+            rd,
+            workdir=Path(a.workdir) if a.workdir else None,
+            base_ref=a.base,
+            allowlist=a.allow or None,
+            handoff_file=Path(a.handoff_file) if a.handoff_file else None,
+        )
+        _print_out(res, bool(a.json))
+        return 0 if res["ok"] else 2
+
+    p_wu.set_defaults(func=_cmd_wrapup)

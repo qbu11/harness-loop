@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Optional
 
 import exit_policy as ep_mod
+import coordinator_ops as cop_mod
 import harness_registry as hr
 import live_server as ls_mod
 import scenes_handoff as sh_mod
@@ -206,6 +207,61 @@ def build_tool_catalog() -> list[dict[str, Any]]:
                     "wave": {"type": "string"},
                     "label": {"type": "string"},
                     "prompt": {"type": "string"},
+                },
+            },
+        },
+        {
+            "name": "hl_context_size",
+            "description": "Measure live Claude/Codex session context sizes and flag 250k/400k rotation thresholds.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string"},
+                    "hours": {"type": "number"},
+                    "over": {"type": "integer"},
+                },
+            },
+        },
+        {
+            "name": "hl_slot",
+            "description": "Request, release, or inspect machine-wide heavy-work resource slots (FIFO queue + dead-PID reclaim).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {"type": "string", "enum": ["request", "release", "status"]},
+                    "repo": {"type": "string"},
+                    "owner": {"type": "string"},
+                    "command": {"type": "string"},
+                    "capacity": {"type": "integer"},
+                },
+            },
+        },
+        {
+            "name": "hl_git_guard",
+            "description": "Validate whether a shell/git command complies with worker branch safety guardrails.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["cmd"],
+                "properties": {
+                    "cmd": {"type": "string"},
+                    "worker_branch": {"type": "string"},
+                    "base_branch": {"type": "string"},
+                    "allow_push_own_branch": {"type": "boolean"},
+                },
+            },
+        },
+        {
+            "name": "hl_wrapup_check",
+            "description": "Run acceptance wrap-up check (file allowlist, secret scan, slot cleanliness, base drift, blocking findings).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string"},
+                    "run_id": {"type": "string"},
+                    "workdir": {"type": "string"},
+                    "base_ref": {"type": "string"},
+                    "allowlist": {"type": "array", "items": {"type": "string"}},
                 },
             },
         },
@@ -405,6 +461,51 @@ class MCPServer:
                 return json.loads(proc.stdout)
             except ValueError:
                 return {"ok": proc.returncode == 0, "rc": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+
+        if name == "hl_context_size":
+            return cop_mod.scan_context_sizes(
+                repo,
+                hours=float(args.get("hours") or 3.0),
+                over=args.get("over"),
+            )
+
+        if name == "hl_slot":
+            act = str(args["action"])
+            if act == "request":
+                return cop_mod.slot_request(
+                    repo,
+                    str(args["owner"]),
+                    command=str(args.get("command") or ""),
+                    capacity=args.get("capacity"),
+                )
+            if act == "release":
+                return cop_mod.slot_release(repo, str(args["owner"]))
+            if act == "status":
+                return cop_mod.slot_status(repo)
+            raise ValueError(f"Unsupported slot action: {act}")
+
+        if name == "hl_git_guard":
+            res = cop_mod.check_git_policy(
+                str(args["cmd"]),
+                worker_branch=str(args.get("worker_branch") or ""),
+                base_branch=str(args.get("base_branch") or ""),
+                allow_push_own_branch=bool(args.get("allow_push_own_branch", False)),
+            )
+            return {"ok": res["allowed"], **res}
+
+        if name == "hl_wrapup_check":
+            rd: Optional[Path] = None
+            try:
+                rd, _ = _resolve_active_run(repo, run_id)
+            except ValueError:
+                rd = None
+            return cop_mod.run_wrapup_check(
+                repo,
+                rd,
+                workdir=Path(str(args["workdir"])) if args.get("workdir") else None,
+                base_ref=str(args.get("base_ref") or ""),
+                allowlist=list(args.get("allowlist") or []) or None,
+            )
 
         raise ValueError(f"Unknown tool: {name}")
 

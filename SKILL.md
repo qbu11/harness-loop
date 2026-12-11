@@ -58,8 +58,13 @@ metadata:
 | `loopctl.py worktree` | **托管 Git Worktree 与多方案竞跑对比（Arena）** | `create --name n \| list \| diff --name n \| compare --names a,b [--check-cmd c] \| merge --name n \| cleanup --name n [--delete-branch]` |
 | `loopctl.py checkpoint` | **隐藏 Git Ref 无污染回合快照与回滚** | `save --label lbl \| list \| diff --from-ref r1 --to-ref r2 \| restore --ref r` |
 | `loopctl.py cast` | **声明式场景快捷调用（`plan/check/work/review/ask`）** | `<scene> --repo <d> (--task\|--task-file) [--to a,b] [--me h] [--resume m:sid] [--diff base] [--with-learnings] [--force] --json` |
-| `loopctl.py handoff` | **跨 Harness 预算化上下文交接（Portable Handoff）** | `--repo <d> [--from-job id] --to <h> [--instruction txt] [--token-budget 16000] [--with-learnings] --json` |
-| `loopctl.py task` | **Task DAG 看板、行级审查闭环与经验复利** | `add \| list \| ready \| move \| finding-add \| finding-resolve \| rework-brief \| retro \| learnings` |
+| `loopctl.py handoff` | **跨 Harness 预算化交接 / 主控自我换班** | `--repo <d> ([--from-job id] --to <h> [--token-budget 16000] \| --coordinator [--doing-now txt]) --json` |
+| `loopctl.py task` | **Task DAG、行级审查闭环、待决策聚合与经验复利** | `add \| list \| ready \| move \| finding-add \| finding-resolve \| rework-brief \| decision-add \| decision-list \| decision-resolve \| retro \| learnings` |
+| `loopctl.py context` | **跨端上下文体积监测（250k/400k 轮换阈值）** | `--repo <d> [--hours 3] [--over 400000] --json` |
+| `loopctl.py slot` | **单机重资源互斥槽位 FIFO 队列（防并发爆机）** | `request --owner o [--command c] [--pid p] \| release --owner o \| status` |
+| `loopctl.py git-guard` | **Worker Git 策略硬守卫 & Claude PreToolUse Hook** | `check --branch b --cmd "..." \| hook \| snippet` |
+| `loopctl.py batch` | **幂等批次脚手架与 Worker 黑匣子交接页** | `init --repo <d> --boss b --workers a,b [--intent txt] --json` |
+| `loopctl.py wrapup` | **交卷预检（白名单越界/密钥扫描/槽位/Base 漂移）** | `--repo <d> [--workdir wt] [--base main] [--allow glob] --json` |
 | `loopctl.py mcp` | **零依赖 Stdio MCP Server（供外部 Agent 直连）** | `--repo <dir>` |
 | `loopctl.py serve` / `hooks` / `notify` | **Loopback Hook 接收器、实时 Web 看板与通知** | `serve --repo <d> [--port 8765] \| hooks snippet --repo <d> \| notify --title t --message m [--webhook url] [--macos]` |
 | `loopctl.py providers` | **查看 CC Switch 上游 / 设备用链 / 清理** | `list [--harness h] [--queue-only] \| show --repo <d> \| set-fallback --harness h --providers csv \| cleanup` |
@@ -97,7 +102,7 @@ metadata:
    - Tmux 监测、四维终审、两级审查标准与实机体验规范见 [references/verifier-and-ux-playbook.md](references/verifier-and-ux-playbook.md)。
 7. **上游故障转移与两级会话断点恢复**：通过 `providers list` 只读查询 CC Switch 配置，`providers set-fallback` / `failover` / `watch --auto-failover` 支持用户指定备用链与中转慢/断热切；先试隔离 `0600` 运行时原生 `--resume`，遇不兼容 400/签名报错自动降级为确定性 `CHECKPOINT-*.md` 断点续传，详见 [references/provider-failover.md](references/provider-failover.md)。
 8. **操作安全红线**：禁用 `rm`（清理用 `mv <path> ~/.Trash/` 或 `git worktree remove`）；使用原生 `git`（不加 AI 署名、未经授权不 `git push`）。
-9. **v2 扩展能力手册**：多 Harness ACP 注册表、托管 Worktree/Arena 对比、隐藏 Git Ref Checkpoints、声明式场景 `cast`、跨端 `handoff`、Task DAG 与经验复利、MCP Server 及 Loopback Hook 实时看板详解见 [references/v2-capabilities-guide.md](references/v2-capabilities-guide.md)（架构 PRD 与实施计划见 `docs/`）。
+9. **v2 扩展与主控运维手册**：多 Harness ACP 注册表、Worktree/Arena、隐藏 Checkpoints、场景 `cast`、Task DAG、MCP 与实时看板见 [references/v2-capabilities-guide.md](references/v2-capabilities-guide.md)；上下文轮换（250k/400k）、主控自我换班、重资源互斥槽位、Git 硬守卫 Hook、低成本优先二段审校与故障不卡死矩阵见 [references/coordinator-ops-and-failure-matrix.md](references/coordinator-ops-and-failure-matrix.md)。
 
 ---
 

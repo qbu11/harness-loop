@@ -41,6 +41,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 import provider_failover as pf  # noqa: E402
 import exit_policy as ep_mod  # noqa: E402
+import coordinator_ops as cop_mod  # noqa: E402
 import harness_registry as hr_mod  # noqa: E402
 import workspace_ops as wops_mod  # noqa: E402
 import scenes_handoff as sh_mod  # noqa: E402
@@ -19646,7 +19647,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         return int(args.func(args))
-    except (hr_mod.RegistryError, wops_mod.WorkspaceError, sh_mod.SceneHandoffError, wb_mod.BoardError) as exc:
+    except (hr_mod.RegistryError, wops_mod.WorkspaceError, sh_mod.SceneHandoffError, wb_mod.BoardError, cop_mod.CoordinatorOpsError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return int(getattr(exc, "code", 1) or 1)
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
