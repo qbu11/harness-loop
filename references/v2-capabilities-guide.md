@@ -56,6 +56,18 @@ loopctl.py checkpoint restore --repo . --ref refs/harness-loop/checkpoints/run-1
 ## 3. 声明式场景调用（`cast`）与跨 Harness 预算化交接（`handoff`）
 
 - 内置 5 个场景位于 `scenes/{plan,check,work,review,ask}.md`；用户可在 `~/.config/harness-loop/scenes/` 放同名或新场景覆盖（升级 Skill 永不覆盖）。
+- 支持口语操作与按场景持久化指定 Harness/模型/深度（四层优先级：单次 `--model/--effort` > `scene set --for` 场景专属 > 成员默认 > 场景默认 `effort`）：
+  ```bash
+  # 查看口语触发菜单、默认顺位与生效模型/深度
+  loopctl.py scene show
+
+  # 长期修改某场景优先成员或某成员专属模型/深度（写 default 恢复默认）
+  loopctl.py scene set review --first codex --for codex --model gpt-6.3-astra --effort xhigh
+  loopctl.py scene set plan --order agy,claude,codex
+
+  # 新建用户专属场景（写入 ~/.config/harness-loop/scenes/copy-review.md，升级不覆盖）
+  loopctl.py scene new copy-review --name 审文案 --access read --say "让 {who} 审一下这页文案" --when "页面文案定稿前" --body "按普通读者视角检查文案是否啰嗦、生硬或有工程师腔"
+  ```
 - `review` 场景自动打包 `git diff HEAD` + 新建未跟踪文件；所有只读场景及 `consult` 自动执行前后快照比对，越权篡改即以 **Exit Code 3** 告警。
 - `handoff` 在指定 Token 预算内（默认 16,000）把当前源作业的目标、新指令（永不截断）、工作区状态、预交接隐藏 Checkpoint、未闭环审查项与最新输出打包为 `HANDOFF-*.md`，可无缝把 Claude 任务移交给 Codex / AGY / 任意 ACP 续做。
 

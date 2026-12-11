@@ -1268,3 +1268,93 @@ def register_v2_subcommands(
         return 0 if res["ok"] else 2
 
     p_wu.set_defaults(func=_cmd_wrapup)
+
+    # 16. `scene` subcommand group (Declarative scene directory management & spoken routing)
+    p_sc = sub.add_parser("scene", help="Inspect, customize, or create declarative Markdown scenes (scenes/*.md)")
+    sc_sub = p_sc.add_subparsers(dest="scene_cmd", required=True)
+
+    p_scshow = sc_sub.add_parser("show", help="Show spoken triggers, routing order, and effective model/effort per scene")
+    p_scshow.add_argument("--me", default=None)
+    p_scshow.add_argument("--json", action="store_true")
+
+    def _cmd_scene_show(a: argparse.Namespace) -> int:
+        reg = hr_mod.load_registry(auto_scan=True)
+        res = sh_mod.render_spoken_guide(reg, me=a.me)
+        _print_out(res, bool(a.json), res["guide_text"])
+        return 0
+
+    p_scshow.set_defaults(func=_cmd_scene_show)
+
+    p_scset = sc_sub.add_parser("set", help="Persist per-scene preferred member order or per-member model/effort (use 'default' to reset)")
+    p_scset.add_argument("scene_id")
+    p_scset.add_argument("--first", default=None, help="Put this member first for this scene (or 'default')")
+    p_scset.add_argument("--order", default=None, help="Explicit comma-separated member order (or 'default')")
+    p_scset.add_argument("--for", dest="for_member", default=None, help="Target member for --model / --effort")
+    p_scset.add_argument("--model", default=None, help="Model slug for --for member in this scene (or 'default')")
+    p_scset.add_argument("--effort", default=None, help="Reasoning effort for --for member in this scene (or 'default')")
+    p_scset.add_argument("--json", action="store_true")
+
+    def _cmd_scene_set(a: argparse.Namespace) -> int:
+        res = sh_mod.set_scene_config(
+            a.scene_id,
+            first=a.first,
+            order=a.order,
+            for_member=a.for_member,
+            model=a.model,
+            effort=a.effort,
+        )
+        _print_out(res, bool(a.json), f"Updated scene `{res['scene']}` ({res['scene_name']}): {res['summary_line']}")
+        return 0
+
+    p_scset.set_defaults(func=_cmd_scene_set)
+
+    p_scnew = sc_sub.add_parser("new", help="Create a custom user scene under ~/.config/harness-loop/scenes/ (survives upgrades)")
+    p_scnew.add_argument("scene_id")
+    p_scnew.add_argument("--name", required=True)
+    p_scnew.add_argument("--access", choices=("read", "write"), default="read")
+    p_scnew.add_argument("--when", required=True)
+    p_scnew.add_argument("--say", default="")
+    p_scnew.add_argument("--gist", default="")
+    p_scnew.add_argument("--body", default="")
+    p_scnew.add_argument("--body-file", default="")
+    p_scnew.add_argument("--again-body", default="")
+    p_scnew.add_argument("--no-exec", action="store_true")
+    p_scnew.add_argument("--diff", action="store_true")
+    p_scnew.add_argument("--effort", default="high")
+    p_scnew.add_argument("--max-rounds", type=int, default=None)
+    p_scnew.add_argument("--prefer", default="", help="Space or comma separated member names")
+    p_scnew.add_argument("--after", default="")
+    p_scnew.add_argument("--overwrite", action="store_true")
+    p_scnew.add_argument("--json", action="store_true")
+
+    def _cmd_scene_new(a: argparse.Namespace) -> int:
+        body_txt = read_prompt_or_body(a.body, a.body_file)
+        pref = [x for x in re.split(r"[\s,]+", a.prefer.strip()) if x] if a.prefer.strip() else None
+        res = sh_mod.create_user_scene(
+            a.scene_id,
+            name=a.name,
+            access=a.access,
+            when=a.when,
+            body=body_txt,
+            say=a.say,
+            gist=a.gist,
+            exec_allowed=not bool(a.no_exec),
+            diff_auto=bool(a.diff),
+            effort=a.effort,
+            max_rounds=a.max_rounds,
+            prefer=pref,
+            after=a.after,
+            again_body=a.again_body,
+            overwrite=bool(a.overwrite),
+        )
+        _print_out(res, bool(a.json), f"Created user scene: {res['path']}")
+        return 0
+
+    p_scnew.set_defaults(func=_cmd_scene_new)
+
+    p_scmatch = sc_sub.add_parser("match", help="Match a spoken natural-language request to a scene id")
+    p_scmatch.add_argument("--text", required=True)
+    p_scmatch.add_argument("--json", action="store_true")
+    p_scmatch.set_defaults(
+        func=lambda a: (_print_out(sh_mod.match_spoken_scene(a.text), bool(a.json)) or 0)
+    )

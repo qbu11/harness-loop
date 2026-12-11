@@ -265,6 +265,30 @@ def build_tool_catalog() -> list[dict[str, Any]]:
                 },
             },
         },
+        {
+            "name": "hl_scene",
+            "description": "Inspect spoken scene triggers, configure per-scene default member/model/effort, create custom user scenes, or match spoken intent.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {"type": "string", "enum": ["show", "set", "new", "match"]},
+                    "scene_id": {"type": "string"},
+                    "me": {"type": "string"},
+                    "first": {"type": "string"},
+                    "order": {"type": "string"},
+                    "for_member": {"type": "string"},
+                    "model": {"type": "string"},
+                    "effort": {"type": "string"},
+                    "name": {"type": "string"},
+                    "access": {"type": "string", "enum": ["read", "write"]},
+                    "when": {"type": "string"},
+                    "say": {"type": "string"},
+                    "body": {"type": "string"},
+                    "text": {"type": "string"},
+                },
+            },
+        },
     ]
 
 
@@ -506,6 +530,32 @@ class MCPServer:
                 base_ref=str(args.get("base_ref") or ""),
                 allowlist=list(args.get("allowlist") or []) or None,
             )
+
+        if name == "hl_scene":
+            act = str(args["action"])
+            if act == "show":
+                return sh_mod.render_spoken_guide(hr.load_registry(auto_scan=True), me=args.get("me"))
+            if act == "set":
+                return sh_mod.set_scene_config(
+                    str(args["scene_id"]),
+                    first=args.get("first"),
+                    order=args.get("order"),
+                    for_member=args.get("for_member"),
+                    model=args.get("model"),
+                    effort=args.get("effort"),
+                )
+            if act == "new":
+                return sh_mod.create_user_scene(
+                    str(args["scene_id"]),
+                    name=str(args["name"]),
+                    access=str(args.get("access") or "read"),
+                    when=str(args.get("when") or ""),
+                    body=str(args["body"]),
+                    say=str(args.get("say") or ""),
+                )
+            if act == "match":
+                return sh_mod.match_spoken_scene(str(args.get("text") or ""))
+            raise ValueError(f"Unsupported scene action: {act}")
 
         raise ValueError(f"Unknown tool: {name}")
 

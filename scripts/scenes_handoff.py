@@ -174,6 +174,243 @@ def member_order_for_scene(reg: dict[str, Any], scene: dict[str, Any], me: Optio
     return without_me or usable
 
 
+def resolve_scene_member_params(
+    reg: dict[str, Any],
+    scene: dict[str, Any],
+    member_name: str,
+    *,
+    once_model: str = "",
+    once_effort: str = "",
+) -> tuple[str, str, bool]:
+    """4-tier precedence (matching agent-cast `how`):
+    once CLI override > per-scene per-member override > member default > scene default effort.
+    Returns (model, effort, firm_effort)."""
+    scene_overrides = ((reg.get("scenes") or {}).get(scene["id"]) or {}).get("set") or {}
+    own = scene_overrides.get(member_name) or {}
+    member = (reg.get("members") or {}).get(member_name) or {}
+    model = (once_model or "").strip() or str(own.get("model") or "") or str(member.get("model") or "")
+    explicit_effort = (once_effort or "").strip() or str(own.get("effort") or "") or str(member.get("effort") or "")
+    return model, explicit_effort or str(scene.get("effort") or ""), bool(explicit_effort)
+
+
+def set_scene_config(
+    scene_id: str,
+    *,
+    first: Optional[str] = None,
+    order: Optional[str] = None,
+    for_member: Optional[str] = None,
+    model: Optional[str] = None,
+    effort: Optional[str] = None,
+) -> dict[str, Any]:
+    """Persist per-scene member priority order or per-member model/effort into registry.json.
+    Pass 'default' to clear any override back to defaults."""
+    scene = load_scene(scene_id)
+    if not any(v is not None for v in (first, order, model, effort)):
+        raise SceneHandoffError("Specify at least one of --first, --order, --model, or --effort", 1)
+    if (model is not None or effort is not None) and not for_member:
+        raise SceneHandoffError("--model and --effort must be paired with --for <member>", 1)
+    if for_member and model is None and effort is None:
+        raise SceneHandoffError("--for <member> requires --model and/or --effort", 1)
+    if effort is not None and effort != "default" and effort not in hr.VALID_EFFORTS:
+        raise SceneHandoffError(f"Invalid effort {effort!r}; valid: {', '.join(e for e in hr.VALID_EFFORTS if e)} or default", 1)
+
+    with hr.registry_lock():
+        reg = hr.load_registry(auto_scan=True)
+        members = reg.get("members") or {}
+        named: list[str] = []
+        if first and first != "default":
+            named.append(first)
+        if order and order != "default":
+            named.extend(n.strip() for n in order.split(",") if n.strip())
+        if for_member:
+            named.append(for_member)
+        unknown = [n for n in named if n not in members]
+        if unknown:
+            raise SceneHandoffError(f"Unknown member(s): {', '.join(unknown)}; available: {', '.join(sorted(members))}", 1)
+
+        entry = reg.setdefault("scenes", {}).setdefault(scene["id"], {})
+        if order is not None:
+            if order == "default":
+                entry.pop("order", None)
+            else:
+                ordered = [n.strip() for n in order.split(",") if n.strip()]
+                if not ordered:
+                    raise SceneHandoffError("--order cannot be empty", 1)
+                entry["order"] = ordered
+        if first is not None:
+            if first == "default":
+                entry.pop("order", None)
+            else:
+                cur_order = member_order_for_scene(reg, scene, me=None)
+                entry["order"] = [first] + [n for n in cur_order if n != first]
+        if for_member and (model is not None or effort is not None):
+            own = entry.setdefault("set", {}).setdefault(for_member, {})
+            if model is not None:
+                if model == "default":
+                    own.pop("model", None)
+                else:
+                    own["model"] = model
+            if effort is not None:
+                if effort == "default":
+                    own.pop("effort", None)
+                else:
+                    own["effort"] = effort
+            if not own:
+                entry["set"].pop(for_member, None)
+            if not entry.get("set"):
+                entry.pop("set", None)
+        if not entry:
+            reg["scenes"].pop(scene["id"], None)
+        hr.save_registry(reg)
+
+    me = hr.detect_host_member(reg)
+    return {
+        "ok": True,
+        "scene": scene["id"],
+        "scene_name": scene["name"],
+        "effective_order": member_order_for_scene(reg, scene, me),
+        "scene_config": reg.get("scenes", {}).get(scene["id"], {}),
+        "summary_line": format_scene_route_line(reg, scene, me),
+    }
+
+
+def create_user_scene(
+    scene_id: str,
+    *,
+    name: str,
+    access: str,
+    when: str,
+    body: str,
+    say: str = "",
+    gist: str = "",
+    exec_allowed: bool = True,
+    diff_auto: bool = False,
+    effort: str = "high",
+    max_rounds: Optional[int] = None,
+    prefer: Optional[list[str]] = None,
+    task_items: Optional[list[str]] = None,
+    after: str = "",
+    again_body: str = "",
+    no: int = 50,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Create a user-owned Markdown scene under ~/.config/harness-loop/scenes/ (survives skill upgrades)."""
+    if not SCENE_NAME_RE.fullmatch(scene_id):
+        raise SceneHandoffError(f"Invalid scene id {scene_id!r} (lowercase letters, digits, hyphens)", 1)
+    user_dir = hr.config_path().parent / "scenes"
+    target = user_dir / f"{scene_id}.md"
+    if target.exists() and not overwrite:
+        raise SceneHandoffError(f"User scene already exists: {target} (pass --overwrite to replace)", 1)
+
+    header = [
+        "---",
+        f"no: {int(no)}",
+        f"name: {name.strip()}",
+    ]
+    if say.strip():
+        header.append(f"say: {say.strip()}")
+    if gist.strip():
+        header.append(f"gist: {gist.strip()}")
+    if when.strip():
+        header.append(f"when: {when.strip()}")
+    header.append(f"access: {access.strip()}")
+    header.append(f"exec: {'true' if exec_allowed else 'false'}")
+    if diff_auto:
+        header.append("diff: true")
+    if effort.strip():
+        header.append(f"effort: {effort.strip()}")
+    if max_rounds is not None:
+        header.append(f"max_rounds: {int(max_rounds)}")
+    if prefer:
+        header.append("prefer: " + " ".join(p.strip() for p in prefer if p.strip()))
+    if task_items:
+        header.append("task: " + " ".join(t.strip() for t in task_items if t.strip()))
+    if after.strip():
+        header.append(f"after: {after.strip()}")
+    header.append("---")
+
+    full_text = "\n".join(header) + "\n" + body.strip() + "\n"
+    if again_body.strip():
+        full_text += "\n=== 再来一轮 ===\n" + again_body.strip() + "\n"
+
+    # Validate before writing to disk
+    parsed = parse_scene_text(scene_id, full_text)
+    user_dir.mkdir(parents=True, exist_ok=True)
+    target.write_text(full_text, encoding="utf-8")
+    return {"ok": True, "scene_id": scene_id, "path": str(target), "spec": parsed}
+
+
+def format_scene_route_line(reg: dict[str, Any], scene: dict[str, Any], me: Optional[str] = None) -> str:
+    order = member_order_for_scene(reg, scene, me)
+    if not order:
+        return "暂无可用成员"
+    parts: list[str] = []
+    for n in order:
+        m_val, e_val, _ = resolve_scene_member_params(reg, scene, n)
+        m_str = m_val or "默认模型"
+        e_str = "" if re.search(r"-(low|medium|high|xhigh|max)$", m_val) else (f"/{e_val}" if e_val else "")
+        parts.append(f"{n}({m_str}{e_str})")
+    return " → ".join(parts)
+
+
+def render_spoken_guide(reg: dict[str, Any], me: Optional[str] = None) -> dict[str, Any]:
+    """Build natural Chinese spoken triggers + route table for all built-in & user scenes."""
+    host = hr.detect_host_member(reg, me)
+    short = {n: m.get("short") or n for n, m in (reg.get("members") or {}).items()}
+    scenes = list_scenes()
+    items: list[dict[str, Any]] = []
+    lines: list[str] = [
+        f"当前宿主：{host or '未识别（可传 --me）'} | 场景目录：{hr.config_path().parent / 'scenes'}（用户覆盖） -> {BUILTIN_SCENES_DIR}（内置）",
+        "",
+        "口语触发与默认安排：",
+    ]
+    for sc in scenes:
+        order = member_order_for_scene(reg, sc, host)
+        lead = short.get(order[0], order[0]) if order else "其他模型"
+        spoken = sc["say"].format(who=lead) if sc.get("say") else f"用 {sc['id']} 场景找 {lead}"
+        route = format_scene_route_line(reg, sc, host)
+        tag = " [用户自定义]" if sc.get("is_user_override") else ""
+        lines.append(f"- 「{spoken}」 -> 场景 `{sc['id']}`「{sc['name']}」{tag}（{'可写' if sc['write'] else '只读'}）")
+        lines.append(f"  路由：{route} | 说明：{sc['gist']}")
+        items.append(
+            {
+                "id": sc["id"],
+                "name": sc["name"],
+                "spoken_example": spoken,
+                "access": "write" if sc["write"] else "read",
+                "diff": sc["diff"],
+                "max_rounds": sc["max_rounds"],
+                "order": order,
+                "route_summary": route,
+                "source_path": sc.get("source_path", ""),
+                "is_user_override": bool(sc.get("is_user_override")),
+            }
+        )
+    lines.append("")
+    lines.append("调整方式：单次指定加 `--to/--model/--effort`；长期改默认用 `loopctl.py scene set <场景> --first <成员> --for <成员> --model M --effort E`。")
+    return {"ok": True, "me": host, "user_scenes_dir": str(hr.config_path().parent / "scenes"), "builtin_scenes_dir": str(BUILTIN_SCENES_DIR), "scenes": items, "guide_text": "\n".join(lines)}
+
+
+def match_spoken_scene(text: str) -> dict[str, Any]:
+    """Match natural Chinese/English spoken intent to a scene id (including custom scenes)."""
+    q = (text or "").strip().lower()
+    rules: list[tuple[str, str]] = [
+        ("review", r"审(?:一下|查|核|阅).*(?:改动|代码|diff|pr|变更)|code\s*review|审改动|对抗审"),
+        ("plan", r"独立出(?:一份|一版)?(?:方案)?|各出(?:一份|一版)(?:方案)?|另出一版方案|盲出方案"),
+        ("check", r"(?:看|挑|审|评)(?:一下)?(?:我|这)?(?:份)?方案|查漏洞|盲审方案"),
+        ("work", r"交给.*(?:来做|去做|写|实现)|派活|派给.*做"),
+        ("ask", r"问问.*怎么看|咨询一下|第二视角|随便问"),
+    ]
+    for sid, pat in rules:
+        if re.search(pat, q, re.I):
+            return {"ok": True, "matched": True, "scene": sid, "reason": f"matched builtin spoken pattern for {sid}"}
+    # Fallback: match custom scene names or `say` phrases
+    for sc in list_scenes():
+        if sc["id"] in q or (sc["name"] and sc["name"].lower() in q):
+            return {"ok": True, "matched": True, "scene": sc["id"], "reason": f"matched scene name {sc['name']}"}
+    return {"ok": True, "matched": False, "scene": "ask", "reason": "no strict pattern matched; defaulting to ask"}
+
+
 def run_cast(
     scene_id: str,
     folder: Path,
@@ -289,7 +526,9 @@ def run_cast(
         def _invoke_one(member_name: str) -> dict[str, Any]:
             t0 = time.monotonic()
             try:
-                eff = effort or scene["effort"]
+                eff_model, eff_effort, firm_eff = resolve_scene_member_params(
+                    reg, scene, member_name, once_model=model, once_effort=effort
+                )
                 got = hr.call_registered_member(
                     reg,
                     member_name,
@@ -297,9 +536,9 @@ def run_cast(
                     prompt=full_prompt,
                     write=scene["write"],
                     exec_allowed=scene["exec"],
-                    model=model,
-                    effort=eff,
-                    firm_effort=bool(effort),
+                    model=eff_model,
+                    effort=eff_effort,
+                    firm_effort=firm_eff,
                     resume=resume_sid or None,
                     timeout_minutes=timeout_minutes,
                 )

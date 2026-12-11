@@ -1,6 +1,6 @@
 ---
 name: harness-loop
-description: Orchestrates multi-harness AI coding workflows across Antigravity (agy), Claude Code, Codex (incl. GPT-6.3-Astra), and extensible CLI/ACP harnesses with tmux live dashboards, isolated git worktree waves, zero-token monitoring, and bidirectional session traceability. Activate when planning doc packs, running parallel worktrees in tmux, consulting or delegating across harnesses, viewing logs, or auditing multi-milestone CUI-first deliveries.
+description: Orchestrates multi-harness AI coding workflows across Antigravity (agy), Claude Code, Codex (incl. GPT-6.3-Astra), and extensible CLI/ACP harnesses with tmux live dashboards, isolated git worktree waves, declarative scenes (plan/check/work/review/ask), zero-token monitoring, and bidirectional session traceability. Activate when planning doc packs, running parallel worktrees in tmux, consulting or delegating across harnesses, or on natural spoken requests like "让 GPT 审一下改动", "也让 Gemini 独立出一份方案", "让某某看看方案", "这块交给 Codex 做", "问问另一个模型", "以后审改动默认找 Codex", "自定义场景".
 metadata:
   short-description: Multi-harness tmux loop, worktree waves, and traceable audit
 ---
@@ -57,7 +57,8 @@ metadata:
 | `loopctl.py harness` | **多 Harness 注册表（15+ CLI/ACP 扫描/添加/探针/模型）** | `scan \| show \| add <name> <kind> [--env-file f] -- <cmd...> \| remove \| models <name> \| test [names...] \| reset` |
 | `loopctl.py worktree` | **托管 Git Worktree 与多方案竞跑对比（Arena）** | `create --name n \| list \| diff --name n \| compare --names a,b [--check-cmd c] \| merge --name n \| cleanup --name n [--delete-branch]` |
 | `loopctl.py checkpoint` | **隐藏 Git Ref 无污染回合快照与回滚** | `save --label lbl \| list \| diff --from-ref r1 --to-ref r2 \| restore --ref r` |
-| `loopctl.py cast` | **声明式场景快捷调用（`plan/check/work/review/ask`）** | `<scene> --repo <d> (--task\|--task-file) [--to a,b] [--me h] [--resume m:sid] [--diff base] [--with-learnings] [--force] --json` |
+| `loopctl.py cast` | **声明式场景快捷调用（`plan/check/work/review/ask`）** | `<scene> --repo <d> (--task\|--task-file) [--to a,b] [--me h] [--resume m:sid] [--diff base] [--model m] [--effort e] [--with-learnings] [--force] --json` |
+| `loopctl.py scene` | **口语场景菜单、按场景持久化模型/深度与新建自定义场景** | `show [--me h] \| set <scene> [--first m] [--order a,b] [--for m --model M --effort E] \| new <id> ... \| match --text "..."` |
 | `loopctl.py handoff` | **跨 Harness 预算化交接 / 主控自我换班** | `--repo <d> ([--from-job id] --to <h> [--token-budget 16000] \| --coordinator [--doing-now txt]) --json` |
 | `loopctl.py task` | **Task DAG、行级审查闭环、待决策聚合与经验复利** | `add \| list \| ready \| move \| finding-add \| finding-resolve \| rework-brief \| decision-add \| decision-list \| decision-resolve \| retro \| learnings` |
 | `loopctl.py context` | **跨端上下文体积监测（250k/400k 轮换阈值）** | `--repo <d> [--hours 3] [--over 400000] --json` |
@@ -80,6 +81,25 @@ metadata:
 | `loopctl.py snippet` | 追加或升级项目 `AGENTS.md` 三行分工 | `[--append <repo>] [--update] [--json]` |
 | `loopctl.py doctor` | 自检各 CLI、`tmux` 与软链 | `[--json]` |
 | `audit_commits.py` | 7 项工程纪律与多里程碑审计 | `--repo <dir> --base <sha> [--stage full\|cui] [--skip-worktree-check] --json` |
+
+---
+
+## 3.5 口语驱动场景文件夹（`scenes/`，对标 `agent-cast`）
+
+内置场景存放在 Skill 根目录 `scenes/`（用户自定义或覆盖文件存放在 `~/.config/harness-loop/scenes/`，升级 Skill 永不覆盖）。收到用户日常口语直接映射执行，无需用户背命令：
+
+| 日常口语示例 | 对应场景 | 默认模式与自动护栏 | 实际执行命令 |
+|---|---|---|---|
+| “这个方案也让 Gemini 独立出一份” | `plan` | 只读盲出方案（不传己方草稿）+ 事后防篡改 | `loopctl.py cast plan --repo <r> --task ...` |
+| “让 GPT 看看我的方案有没有漏洞” | `check` | 只读、不跑项目代码、最多 2 轮复核 | `loopctl.py cast check --repo <r> --task ...` |
+| “这块独立模块交给 Codex 去做” | `work` | 可写、强制检查干净目录/worktree | `loopctl.py cast work --repo <r> --workdir <wt> --task ...` |
+| “让 GPT 审一下刚才的改动” | `review` | 只读、自动附带未提交改动及新建未跟踪文件 diff、最多 2 轮 | `loopctl.py cast review --repo <r> --task ...` |
+| “问问另一个模型怎么看” | `ask` | 快速只读第二视角咨询 | `loopctl.py cast ask --repo <r> --task ...` |
+| “看看现在默认都是怎么安排的” | — | 输出全部场景口语菜单、成员顺位与生效模型/深度 | `loopctl.py scene show` |
+| “以后审改动默认找 Codex，用 xhigh” | — | 持久化写入 `~/.config/harness-loop/registry.json`（单次“这次”则只传 `cast --to --model --effort`） | `loopctl.py scene set review --first codex --for codex --effort xhigh` |
+| “帮我加一个‘审文案’的专属场景” | — | 写入 `~/.config/harness-loop/scenes/copy-review.md` | `loopctl.py scene new copy-review --name 审文案 ...` |
+
+模型与深度解析遵循四层优先级：**本次 `cast --model/--effort` > 场景专属 `scene set --for` > 成员默认配置 > 场景默认 `effort`**。
 
 ---
 

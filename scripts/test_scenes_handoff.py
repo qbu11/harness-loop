@@ -223,6 +223,48 @@ class TestScenesHandoffAndWatchLinkage(unittest.TestCase):
         manifest_after = loopctl.load_manifest(run_dir)
         self.assertEqual(manifest_after["phase"], "ESCALATED")
 
+    def test_scene_set_four_tier_precedence_custom_new_and_spoken_match(self) -> None:
+        hr.add_member("alpha", "acp", [sys.executable, str(self.echo_bin)], model="member-default-m", effort="low")
+        hr.add_member("beta", "acp", [sys.executable, str(self.echo_bin)])
+
+        # 1. Persist per-scene priority and per-member model/effort
+        s_res = sh.set_scene_config("review", first="beta", for_member="alpha", model="scene-m", effort="xhigh")
+        self.assertEqual(s_res["effective_order"][0], "beta")
+
+        reg = hr.load_registry()
+        sc = sh.load_scene("review")
+        # Tier 2 (scene set) overrides Tier 3 (member default)
+        m1, e1, firm1 = sh.resolve_scene_member_params(reg, sc, "alpha")
+        self.assertEqual((m1, e1, firm1), ("scene-m", "xhigh", True))
+        # Tier 1 (once override) beats Tier 2
+        m0, e0, firm0 = sh.resolve_scene_member_params(reg, sc, "alpha", once_model="once-m", once_effort="medium")
+        self.assertEqual((m0, e0, firm0), ("once-m", "medium", True))
+        # Reset via 'default' falls back to Tier 3 (member default)
+        sh.set_scene_config("review", for_member="alpha", model="default", effort="default")
+        reg2 = hr.load_registry()
+        m2, e2, _ = sh.resolve_scene_member_params(reg2, sc, "alpha")
+        self.assertEqual((m2, e2), ("member-default-m", "low"))
+
+        # 2. Create custom user scene under user config scenes/ dir
+        created = sh.create_user_scene(
+            "copy-review",
+            name="审文案",
+            access="read",
+            when="页面文案定稿前",
+            say="让 {who} 审一下这页文案",
+            body="从普通读者角度检查文案，不准写工程师腔。",
+            prefer=["alpha", "beta"],
+        )
+        self.assertTrue(Path(created["path"]).is_file())
+        guide = sh.render_spoken_guide(reg2)
+        self.assertIn("审文案", guide["guide_text"])
+        self.assertIn("让 alpha 审一下这页文案", guide["guide_text"])
+
+        # 3. Spoken matcher resolves built-in & custom scenes
+        self.assertEqual(sh.match_spoken_scene("让 GPT 审一下刚才的改动")["scene"], "review")
+        self.assertEqual(sh.match_spoken_scene("这个方案也让 Gemini 独立出一份")["scene"], "plan")
+        self.assertEqual(sh.match_spoken_scene("帮我做一下审文案")["scene"], "copy-review")
+
 
 if __name__ == "__main__":
     unittest.main()
