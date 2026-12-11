@@ -1,13 +1,13 @@
 ---
 name: harness-loop
-description: Orchestrates multi-harness AI coding workflows across Antigravity (agy), Claude Code, Codex (incl. GPT-6.2-Sol), and extensible CLI/ACP harnesses with tmux live dashboards, isolated git worktree waves, zero-token monitoring, and bidirectional session traceability. Activate when planning doc packs, running parallel worktrees in tmux, consulting or delegating across harnesses, viewing logs, or auditing multi-milestone CUI-first deliveries.
+description: Orchestrates multi-harness AI coding workflows across Antigravity (agy), Claude Code, Codex (incl. GPT-6.2-Astra), and extensible CLI/ACP harnesses with tmux live dashboards, isolated git worktree waves, zero-token monitoring, and bidirectional session traceability. Activate when planning doc packs, running parallel worktrees in tmux, consulting or delegating across harnesses, viewing logs, or auditing multi-milestone CUI-first deliveries.
 metadata:
   short-description: Multi-harness tmux loop, worktree waves, and traceable audit
 ---
 
 # 多 Harness 动态闭环与 Tmux 并行编排工作流（`harness-loop`）
 
-本 Skill 用于协调多个 AI 编程 Harness 协同开发——内置 **Antigravity（`agy`）**、**Claude Code（`claude`）** 与 **Codex（`codex`，含 `gpt-6.2-sol`）**，角色花名册、共享台账 `.agent-loop/` 与 `tmux` 编排均与具体 Harness 解耦，可平顺扩展更多 CLI/ACP Harness。
+本 Skill 用于协调多个 AI 编程 Harness 协同开发——内置 **Antigravity（`agy`）**、**Claude Code（`claude`）** 与 **Codex（`codex`，默认 `gpt-6.2-astra` `xhigh`）**，角色花名册、共享台账 `.agent-loop/` 与 `tmux` 编排均与具体 Harness 解耦，可平顺扩展更多 CLI/ACP Harness。
 
 > **两条核心保障**：
 > 1. **全程 Tmux 可视化**：派发与咨询会话默认自动运行在 `hl-<slug>` `tmux` 会话中（Window 0 为总览看板，每个工作流占独立命名窗），随时 `tmux attach` 或 `loopctl.py tmux tail` 查进度；
@@ -86,7 +86,7 @@ metadata:
    - `consult`（同步只读评审）本身阻塞至目标端返回，若被转入后台任务同样直接等待退出通知，**严禁**再设 `schedule` 定时器或轮询。
 3. **默认继承目标 Harness 全局模型**：未显式指定模型时不传 `--model`/`-m`（例如 Claude Code 默认沿用用户当前切换的 `fable` / `opus` 或供应商默认模型），且绝不跨端传递认证或 Provider 环境变量。详细模型别名与多赛道用法见 [references/cross-harness-mesh.md](references/cross-harness-mesh.md)。
 4. **两级对抗审查、硬轮次熔断与纠错棘轮**：
-   - 用 Codex（推荐 `gpt-6.2-sol`）做合并前审查时，常规传 `--reasoning-effort high`，触及资金/计费、权限/登录、对外发信或关键持久化传 `xhigh`；仅“本次 Diff 直接引入、会导致真实故障且写清触发路径与 `文件:行号` 的高危项”判 `BLOCKING`，历史旧债标 `[TECH-DEBT]`、依赖多重罕见巧合的极端假设标 `[NON-BLOCKING]`，不连坐阻断。
+   - 用 Codex（默认 `gpt-6.2-astra`）做合并前审查时，默认传 `--reasoning-effort xhigh`（轻量脚本/快速复核可降为 `high`）；仅“本次 Diff 直接引入、会导致真实故障且写清触发路径与 `文件:行号` 的高危项”判 `BLOCKING`，历史旧债标 `[TECH-DEBT]`、依赖多重罕见巧合的极端假设标 `[NON-BLOCKING]`，不连坐阻断。
    - **硬轮次熔断（禁止无限开门禁/审查循环）**：`loopctl.py consult` 内置 `MAX_CONSULT_ROUNDS` 机械拦截（超限直接返回 `exit 2`，仅用户明确拍板后可传 `--force`）：
      - **内部工具/测试/CI/发布门禁脚本（`--review-scope tooling`，`scripts/`、`tests/`、`infra/`、`.agents/`、`.github/`、`docs/`）**：硬上限 **2 轮**（`high` 深度），`BLOCKING` 仅限“发错版本/环境、删库丢数据、核心链路假绿漏跑”，严禁对 fake/stub 极端并发巧合无限叠加 `rNN` 补丁轮次；到第 2 轮由主控对照交付 Spec 拍板收口。
      - **核心业务代码（`--review-scope business`）**：硬上限 **3 轮**；达 3 轮仍有新阻断时必须停下，按「交付 Spec 裁决：修 / 记 `[TECH-DEBT]` / 放行」交用户拍板，严禁自动开第 4 轮，也不得对门禁加固任务叠加 `/goal` 无限循环。
@@ -123,5 +123,5 @@ metadata:
 
 - **Antigravity（`agy`）**：默认任 **Architect + Post-Verifier + 体验官**——负责项目审查、撰写 PRD/Tech-Spec/Test-Plan/Handoff 规格包，用 `loopctl.py delegate`（默认跑进 `tmux` 总览看板与分窗）派活并挂 `loopctl.py watch` 后台守候等待退出通知（严禁设定时器或轮询），完工后独立四维终审、实机体验并向用户结项。
 - **Claude Code（`claude`，沿用当前全局默认模型，不传 `--model`）**：默认任 **Executor**（复杂需求默认首行 `ultracode`）——严格按规格包 CUI-First 分阶段施工与提交，遇口径疑问可 `loopctl.py consult` 取经，收口前自跑 `audit_commits.py` 并回写 `.agent-loop/LATEST.md`。
-- **Codex（`codex`，如 `GPT-6.2-Sol`）**：按用户指定任 **Executor / 审校顾问**——承担独立模块实现或合并前两级对抗性代码审校（可用 `--reasoning-effort high|xhigh` 分级，受 `MAX_CONSULT_ROUNDS` 硬上限保护：内部脚本/门禁 ≤2 轮、业务代码 ≤3 轮，达上限由主控对照 Spec 裁决或升级用户），保持原生会话可追溯（`codex resume`），进度与交付同步至 `.agent-loop/LATEST.md`。
+- **Codex（`codex`，默认 `GPT-6.2-Astra` `xhigh`）**：按用户指定任 **Executor / 审校顾问**——承担独立模块实现或合并前两级对抗性代码审校（默认 `--reasoning-effort xhigh`，轻量脚本可降为 `high`，受 `MAX_CONSULT_ROUNDS` 硬上限保护：内部脚本/门禁 ≤2 轮、业务代码 ≤3 轮，达上限由主控对照 Spec 裁决或升级用户），保持原生会话可追溯（`codex resume`），进度与交付同步至 `.agent-loop/LATEST.md`。
 ```

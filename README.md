@@ -1,6 +1,6 @@
 # harness-loop
 
-> 多 Harness 动态闭环协作与 `tmux` 并行编排 Skill —— 内置 **Antigravity (`agy`) ↔ Claude Code (`claude`) ↔ Codex (`codex`, 含 `GPT-6.2-Sol`)**，并可平顺扩展更多 CLI/ACP Harness。  
+> 多 Harness 动态闭环协作与 `tmux` 并行编排 Skill —— 内置 **Antigravity (`agy`) ↔ Claude Code (`claude`) ↔ Codex (`codex`, 默认 `GPT-6.2-Astra` `xhigh`)**，并可平顺扩展更多 CLI/ACP Harness。  
 > 纯 Python 3 标准库实现（零外部依赖）、全会话 `tmux` 实时可视化、零等待 Token 消耗。
 
 ---
@@ -59,7 +59,7 @@ curl -fsSL https://raw.githubusercontent.com/qbu11/harness-loop/main/install.sh 
 ```bash
 # 1. 初始化并绑定赛道模型（未显式指定则继承目标 CLI 全局默认）
 python3 -B ~/.agents/skills/harness-loop/scripts/loopctl.py init \
-  --repo . --slug my-feature --track backend_codex=codex:GPT-6.2-Sol --track frontend=claude --json
+  --repo . --slug my-feature --track backend_codex=codex:GPT-6.2-Astra --track frontend=claude --json
 
 # 2. 在隔离 worktree 派发并行任务（自动进 tmux + 看板）
 python3 -B ~/.agents/skills/harness-loop/scripts/loopctl.py delegate \

@@ -84,17 +84,17 @@ python3 -B ~/.agents/skills/harness-loop/scripts/audit_commits.py \
 - 深/浅双主题与大字版下的文字对比度、卡片对齐、零毛玻璃（`backdrop-filter: none`）；
 - 不同视口下宽屏分栏与窄屏降级是否无横向溢出、破图或乱码。
 
-### 跨端对抗性代码审查规范（推荐 Codex `gpt-6.2-sol`）
-重要分支或合并前，建议由独立后端审查模型（如 Codex `gpt-6.2-sol`）加扫一轮只读对抗审校（见 `doc-pack-templates.md §5`）：
-- **按风险分级选择推理深度**：
+### 跨端对抗性代码审查规范（默认 Codex `gpt-6.2-astra` `xhigh`）
+重要分支或合并前，建议由独立后端审查模型（默认 Codex `gpt-6.2-astra`，`xhigh`）加扫一轮只读对抗审校（见 `doc-pack-templates.md §5`）：
+- **按风险选择推理深度**：
   ```bash
-  # 常规变更（默认 high）
+  # 默认高深度对抗审查（xhigh）
   python3 -B ~/.agents/skills/harness-loop/scripts/loopctl.py consult \
-    --repo "<repo>" --from agy --to codex --model gpt-6.2-sol --reasoning-effort high --prompt-file "<review.md>" --json
+    --repo "<repo>" --from agy --to codex --model gpt-6.2-astra --reasoning-effort xhigh --prompt-file "<review.md>" --json
 
-  # 触及资金/计费、权限与登录、对外发消息或关键外部/持久化数据写入（升至 xhigh）
+  # 轻量工具脚本或快速二审（可选降为 high）
   python3 -B ~/.agents/skills/harness-loop/scripts/loopctl.py consult \
-    --repo "<repo>" --from agy --to codex --model gpt-6.2-sol --reasoning-effort xhigh --prompt-file "<review.md>" --json
+    --repo "<repo>" --from agy --to codex --model gpt-6.2-astra --reasoning-effort high --prompt-file "<review.md>" --json
   ```
 - **两级发现标准**：
   - **阻断项（Blocking）**：仅当问题会导致算错钱、数据丢失或损坏、越权或登录鉴权漏洞、对外错发消息或错写关键外部数据、发布或核心链路事故，或破坏显式契约/测试，**且审查者能写清具体触发路径与 `文件:行号`** 时，才判为阻断；

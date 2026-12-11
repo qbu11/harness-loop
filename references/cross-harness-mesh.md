@@ -47,7 +47,7 @@
 # 1. 初始化闭环并声明各赛道默认分工
 python3 -B "$HOME/.agents/skills/harness-loop/scripts/loopctl.py" init \
   --repo "<repo>" --slug "<slug>" --agy-id "<agy-id>" \
-  --track backend_claude=claude --track backend_codex=codex:GPT-6.2-Sol \
+  --track backend_claude=claude --track backend_codex=codex:GPT-6.2-Astra \
   --track frontend=claude --json
 
 # 2. 在两个隔离 Git Worktree 中并波派活（自动进入 tmux 分窗 + 看板）
@@ -68,14 +68,15 @@ python3 -B "$HOME/.agents/skills/harness-loop/scripts/loopctl.py" watch \
 
 | Harness | 常见简称 | 真实 CLI slug | 说明 |
 |---|---|---|---|
-| **Codex** | `GPT-6.2-Sol` / `6.2-sol` | `gpt-6.2-sol` | 复杂后端实现、对抗性代码审校 |
-| **Codex** | `GPT-6.2-Astra` / `GPT-6-Astra` | `gpt-6.2-astra` / `gpt-6-astra` | 高推理深度设计/审校 |
+| **Codex** | `GPT-6.2-Astra` / `6.2-astra` | `gpt-6.2-astra` | **默认主力**：高推理深度实现、设计、对抗性代码审校（默认 `xhigh`） |
+| **Codex** | `GPT-6.2-Sol` / `6.2-sol` | `gpt-6.2-sol` | 备选后端实现与代码审校 |
+| **Codex** | `GPT-6-Astra` | `gpt-6-astra` | 上代 Astra 型号 |
 | **Codex** | `Codex Auto Review` | `codex-auto-review` | 独立只读审校 |
 | **Antigravity** | `Gemini 4 Neon XHigh` / `Claude Opus 5.5 High` | `gemini-4-neon-xhigh` / `claude-opus-5-5-high` | 架构、文档包、终审 |
 | **Claude Code** | `fable` / `opus` / `sonnet` | **默认不传 `--model`** | 自动沿用用户当前切换的全局/供应商默认模型；仅在用户明确指定时传 `--model` |
 
 > 显式指定的模型若在目标客户端不可用，CLI 返回非零时 `loopctl.py` 立即报错并拒绝绑定会话，不静默替换模型。  
-> Codex `consult`/`delegate` 另支持 `--reasoning-effort <low|medium|high|xhigh>`（映射为 `-c model_reasoning_effort="<level>"`），便于常规审查用 `high`、高危逻辑升至 `xhigh`。
+> Codex `consult`/`delegate` 另支持 `--reasoning-effort <low|medium|high|xhigh>`（映射为 `-c model_reasoning_effort="<level>"`），全局默认 `xhigh`，轻量工具脚本审查可按需传 `high`。
 
 ### 派活粒度与独立盲审协作原则
 1. **派活粒度门槛**：几十行以内的小改、修审查指出的局部问题、或需要与页面频繁来回对接口的微调，由主控端直接完成；只将接口边界已定死、与页面解耦的独立成块模块（后端服务、算法、数据处理、性能优化、复杂多步浏览器操作）派给子执行端，避免跨端写提示词与验收的成本高过改动本身。

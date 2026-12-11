@@ -179,9 +179,9 @@ Post-Verifier 独立审查发现以下问题，请在 `<workdir>` 逐条修复�
 
 ---
 
-## 5. 跨端对抗性审查提示词模板（只读 `consult`，推荐 Codex `gpt-6.2-sol`）
+## 5. 跨端对抗性审查提示词模板（只读 `consult`，默认 Codex `gpt-6.2-astra` `xhigh`）
 
-> 适用场景：分支合并或核心改动落地前由独立审查端过一遍；常规改动传 `--reasoning-effort high`，触及资金/计费、权限/登录、对外发消息或关键数据写入传 `--reasoning-effort xhigh`。受 `MAX_CONSULT_ROUNDS` 硬上限保护（内部脚本/测试/门禁 ≤2 轮，业务代码 ≤3 轮）。
+> 适用场景：分支合并或核心改动落地前由独立审查端过一遍；默认 `--reasoning-effort xhigh`（轻量内部脚本或快速二审可按需用 `high`）。受 `MAX_CONSULT_ROUNDS` 硬上限保护（内部脚本/测试/门禁 ≤2 轮，业务代码 ≤3 轮）。
 
 ```text
 请作为独立代码审查员，只读审查 `<repo_path>` 中相对基线 `<base_commit>` 的完整改动（`git diff <base_commit>..HEAD` 及本次新增文件），严守 Diff-Scoped 边界，勿擅自改文件：
