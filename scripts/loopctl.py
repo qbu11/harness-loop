@@ -41,6 +41,11 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 import provider_failover as pf  # noqa: E402
 import exit_policy as ep_mod  # noqa: E402
+import harness_registry as hr_mod  # noqa: E402
+import workspace_ops as wops_mod  # noqa: E402
+import scenes_handoff as sh_mod  # noqa: E402
+import workflow_board as wb_mod  # noqa: E402
+import v2_cli  # noqa: E402
 
 
 SKILL_NAME = "harness-loop"
@@ -6989,6 +6994,7 @@ def _evaluate_signoff_gate(
         blockers.append("缺少当前交付代次且匹配当前 HEAD 的实机体验记录 (event=ux_walkthrough)；纯后端/脚本任务可显式传 --skip-ux")
 
     contract_details: dict[str, Any] = {"contract_armed": False}
+    open_blocking_findings: list[dict[str, Any]] = []
     if run_dir is not None:
         ok_contract, contract_blockers, contract_details = ep_mod.check_contract_signoff_gate(
             run_dir,
@@ -6998,6 +7004,13 @@ def _evaluate_signoff_gate(
         )
         if not ok_contract:
             blockers.extend(contract_blockers)
+        if (run_dir / wb_mod.BOARD_FILENAME).exists():
+            open_blocking_findings = wb_mod.count_open_blocking_findings(run_dir)
+            if open_blocking_findings:
+                f_ids = ", ".join(str(f.get("id") or "?") for f in open_blocking_findings[:10])
+                blockers.append(
+                    f"任务板仍有 {len(open_blocking_findings)} 条未闭环 [BLOCKING] 审查项（{f_ids}），请先修复并 task finding-resolve 后再结项"
+                )
 
     details = {
         "verdict": cur_verdict,
@@ -7014,6 +7027,7 @@ def _evaluate_signoff_gate(
         "has_ux_walkthrough": has_ux,
         "skip_ux": skip_ux,
         "contract": contract_details,
+        "open_blocking_findings": open_blocking_findings,
     }
     return len(blockers) == 0, blockers, details
 
@@ -10376,6 +10390,25 @@ def cmd_consult(args: argparse.Namespace) -> int:
         )
         return 2
 
+    if args.to not in HARNESSES:
+        return v2_cli.consult_registered_member(
+            args,
+            repo,
+            run_dir,
+            workdir,
+            prompt_text,
+            helpers={"append_event": append_event},
+        )
+
+    if getattr(args, "attach_diff", False) and not args.dry_run:
+        _cdiff = wops_mod.collect_complete_diff(workdir, diff_base=None)
+        if _cdiff["has_diff"]:
+            prompt_text = prompt_text + "\n\n" + _cdiff["block"]
+
+    consult_before_snap: dict[str, Any] | None = (
+        None if (args.dry_run or getattr(args, "skip_tamper_check", False)) else wops_mod.snapshot_workspace(workdir)
+    )
+
     model = resolve_harness_model(manifest, args.to, args.model)
     reasoning_effort = (getattr(args, "reasoning_effort", "") or "").strip().lower()
     # Consult defaults to a fresh read-only session unless --session-id is explicitly requested
@@ -10957,8 +10990,15 @@ def cmd_consult(args: argparse.Namespace) -> int:
         body=reply_text,
         extra=fb_extra,
     )
+    tamper_info: dict[str, Any] | None = None
+    guard_triggered = False
+    if consult_before_snap is not None:
+        consult_after_snap = wops_mod.snapshot_workspace(workdir)
+        tamper_info = wops_mod.detect_workspace_tampering(consult_before_snap, consult_after_snap)
+        guard_triggered = bool(tamper_info.get("tampered"))
+
     out: dict[str, Any] = {
-        "ok": True,
+        "ok": not guard_triggered,
         "job_id": job_id,
         "from": args.from_role,
         "to": args.to,
@@ -10970,10 +11010,14 @@ def cmd_consult(args: argparse.Namespace) -> int:
         "reply": reply_text,
         "dialogue_md": str(run_dir / DIALOGUE_FILE),
     }
+    if tamper_info is not None:
+        out["tamper_check"] = tamper_info
+        if guard_triggered:
+            out["guard_triggered"] = True
     if tmux_info:
         out["tmux_target"] = tmux_info.get("tmux_target")
     print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else reply_text)
-    return 0
+    return 3 if guard_triggered else 0
 
 
 def _find_rework_session_for_workdir(
@@ -11033,9 +11077,6 @@ def cmd_delegate(args: argparse.Namespace) -> int:
         r_spec = (manifest.get("roster") or {}).get(args.role_name)
         if isinstance(r_spec, dict) and r_spec.get("harness"):
             to_harness = str(r_spec["harness"])
-    if to_harness not in HARNESSES:
-        raise ValueError(f"Specify --to <{'|'.join(HARNESSES)}> or valid --track")
-
     workdir = Path(args.workdir).resolve() if getattr(args, "workdir", "") else repo
     if not workdir.exists():
         raise FileNotFoundError(f"Workdir not found: {workdir}")
@@ -11045,6 +11086,28 @@ def cmd_delegate(args: argparse.Namespace) -> int:
     if not prompt_text.strip():
         print(json.dumps({"ok": False, "error": "empty prompt"}, ensure_ascii=False), file=sys.stderr)
         return 1
+
+    if getattr(args, "with_learnings", False):
+        _lhits = wb_mod.search_learnings(repo, prompt_text)
+        _lblock = wb_mod.format_learnings_injection(_lhits)
+        if _lblock:
+            prompt_text = _lblock + "\n\n" + prompt_text
+
+    if to_harness not in HARNESSES:
+        return v2_cli.delegate_registered_member(
+            args,
+            repo,
+            run_dir,
+            workdir,
+            to_harness,
+            prompt_text,
+            helpers={
+                "append_event": append_event,
+                "manifest_lock": _manifest_lock,
+                "load_manifest": load_manifest,
+                "save_manifest": save_manifest,
+            },
+        )
 
     model = resolve_harness_model(manifest, to_harness, args.model, role_name=args.role_name, track=track or None)
     reasoning_effort = (getattr(args, "reasoning_effort", "") or "").strip().lower()
@@ -17763,6 +17826,26 @@ def cmd_watch(args: argparse.Namespace) -> int:
             summary_out["failover_history"] = wave_failover_history
         if wave_failover_exhausted:
             summary_out["failover_exhausted"] = True
+        wave_ep_sync = v2_cli.sync_watch_exit_policy(
+            repo,
+            run_dir,
+            reason=overall_reason,
+            harness="wave",
+            job_id=wave_arg or "wave",
+            diagnostic={"failed": failed_cnt, "stalled": stalled_cnt, "timeout": timeout_cnt},
+            last_msg=None,
+            auto_escalate=bool(getattr(args, "auto_escalate", False)),
+            notify=bool(getattr(args, "notify", False)),
+            helpers={
+                "manifest_lock": _manifest_lock,
+                "load_manifest": load_manifest,
+                "save_manifest": save_manifest,
+                "append_event": append_event,
+                "git_head_full": git_head_full,
+            },
+        )
+        if wave_ep_sync and wave_ep_sync.get("exit_decision"):
+            summary_out["exit_decision"] = wave_ep_sync["exit_decision"]
         if args.json:
             print(json.dumps(summary_out, ensure_ascii=False, indent=2))
         else:
@@ -17939,6 +18022,27 @@ def cmd_watch(args: argparse.Namespace) -> int:
             cp_file = str((latest_job or {}).get("checkpoint_file") or "")
             if not cp_file and failover_history:
                 cp_file = str(failover_history[-1].get("checkpoint_md") or "")
+            single_ep_sync = v2_cli.sync_watch_exit_policy(
+                repo,
+                run_dir,
+                reason=res["reason"],
+                harness=harness,
+                job_id=tracker.job_id,
+                diagnostic=res["diagnostic"],
+                last_msg=res["last_msg"],
+                auto_escalate=bool(getattr(args, "auto_escalate", False)),
+                notify=bool(getattr(args, "notify", False)),
+                helpers={
+                    "manifest_lock": _manifest_lock,
+                    "load_manifest": load_manifest,
+                    "save_manifest": save_manifest,
+                    "append_event": append_event,
+                    "git_head_full": git_head_full,
+                },
+            )
+            single_diag = dict(res["diagnostic"]) if isinstance(res["diagnostic"], dict) else ({"detail": res["diagnostic"]} if res["diagnostic"] else {})
+            if single_ep_sync and single_ep_sync.get("exit_decision"):
+                single_diag["exit_decision"] = single_ep_sync["exit_decision"]
             return _emit_watch_result(
                 reason=res["reason"],
                 exit_code=res["exit_code"],
@@ -17951,7 +18055,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 synced=synced,
                 commits_since_base=commits_since_base,
                 last_msg=res["last_msg"],
-                diagnostic=res["diagnostic"],
+                diagnostic=single_diag or res["diagnostic"],
                 as_json=bool(args.json),
                 workdir=workdir,
                 job_id=tracker.job_id,
@@ -17982,6 +18086,27 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     keep_runtime=True,
                 )
                 to_res = _apply_authoritative_watch_terminal(to_res, upd_to_s)
+            to_ep_sync = v2_cli.sync_watch_exit_policy(
+                repo,
+                run_dir,
+                reason=to_res["reason"],
+                harness=harness,
+                job_id=tracker.job_id,
+                diagnostic=to_res.get("diagnostic"),
+                last_msg=None,
+                auto_escalate=bool(getattr(args, "auto_escalate", False)),
+                notify=bool(getattr(args, "notify", False)),
+                helpers={
+                    "manifest_lock": _manifest_lock,
+                    "load_manifest": load_manifest,
+                    "save_manifest": save_manifest,
+                    "append_event": append_event,
+                    "git_head_full": git_head_full,
+                },
+            )
+            to_diag = dict(to_res.get("diagnostic") or {})
+            if to_ep_sync and to_ep_sync.get("exit_decision"):
+                to_diag["exit_decision"] = to_ep_sync["exit_decision"]
             return _emit_watch_result(
                 reason=to_res["reason"],
                 exit_code=to_res["exit_code"],
@@ -17994,7 +18119,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 synced=False,
                 commits_since_base=commits_since_base,
                 last_msg=None,
-                diagnostic=to_res.get("diagnostic"),
+                diagnostic=to_diag,
                 as_json=bool(args.json),
                 workdir=workdir,
                 job_id=tracker.job_id,
@@ -19180,7 +19305,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cons.add_argument("--workdir", default="")
     p_cons.add_argument("--run-id", default=None)
     p_cons.add_argument("--from", dest="from_role", choices=ROLES_WITH_USER, required=True)
-    p_cons.add_argument("--to", choices=HARNESSES, required=True)
+    p_cons.add_argument("--to", required=True, help="Target harness (agy/claude/codex or any member in harness registry)")
     p_cons.add_argument("--provider", default="", help="Optional CC Switch provider selector (ID or name)")
     p_cons.add_argument("--model", default=None)
     p_cons.add_argument(
@@ -19195,6 +19320,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cons.add_argument("--prompt-file", default="")
     p_cons.add_argument("--summary", default="")
     p_cons.add_argument("--timeout", type=int, default=300)
+    p_cons.add_argument("--attach-diff", action="store_true", help="Auto-attach complete uncommitted diff (incl. untracked files)")
+    p_cons.add_argument("--skip-tamper-check", action="store_true", help="Disable post-consult read-only directory snapshot verification")
     p_cons.add_argument(
         "--review-scope",
         choices=("auto", "business", "tooling"),
@@ -19219,7 +19346,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_del.add_argument("--workdir", default="")
     p_del.add_argument("--run-id", default=None)
     p_del.add_argument("--from", dest="from_role", choices=ROLES_WITH_USER, required=True)
-    p_del.add_argument("--to", choices=HARNESSES, required=False, default="")
+    p_del.add_argument("--to", required=False, default="", help="Target harness (agy/claude/codex or registered member)")
+    p_del.add_argument("--with-learnings", action="store_true", help="Auto-inject relevant lessons from .agent-loop/learnings.md")
     p_del.add_argument("--role-name", default="executor")
     p_del.add_argument("--track", default="")
     p_del.add_argument("--wave", default="")
@@ -19334,6 +19462,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--recovery-mode", choices=RECOVERY_MODES, default="", help="Session recovery mode (auto|resume|checkpoint)")
     p_watch.add_argument("--max-failovers", type=int, default=0, help="Max provider failovers (default from manifest or 2)")
     p_watch.add_argument("--resume-probe-seconds", type=float, default=4.0, help="Seconds to probe Tier-1 native resume before auto-downgrade")
+    p_watch.add_argument("--auto-escalate", action="store_true", help="Auto-record ESCALATED event when exit-policy decides ESCALATE")
+    p_watch.add_argument("--notify", action="store_true", help="Send macOS / Webhook notification on watch completion or failure")
     p_watch.add_argument("--json", action="store_true")
     p_watch.set_defaults(func=cmd_watch)
 
@@ -19491,6 +19621,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--json", action="store_true")
     p_doc.set_defaults(func=cmd_doctor)
 
+    v2_cli.register_v2_subcommands(
+        sub,
+        helpers={
+            "resolve_run_dir": resolve_run_dir,
+            "load_manifest": load_manifest,
+            "read_prompt_or_body": read_prompt_or_body,
+        },
+    )
+
     return parser
 
 
@@ -19499,6 +19638,9 @@ def main() -> int:
     args = parser.parse_args()
     try:
         return int(args.func(args))
+    except (hr_mod.RegistryError, wops_mod.WorkspaceError, sh_mod.SceneHandoffError, wb_mod.BoardError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return int(getattr(exc, "code", 1) or 1)
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1

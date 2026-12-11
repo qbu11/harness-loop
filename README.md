@@ -45,6 +45,12 @@ curl -fsSL https://raw.githubusercontent.com/qbu11/harness-loop/main/install.sh 
 7. **CC Switch 上游故障转移与两级会话断点恢复**
    - 直接以只读 SQLite 读取 `~/.cc-switch/cc-switch.db`，支持用户指定备选供应商链（`providers set-fallback`）、运行中嫌慢手动热切（`failover --to-provider ...`）及 `watch --auto-failover` 自动兜底。
    - 使用隔离 `0600` 运行时（不改全局配置、仓库零密钥），并在原生 `--resume` 跨上游报错时自动降级为确定性 `CHECKPOINT-*.md` 断点续传。
+8. **v2 全链路扩展：15+ CLI/ACP 注册表、Worktree Arena、隐藏 Checkpoints、场景编排、Task DAG 与 MCP/实时看板**
+   - **可扩展注册表 + 纯标准库 ACP 客户端（`harness`）**：内置 `agents.json` 覆盖 15 个主流 CLI/ACP Agent，支持 `--env-file` 派生多模型成员、宿主会话变量净化、协议层只读拦截、并发能力探针与失败冷却；`consult` / `delegate` 无缝支持全部注册成员。
+   - **托管 Worktree & 隐藏 Git Ref Checkpoints（`worktree` / `checkpoint`）**：一键建删/竞跑对比（Arena Compare + 验收命令跑分）/择优合并；隐藏引用 `refs/harness-loop/checkpoints/...` 无污染快照与无损隔离恢复；只读调用事后快照防篡改（Exit Code 3）与未跟踪文件完整 diff 自动打包。
+   - **声明式场景 `cast` + 预算化跨端 `handoff` + `watch` 自动熔断联动**：内置 5 个场景模板（支持 `~/.config/harness-loop/scenes/` 覆盖）；16k token 预算跨 Harness 无缝接力（永不截断原始需求与新指令）；`watch` 异常自动写入 `exit_policy` Reaction 触发三态熔断与通知。
+   - **Task DAG 任务板、行级审查闭环与经验复利（`task`）**：`depends_on` 依赖调度、未闭环 `BLOCKING` finding 阻断 `signoff`、`retro` 沉淀跨运行 `.agent-loop/learnings.md` 并自动检索注入。
+   - **Stdio MCP Server + Loopback Hook 接收器 + 轻量实时看板（`mcp` / `serve` / `hooks` / `notify`）**：零依赖对外暴露 10 个 MCP 工具、127.0.0.1 Bearer 鉴权 Hook 接收器（250ms 防抖）、零外链浏览器实时控制台与 macOS/飞书 Webhook 通知。
 
 ---
 
@@ -82,6 +88,9 @@ python3 -B ~/.agents/skills/harness-loop/scripts/loopctl.py view --codex-id <id>
 ```text
 harness-loop/
 ├── SKILL.md                             # 主规范入口
+├── agents.json                          # 15 个内置 CLI/ACP Agent 注册清单
+├── scenes/                              # 5 个内置声明式场景模板（plan/check/work/review/ask）
+├── docs/                                # v2 四项目对标 PRD 与分阶段实施计划
 ├── agents/openai.yaml                   # Agents UI 元数据
 ├── install.sh                           # macOS/Linux 一键安装与软链脚本
 ├── references/
@@ -89,15 +98,21 @@ harness-loop/
 │   ├── doc-pack-templates.md            # 六件套文档骨架 + 3 套执行提示词 + 返工模板
 │   ├── exit-policy-and-circuit-breaker.md # 退出策略、三态熔断器、Reaction 与机器验收合约
 │   ├── provider-failover.md             # CC Switch 故障转移与两级会话断点恢复手册
+│   ├── v2-capabilities-guide.md         # v2 新增能力速查与接入指南
 │   └── verifier-and-ux-playbook.md      # tmux/watch 守候 + 四维终审 + 实机用户体验
 └── scripts/
-    ├── loopctl.py                       # 核心引擎（init/delegate/consult/contract/react/evaluate-exit/watch/view）
+    ├── loopctl.py                       # 核心引擎（init/delegate/consult/watch/contract/react/view）
+    ├── v2_cli.py                        # v2 子命令路由与 watch↔exit_policy 联动胶水层
+    ├── harness_registry.py              # 多 Harness 注册表、内置 ACP 客户端、探针与冷却
+    ├── workspace_ops.py                 # Worktree 托管/竞跑对比、隐藏 Checkpoints、防篡改与完整 Diff
+    ├── scenes_handoff.py                # 声明式场景编排（cast）与预算化跨端交接（handoff）
+    ├── workflow_board.py                # Task DAG 任务板、行级审查闭环与经验复利
+    ├── mcp_server.py                    # 零依赖 Stdio JSON-RPC 2.0 MCP Server
+    ├── live_server.py                   # Loopback Hook HTTP 接收器、实时 Web 看板与通知派发
     ├── exit_policy.py                   # 三态熔断器、Reaction 指纹去重/覆盖清零与机器合约验证
     ├── provider_failover.py             # 只读 CC Switch 读取、0600 隔离运行时与断点快照构建
     ├── audit_commits.py                 # 多里程碑 CUI-First 与门禁审计
-    ├── test_loopctl.py                  # 核心编排隔离单测集
-    ├── test_exit_policy.py              # 退出策略、熔断器与合约防篡改隔离单测集
-    └── test_provider_failover.py        # 故障转移与断点恢复隔离单测集
+    └── test_*.py                        # 全套隔离单测与端到端行为回归集
 ```
 
 运行测试与环境自检：

@@ -52,11 +52,19 @@ metadata:
 |---|---|---|
 | `loopctl.py init` | 初始化闭环、花名册、赛道与退出策略 | `--repo <dir> --slug <slug> [--architect/--executor/--verifier] [--track k=h[:m]] [--max-rounds 2] [--max-wall-seconds 0] [--no-progress-limit 2] [--same-error-limit 2] [--max-infra-retries 4] [--require-contract] [--tmux-session s] --json` |
 | `loopctl.py set-roster` | 运行中动态改角色/赛道/模型 | `--repo <dir> [--executor ...] [--track k=h[:m]] --json` |
-| `loopctl.py delegate` | **派发写任务（默认进 tmux 窗）** | `--repo <dir> --from <h> [--workdir <wt>] [--wave w] [--track t] [--label lbl] [--to h] (--prompt\|--prompt-file) [--provider p] [--fallback csv] [--model m] [--reasoning-effort low\|medium\|high\|xhigh] [--rework] [--force] [--tmux\|--no-tmux] --json` |
-| `loopctl.py consult` | **只读跨端评审（默认进 tmux 窗，内置轮次熔断）** | `--repo <dir> [--workdir <wt>] --from <h> --to <h> [--provider p] [--model m] [--reasoning-effort low\|medium\|high\|xhigh] [--review-scope auto\|business\|tooling] [--max-consult-rounds N] [--force] (--prompt\|--prompt-file) [--no-tmux] --json` |
+| `loopctl.py delegate` | **派发写任务（默认进 tmux 窗，支持注册表扩展成员）** | `--repo <dir> --from <h> [--workdir <wt>] [--wave w] [--track t] [--label lbl] [--to h] [--with-learnings] (--prompt\|--prompt-file) [--provider p] [--fallback csv] [--model m] [--reasoning-effort low\|medium\|high\|xhigh] [--rework] [--force] [--tmux\|--no-tmux] --json` |
+| `loopctl.py consult` | **只读跨端评审（内置轮次熔断 + 只读防篡改 + 扩展 ACP）** | `--repo <dir> [--workdir <wt>] --from <h> --to <h> [--attach-diff] [--skip-tamper-check] [--provider p] [--model m] [--reasoning-effort low\|medium\|high\|xhigh] [--review-scope auto\|business\|tooling] [--max-consult-rounds N] [--force] (--prompt\|--prompt-file) [--no-tmux] --json` |
+| `loopctl.py harness` | **多 Harness 注册表（15+ CLI/ACP 扫描/添加/探针/模型）** | `scan \| show \| add <name> <kind> [--env-file f] -- <cmd...> \| remove \| models <name> \| test [names...] \| reset` |
+| `loopctl.py worktree` | **托管 Git Worktree 与多方案竞跑对比（Arena）** | `create --name n \| list \| diff --name n \| compare --names a,b [--check-cmd c] \| merge --name n \| cleanup --name n [--delete-branch]` |
+| `loopctl.py checkpoint` | **隐藏 Git Ref 无污染回合快照与回滚** | `save --label lbl \| list \| diff --from-ref r1 --to-ref r2 \| restore --ref r` |
+| `loopctl.py cast` | **声明式场景快捷调用（`plan/check/work/review/ask`）** | `<scene> --repo <d> (--task\|--task-file) [--to a,b] [--me h] [--resume m:sid] [--diff base] [--with-learnings] [--force] --json` |
+| `loopctl.py handoff` | **跨 Harness 预算化上下文交接（Portable Handoff）** | `--repo <d> [--from-job id] --to <h> [--instruction txt] [--token-budget 16000] [--with-learnings] --json` |
+| `loopctl.py task` | **Task DAG 看板、行级审查闭环与经验复利** | `add \| list \| ready \| move \| finding-add \| finding-resolve \| rework-brief \| retro \| learnings` |
+| `loopctl.py mcp` | **零依赖 Stdio MCP Server（供外部 Agent 直连）** | `--repo <dir>` |
+| `loopctl.py serve` / `hooks` / `notify` | **Loopback Hook 接收器、实时 Web 看板与通知** | `serve --repo <d> [--port 8765] \| hooks snippet --repo <d> \| notify --title t --message m [--webhook url] [--macos]` |
 | `loopctl.py providers` | **查看 CC Switch 上游 / 设备用链 / 清理** | `list [--harness h] [--queue-only] \| show --repo <d> \| set-fallback --harness h --providers csv \| cleanup` |
 | `loopctl.py failover` | **手动/故障热切上游并两级断点恢复** | `--repo <d> (--job-id id \| --harness h) [--to-provider p] [--recovery-mode auto\|resume\|checkpoint] [--reason txt] --json` |
-| `loopctl.py watch` | **零 Token 守候单任务/整波** | `--repo <dir> (--job-id id \| --wave w \| --jobs id1,id2 \| --all-active \| --harness h) [--auto-failover --fallback csv] [--stall-timeout 600] --json` |
+| `loopctl.py watch` | **零 Token 守候单任务/整波（自动联动退出策略与通知）** | `--repo <dir> (--job-id id \| --wave w \| --jobs id1,id2 \| --all-active \| --harness h) [--auto-failover --fallback csv] [--auto-escalate] [--notify] [--stall-timeout 600] --json` |
 | `loopctl.py tmux` | 看板、接入、抓屏、停止 | `status \| dashboard \| attach [--job-id id] \| tail [--job-id id] [--lines 40] \| stop (--job-id id\|--all)` |
 | `loopctl.py view` | **纯只读回放任意端会话全文** | `[--repo dir] [--target all\|dialogue\|claude\|codex\|agy] [--claude-id id] [--codex-id id] [--agy-id id] [--job-id id] [--last 10] [--full]` |
 | `loopctl.py inspect` | 结构化只读切片 + 同步交卷 | `--harness <agy\|claude\|codex> --repo <dir> [--workdir <wt>] [--job-id id] [--sync-ledger] --json` |
@@ -88,7 +96,8 @@ metadata:
    - 文档包骨架、三套执行官与对抗审查提示词模板见 [references/doc-pack-templates.md](references/doc-pack-templates.md)；
    - Tmux 监测、四维终审、两级审查标准与实机体验规范见 [references/verifier-and-ux-playbook.md](references/verifier-and-ux-playbook.md)。
 7. **上游故障转移与两级会话断点恢复**：通过 `providers list` 只读查询 CC Switch 配置，`providers set-fallback` / `failover` / `watch --auto-failover` 支持用户指定备用链与中转慢/断热切；先试隔离 `0600` 运行时原生 `--resume`，遇不兼容 400/签名报错自动降级为确定性 `CHECKPOINT-*.md` 断点续传，详见 [references/provider-failover.md](references/provider-failover.md)。
-8. **操作安全红线**：禁用 `rm`（清理用 `mv <path> ~/.Trash/`）；使用原生 `git`（不加 AI 署名、未经授权不 `git push`）。
+8. **操作安全红线**：禁用 `rm`（清理用 `mv <path> ~/.Trash/` 或 `git worktree remove`）；使用原生 `git`（不加 AI 署名、未经授权不 `git push`）。
+9. **v2 扩展能力手册**：多 Harness ACP 注册表、托管 Worktree/Arena 对比、隐藏 Git Ref Checkpoints、声明式场景 `cast`、跨端 `handoff`、Task DAG 与经验复利、MCP Server 及 Loopback Hook 实时看板详解见 [references/v2-capabilities-guide.md](references/v2-capabilities-guide.md)（架构 PRD 与实施计划见 `docs/`）。
 
 ---
 
