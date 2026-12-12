@@ -427,7 +427,7 @@ _COMMAND_PATTERNS: tuple[tuple[str, str], ...] = (
     ),
     (
         "setup",
-        r"(?:一键)?(?:安装|配置|初始化|挂载)(?:一下)?(?:环境|向导|mcp|hooks?|harness-loop)"
+        r"(?:一键)?(?:安装|配置|初始化|挂载)(?:一下)?(?:环境|向导|hooks?|harness-loop)"
         r"|(?:运行|跑一下)\s*setup"
         r"|(?<![a-z0-9_])(?:run\s+)?(?:setup|onboard(?:ing)?)(?![a-z0-9_])",
     ),

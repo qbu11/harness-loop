@@ -41,9 +41,9 @@
    - 复杂需求中任务之间存在先后依赖（`depends_on`）和流转状态（`todo → in_progress → in_review → rework → blocked → done`），缺少 Multica 式的结构化任务板状态机。
    - 审查返工依赖整段自由文本，缺少 Orca/T3 Code 式的行级 `file:line` 审查 finding 闭环表（区分 `BLOCKING / NON-BLOCKING / TECH-DEBT` 及 `open / fixed / wontfix` 状态）。
    - 闭环结束后踩坑教训散落在历史 `LATEST.md`，缺少 Multica 式的经验沉淀（`learnings.md`）与新任务自动检索注入。
-5. **短板五：缺少 MCP Server、实时 Hook 总线与非侵入看板/通知**
-   - 外部 Agent 调用 `harness-loop` 仍需拼装复杂 Shell 命令；缺少 T3 Code / Multica 式的标准 **stdio MCP Server**。
+5. **短板五：缺少实时 Hook 总线、本地实时看板与主动通知**
    - 进度观测依赖轮询日志与 `tmux attach`；缺少 Orca 式的 **Loopback HTTP Hook 接收器（Bearer Token）**、轻量本地 Web 实时看板与结项/熔断主动通知（macOS 通知 + Webhook/飞书机器人）。
+   - **架构边界决策**：`harness-loop` 坚持**纯 CLI + Skill + Hooks + 本地 Web Workbench**，**不引入也不注册任何 MCP Server**，避免占用宿主上下文与额外协议层复杂度。
 6. **短板六：跨端 GUI / 多机远程 Runtime / IM 双向交互（明确划入 v3 边界）**
    - 原生 Electron 桌面端、iOS/Android 移动 App、PostgreSQL 多人团队云、浏览器 Design Mode、SSH 多机远端 Daemon、飞书/Slack 双向审批 Bot 属于重运行时形态；`harness-loop` 坚持“零外部依赖核心 + 可选扩展”的边界，v2 先补齐协议与本地轻量服务底座，重运行时与远端多机归入 v3 演进路线图。
 
@@ -54,7 +54,7 @@
 ### 2.1 核心设计原则
 
 1. **零外部依赖底线不变**：v2 全部核心模块继续基于 Python 3.9+ 标准库与本机 `git` / `tmux`，不引入 `pip` 依赖、Node 构建链或数据库进程。
-2. **模块化演进，拒绝把 `loopctl.py` 堆成巨石**：新增能力按职责拆分为独立模块（`harness_registry.py`、`workspace_ops.py`、`scenes_handoff.py`、`workflow_board.py`、`mcp_server.py`、`live_server.py`），`loopctl.py` 仅作薄路由与兼容集成层。
+2. **模块化演进，拒绝把 `loopctl.py` 堆成巨石**：新增能力按职责拆分为独立模块（`harness_registry.py`、`workspace_ops.py`、`scenes_handoff.py`、`workflow_board.py`、`live_server.py`、`workbench_ui.py`、`setup_wizard.py`、`cli_picker.py`），`loopctl.py` 仅作薄路由与兼容集成层。
 3. **100% 向后兼容**：既有 `init / delegate / consult / watch / failover / contract / react / evaluate-exit / view / tmux / audit_commits` 接口与原有 85+ 测试全部保持通过。
 4. **安全与纪律不妥协**：沿用禁用 `rm`、绝不存明文密钥进仓库、`--env-file` 权限 `0600` 校验、严禁自动 `git push`、只读场景事后篡改即报警。
 
@@ -62,7 +62,7 @@
 
 | 期别 | 包含模块 | 交付状态 |
 |---|---|---|
-| **v2.0（本轮立即实现并验证）** | **M1** 多 Harness 注册表 + ACP 客户端 + 冷却/探针<br>**M2** Worktree 托管 + 多方案对比 + 隐藏 Git Ref Checkpoint + 只读防篡改 + 完整 Diff 打包<br>**M3** 声明式场景 `cast` + 跨 Harness 预算化 `handoff` + `watch ↔ exit_policy` 全自动联动<br>**M4** 结构化 Task DAG 任务板 + 行级审查闭环 + `learnings.md` 经验复利<br>**M5** 零依赖 Stdio MCP Server + Loopback Hook 接收器 + 轻量 Web 实时看板 + 通知派发器 | **本轮全量交付并单测通过** |
+| **v2.0（本轮立即实现并验证）** | **M1** 多 Harness 注册表 + ACP 客户端 + 冷却/探针<br>**M2** Worktree 托管 + 多方案对比 + 隐藏 Git Ref Checkpoint + 只读防篡改 + 完整 Diff 打包<br>**M3** 声明式场景 `cast` + 跨 Harness 预算化 `handoff` + `watch ↔ exit_policy` 全自动联动<br>**M4** 结构化 Task DAG 任务板 + 行级审查闭环 + `learnings.md` 经验复利<br>**M5** Loopback Hook 接收器 + 本地交互式 Web Workbench + 通知派发器（纯 CLI+Hooks，零 MCP） | **本轮全量交付并单测通过** |
 | **v3.0（后续演进规划，纳入 Roadmap）** | **R1** SSH 远端 Worktree 与 Relay Hook 转发（对标 Orca SSH / Multica 多机 Daemon）<br>**R2** 飞书/Slack/Telegram 双向 Bot 审批与远程触发（对标 Multica Channels / Orca Bots）<br>**R3** 定时 Autopilot / GitHub Webhook 触发器（对标 Multica Autopilots / T3 Workflows）<br>**R4** 浏览器元素拾取 Design Mode 插件桥接（对标 Orca Design Mode） | 写入 v3 演进架构设计，按需独立立项 |
 
 ---
@@ -96,9 +96,9 @@
 - **AC-14（行级审查项闭环）**：`loopctl.py task finding-add|finding-list|finding-resolve` 记录带 `file:line`、`severity (BLOCKING|NON-BLOCKING|TECH-DEBT)`、`root_cause`、`status (open|fixed|wontfix|deferred)` 的审查项；`task rework-brief` 自动聚合全部 `open` finding 生成精准定向返工提示词；`signoff` 前可检查是否仍有未闭环的 `BLOCKING` finding。
 - **AC-15（跨运行经验复利）**：`loopctl.py task retro --repo <r> [--save-learning]` 从本次运行的审查项、熔断事件与修复结论中提炼结构化经验写入 `<repo>/.agent-loop/learnings.md`（及可选全局 `~/.config/harness-loop/learnings.md`），后续 `cast` / `handoff` / `delegate` 支持 `--with-learnings` 按关键词自动检索相关踩坑条目注入上下文。
 
-### M5：零依赖 Stdio MCP Server、Loopback Hook 接收器与轻量实时看板
+### M5：Loopback Hook 接收器、本地实时 Web Workbench 与主动通知
 
-- **AC-16（纯标准库 Stdio MCP Server）**：`loopctl.py mcp [--repo <r>]` 实现 MCP JSON-RPC 2.0（`initialize`、`notifications/initialized`、`tools/list`、`tools/call`、`resources/list`、`resources/read`），暴露不少于 10 个结构化工具（`hl_status`、`hl_harness_scan`、`hl_cast`、`hl_worktree`、`hl_checkpoint`、`hl_handoff`、`hl_task_board`、`hl_evaluate_exit`、`hl_consult`、`hl_delegate`），任何 MCP 客户端零配置即连。
+- **AC-16（纯 CLI + Skill + Hooks 边界，已移除 MCP Server）**：明确放弃 Stdio MCP Server，不向任何宿主（Claude/Codex/Antigravity）注册 MCP 配置，统一通过 `harness-loop` CLI、Skill 指令与 Hooks 交互。
 - **AC-17（Loopback Hook HTTP 接收器 + 轻量 Web 实时看板）**：`loopctl.py serve --repo <r> [--port 0] [--token <t>]` 启动本地回环 HTTP 服务（仅绑定 `127.0.0.1`）：
   - `POST /api/hooks/event`（校验 `Authorization: Bearer <token>`）：接收外部 CLI Hook 实时事件（`PreToolUse / PostToolUse / Notify / WaitingApproval / Done`），250ms 防抖落盘至 `.agent-loop/<run>/live-hooks.json`；提供 `loopctl.py hooks snippet` 生成带 1.5s 超时防死锁的 Claude/Codex/AGY hook 配置片段。
   - `GET /` 与 `GET /api/state`：零构建单页 HTML 实时仪表盘，展示当前 Run、熔断器三态、Task DAG 看板、Worktree 列表、Checkpoints、最近 Hook 活动与 `LATEST.md` 日志，支持浏览器一键查看。
@@ -122,4 +122,4 @@
 1. **R1 远程 SSH Worktree & Relay Daemon**：基于 v2 `workspace_ops.py` 抽象执行端接口与 `live_server.py` 的 Hook 协议，增加 SSH 隧道转发与远端守护进程，实现笔记本休眠后云端续跑。
 2. **R2 飞书 / Slack / Telegram 双向审批 Bot**：在 v2 单向 `notify` Webhook 基础上，增加带签名校验的入站命令处理器，支持在群聊里 `@bot` 派单、审批 `--force` 放行或回复澄清问题。
 3. **R3 定时 Autopilot 与 GitHub PR/Issue Webhook 监听**：复用 v2 `workflow_board.py` 与 `exit_policy.py`，增加 cron 触发器（如每日巡检、依赖升级、PR Review 自动跟进）。
-4. **R4 浏览器 Design Mode 桥接**：通过 Chrome DevTools MCP 或轻量书签脚本拾取页面 DOM/CSS/截图并自动注入 `cast` / `delegate` 任务上下文。
+4. **R4 浏览器 Design Mode 桥接**：通过轻量浏览器脚本或扩展拾取页面 DOM/CSS/截图并自动注入 `cast` / `delegate` 任务上下文。

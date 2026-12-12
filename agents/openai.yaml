@@ -1,6 +1,6 @@
 interface:
   display_name: "Harness Loop"
-  short_description: "Interactive Web Workbench, MCP/hook setup, and multi-harness orchestration."
+  short_description: "Interactive Web Workbench, hook/CLI setup, and multi-harness orchestration."
   brand_color: "#2D3340"
   default_prompt: "Use $harness-loop to launch the live Web Workbench (`ui`), run guided setup, cast declarative scenes (plan/check/work/review/ask), or orchestrate traceable multi-harness workflows across Antigravity, Claude Code, Codex, and extensible CLI/ACP harnesses."
 

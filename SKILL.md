@@ -1,6 +1,6 @@
 ---
 name: harness-loop
-description: Orchestrates multi-harness AI coding workflows across Antigravity (agy), Claude Code, Codex (incl. GPT-6.3-Astra), and 15+ CLI/ACP harnesses with an interactive Web Workbench (ui), guided MCP/hook setup, terminal picker, tmux dashboards, isolated git worktree Arena, hidden checkpoints, declarative scenes (plan/check/work/review/ask), Task DAG, and zero-token watch. Activate for cross-harness planning, parallel worktrees, code review, or spoken requests in Chinese/English like "打开实时控制台 / open web workbench", "一键配置环境 / run setup", "打开选择器 / pick", "让 GPT 审一下改动", "也让 Gemini 独立出一份方案", "这块交给 Codex 做", "查上下文体积", "申请槽位", "做个交接", "交卷预检", "打开任务看板".
+description: Orchestrates multi-harness AI coding workflows across Antigravity (agy), Claude Code, Codex (incl. GPT-6.3-Astra), and 15+ CLI/ACP harnesses with an interactive Web Workbench (ui), guided hook/symlink setup, terminal picker, tmux dashboards, isolated git worktree Arena, hidden checkpoints, declarative scenes (plan/check/work/review/ask), Task DAG, and zero-token watch. Activate for cross-harness planning, parallel worktrees, code review, or spoken requests in Chinese/English like "打开实时控制台 / open web workbench", "一键配置环境 / run setup", "打开选择器 / pick", "让 GPT 审一下改动", "也让 Gemini 独立出一份方案", "这块交给 Codex 做", "查上下文体积", "申请槽位", "做个交接", "交卷预检", "打开任务看板".
 metadata:
   short-description: Multi-harness Web Workbench, tmux loop, worktree Arena, and NL routing
 ---
@@ -16,7 +16,7 @@ metadata:
 | 入口命令 | 作用 | 常用参数 |
 |---|---|---|
 | `harness-loop ui`（别名 `workbench`） | **一键启动实时 Web Workbench**（`127.0.0.1`，端口冲突自动降级，未 `init` 仓库也可直接进场；SSE 实时流 + 行级 Diff 审查 + Task DAG + Worktree Arena + Checkpoints + Coordinator 运维） | `[--repo .] [--port 8765] [--strict-port] [--open\|--no-open] [--auto-init]` |
-| `harness-loop setup` | **引导式幂等挂载**（带 `.bak.<ts>` 备份：扫本机 Harness、挂软链与 CLI、注册 Claude/Codex/AGY MCP、配 Claude `git-guard` + live telemetry Hooks 与 Codex preamble `notify`） | `[--dry-run] [--yes] [--no-mcp] [--no-hooks] [--no-symlinks] [--no-bin] [--force-codex-notify] [--init-agents <repo>] [--json]` |
+| `harness-loop setup` | **引导式幂等挂载**（带 `.bak.<ts>` 备份：扫本机 Harness、挂软链与 CLI、配 Claude `git-guard` + live telemetry Hooks 与 Codex preamble `notify`；纯 CLI+Skill+Hook，不注册 MCP） | `[--dry-run] [--yes] [--no-hooks] [--no-symlinks] [--no-bin] [--force-codex-notify] [--init-agents <repo>] [--json]` |
 | `harness-loop pick` | **纯标准库终端交互选择器**（支持方向键与 `--plain` 数字兜底，在 `cast` / `resume` / `handoff` / `ui` 间一步直达；`resume` 自动排除只读 `consult` 会话） | `[--repo .] [--action cast\|resume\|handoff\|ui] [--task "..."] [--plain] [--dry-run] [--json]` |
 
 > **两条核心保障**：
@@ -61,7 +61,7 @@ CLI 包装器：`~/.local/bin/harness-loop`（直连 `"$HOME/.agents/skills/harn
 | 命令 | 用途 | 核心参数 |
 |---|---|---|
 | `harness-loop ui` | **一键启动实时 Web Workbench（SSE 实时推流 + 5 大交互面板）** | `[--repo <d>] [--run-id id] [--port 8765] [--strict-port] [--open\|--no-open] [--auto-init] [--json]` |
-| `harness-loop setup` | **一键挂载 MCP / Claude Hooks / Codex Notify / 软链 / CLI** | `[--dry-run] [--yes] [--skip-scan] [--no-mcp] [--no-hooks] [--force-codex-notify] [--init-agents <d>] [--json]` |
+| `harness-loop setup` | **一键挂载 Claude Hooks / Codex Notify / 软链 / CLI（无 MCP）** | `[--dry-run] [--yes] [--skip-scan] [--no-hooks] [--force-codex-notify] [--init-agents <d>] [--json]` |
 | `harness-loop pick` | **终端交互选择器（`cast` / `resume` / `handoff` / `ui`）** | `[--repo <d>] [--run-id id] [--action <act>] [--task txt] [--plain] [--dry-run] [--json]` |
 | `loopctl.py init` | 初始化闭环、花名册、赛道与退出策略 | `--repo <dir> --slug <slug> [--architect/--executor/--verifier] [--track k=h[:m]] [--max-rounds 2] [--max-wall-seconds 0] [--no-progress-limit 2] [--same-error-limit 2] [--max-infra-retries 4] [--require-contract] [--tmux-session s] --json` |
 | `loopctl.py set-roster` | 运行中动态改角色/赛道/模型 | `--repo <dir> [--executor ...] [--track k=h[:m]] --json` |
@@ -79,7 +79,6 @@ CLI 包装器：`~/.local/bin/harness-loop`（直连 `"$HOME/.agents/skills/harn
 | `loopctl.py git-guard` | **Worker Git 策略硬守卫 & Claude PreToolUse Hook** | `check --branch b --cmd "..." \| hook \| snippet` |
 | `loopctl.py batch` | **幂等批次脚手架与 Worker 黑匣子交接页** | `init --repo <d> --boss b --workers a,b [--intent txt] --json` |
 | `loopctl.py wrapup` | **交卷预检（白名单越界/密钥扫描/槽位/Base 漂移）** | `--repo <d> [--workdir wt] [--base main] [--allow glob] --json` |
-| `loopctl.py mcp` | **零依赖 Stdio MCP Server（暴露 15 个编排工具）** | `--repo <dir>` |
 | `loopctl.py hooks` / `serve` / `notify` | **Live Telemetry Hook 发射、Loopback 接收与通知** | `hooks emit --harness h --event e [--status s] [--repo .] \| hooks snippet --repo <d> \| serve --repo <d> [--port 8765] \| notify --title t --message m [--webhook url] [--macos]` |
 | `loopctl.py providers` | **查看 CC Switch 上游 / 设备用链 / 清理** | `list [--harness h] [--queue-only] \| show --repo <d> \| set-fallback --harness h --providers csv \| cleanup` |
 | `loopctl.py failover` | **手动/故障热切上游并两级断点恢复** | `--repo <d> (--job-id id \| --harness h) [--to-provider p] [--recovery-mode auto\|resume\|checkpoint] [--reason txt] --json` |
@@ -121,7 +120,7 @@ CLI 包装器：`~/.local/bin/harness-loop`（直连 `"$HOME/.agents/skills/harn
 | 中英文口语示例 | 识别 `command` | 对应操作与命令 |
 |---|---|---|
 | “打开实时控制台” / `open web workbench` / `start ui` | `ui` | `harness-loop ui --repo <r>`（含行级 Diff 评论、Task DAG、Arena 与 Live SSE） |
-| “一键配置环境” / “挂载 MCP” / `run setup` / `onboarding` | `setup` | `harness-loop setup`（幂等配齐 MCP、Hooks、软链与 CLI 包装器） |
+| “一键配置环境” / “挂载 Hooks” / `run setup` / `onboarding` | `setup` | `harness-loop setup`（幂等配齐 Hooks、软链与 CLI 包装器） |
 | “打开选择器” / “交互式选择” / `pick` | `pick` | `harness-loop pick --repo <r>`（`cast` / `resume` / `handoff` / `ui`） |
 | “查一下上下文体积” / “上下文是不是快满了” / `context size` | `context` | `harness-loop context --repo <r>`（标出 250k/400k 轮换阈值） |
 | “查槽位状态” / “申请重资源槽位” / `slot status` / `request slot` | `slot` | `harness-loop slot status\|request\|release --repo <r>` |
@@ -150,7 +149,7 @@ CLI 包装器：`~/.local/bin/harness-loop`（直连 `"$HOME/.agents/skills/harn
    - Tmux 监测、四维终审、两级审查标准与实机体验规范见 [references/verifier-and-ux-playbook.md](references/verifier-and-ux-playbook.md)。
 7. **上游故障转移与两级会话断点恢复**：通过 `providers list` 只读查询 CC Switch 配置，`providers set-fallback` / `failover` / `watch --auto-failover` 支持用户指定备用链与中转慢/断热切；先试隔离 `0600` 运行时原生 `--resume`，遇不兼容 400/签名报错自动降级为确定性 `CHECKPOINT-*.md` 断点续传，详见 [references/provider-failover.md](references/provider-failover.md)。
 8. **操作安全红线**：禁用 `rm`（清理用 `mv <path> ~/.Trash/` 或 `git worktree remove`）；使用原生 `git`（不加 AI 署名、未经授权不 `git push`）。
-9. **v2 扩展与主控运维手册**：多 Harness ACP 注册表、Worktree/Arena、隐藏 Checkpoints、场景 `cast`、Task DAG、MCP 与实时看板见 [references/v2-capabilities-guide.md](references/v2-capabilities-guide.md)；上下文轮换（250k/400k）、主控自我换班、重资源互斥槽位、Git 硬守卫 Hook、低成本优先二段审校与故障不卡死矩阵见 [references/coordinator-ops-and-failure-matrix.md](references/coordinator-ops-and-failure-matrix.md)。
+9. **v2 扩展与主控运维手册**：多 Harness ACP 注册表、Worktree/Arena、隐藏 Checkpoints、场景 `cast`、Task DAG 与实时 Web Workbench 见 [references/v2-capabilities-guide.md](references/v2-capabilities-guide.md)；上下文轮换（250k/400k）、主控自我换班、重资源互斥槽位、Git 硬守卫 Hook、低成本优先二段审校与故障不卡死矩阵见 [references/coordinator-ops-and-failure-matrix.md](references/coordinator-ops-and-failure-matrix.md)。
 
 ---
 

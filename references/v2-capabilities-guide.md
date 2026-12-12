@@ -7,11 +7,11 @@
 ## 0. 日常零摩擦入口（`ui` / `setup` / `pick` / `install.sh --setup`）
 
 - **`install.sh --setup`**：安装到 `~/.agents/skills/harness-loop`，挂载 4 端技能软链与 `~/.local/bin/harness-loop`（`chmod +x bin/harness-loop`），并在 `doctor` 前自动执行 `loopctl.py setup --yes`。
-- **`harness-loop setup`**：引导式幂等宿主配置（支持 `--dry-run` 预览、`.bak.<ts>` 自动备份、原子写）：
-  - 注册 Claude（`~/.claude.json`）、Codex（`~/.codex/config.toml`）与 Antigravity（`~/.gemini/config/mcp_config.json`）的 `harness-loop` MCP Server；
+- **`harness-loop setup`**：引导式幂等宿主配置（支持 `--dry-run` 预览、`.bak.<ts>` 自动备份、原子写；纯 CLI + Skill + Hooks，不注册任何 MCP Server）：
+  - 扫描本机可用 Harness 并挂载 4 端技能软链与 `~/.local/bin/harness-loop`；
   - 为 Claude（`~/.claude/settings.json`）配置 `PreToolUse` `git-guard hook` 与 `PreToolUse` / `Stop` live telemetry（`hooks emit`）；
   - 在 Codex `config.toml` 顶层 preamble 注入 `notify`（若用户已有自定义 `notify` 默认保留，加 `--force-codex-notify` 才覆盖）；
-  - 常用参数：`--dry-run` `--yes` `--skip-scan` `--no-mcp` `--no-hooks` `--no-symlinks` `--no-bin` `--force-codex-notify` `--init-agents <repo>` `--json`。
+  - 常用参数：`--dry-run` `--yes` `--skip-scan` `--no-hooks` `--no-symlinks` `--no-bin` `--force-codex-notify` `--init-agents <repo>` `--json`。
 - **`harness-loop pick`**：纯标准库终端交互选择器（支持方向键、`--plain` / 管道数字选择与 `--task "..."`），引导进入 `cast`、`resume`（自动排除只读 `consult` 会话）、`handoff` 或 `ui`；支持 `--action <act> --dry-run --json`。
 - **`harness-loop ui`**（别名 `workbench`）：一键启动交互式实时控制台（`127.0.0.1:8765`，端口冲突自动退避到空闲端口除非 `--strict-port`；未 `init` 的新仓库可直接启动并通过面板或 `POST /api/run/init` 初始化）：
   - 参数：`[--repo .] [--run-id id] [--port 8765] [--strict-port] [--token t] [--open|--no-open] [--auto-init] [--json]`。
@@ -117,9 +117,8 @@ loopctl.py task retro --repo . --json
 
 ---
 
-## 5. Stdio MCP Server、Web Workbench（SSE 实时流）、Hooks 与通知
+## 5. Web Workbench（SSE 实时流）、Hooks 与通知
 
-- **MCP Server（`harness-loop mcp --repo <dir>`）**：纯标准库 JSON-RPC 2.0（同时兼容 newline JSON 与 `Content-Length` 帧），暴露 **15 个编排工具**（含 `hl_status`、`hl_harness_scan`、`hl_cast`、`hl_worktree`、`hl_checkpoint`、`hl_handoff`、`hl_task_board`、`hl_evaluate_exit`、`hl_consult`、`hl_delegate`、`hl_context_size`、`hl_slot`、`hl_git_guard`、`hl_wrapup_check`、`hl_scene`）与 2 个只读资源（`harness-loop://latest`、`harness-loop://board`）。
 - **交互式 Web Workbench（`harness-loop ui --repo <dir>` / `serve`）**：仅绑定 `127.0.0.1`（校验 `Host`/`Origin`，写接口采用 `X-HL-Token` / `Bearer` 双模鉴权），通过 `GET /api/events` SSE 实时推送任务日志流（含 `stdout_jsonl`、`claude_bg` JSONL、`cast` 日志与 `DIALOGUE.md`）、Hook 事件、看板与主控状态。涵盖 5 大交互面板：
   1. **Threads & Cast**：发派 `cast`/`delegate`（含扩展成员异步 `202` 流式运行）、续聊回复、取消作业与跨端切换（`handoff` / `failover`）；
   2. **Diff & Review**：查看工作区（含未跟踪文件）、Worktree 或 Checkpoint 区间 Diff，点击 `file:line` 挂审查 finding 并一键生成/派发返工；

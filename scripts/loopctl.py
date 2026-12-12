@@ -19195,13 +19195,6 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         cli_mark = "OK" if cli_bin.get("matches_expected") else ("WARN" if cli_bin.get("exists") else "--")
         print(f"  {cli_mark:4s} cli_bin: {cli_bin.get('path', '')} -> {cli_bin.get('realpath') or 'missing'}")
 
-        mcp_info = setup_status.get("mcp") or {}
-        for host in ("claude", "codex", "antigravity"):
-            entry = mcp_info.get(host) or {}
-            mark = "OK" if entry.get("matches_expected") else ("WARN" if entry.get("configured") else "--")
-            state = "configured" if entry.get("matches_expected") else ("mismatch" if entry.get("configured") else "missing")
-            print(f"  {mark:4s} mcp.{host}: {state} ({entry.get('path', '')})")
-
         chooks = setup_status.get("claude_hooks") or {}
         gg_mark = "OK" if chooks.get("git_guard") else "--"
         lt_mark = (

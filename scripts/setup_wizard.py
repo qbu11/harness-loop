@@ -51,12 +51,9 @@ def _home_paths(skill_root: Path) -> dict[str, Any]:
             "antigravity": home / ".gemini" / "config" / "skills" / SKILL_NAME,
             "antigravity_cli": home / ".gemini" / "antigravity-cli" / "skills" / SKILL_NAME,
         },
-        "claude_json": home / ".claude.json",
         "claude_settings": home / ".claude" / "settings.json",
         "codex_config": home / ".codex" / "config.toml",
-        "agy_mcp_config": home / ".gemini" / "config" / "mcp_config.json",
         "bin_source": skill_root / "bin" / SKILL_NAME,
-        "mcp_script": skill_root / "scripts" / "mcp_server.py",
         "loopctl_script": skill_root / "scripts" / "loopctl.py",
     }
 
@@ -228,7 +225,7 @@ def _strip_toml_comment(line: str) -> str:
 
 
 def _parse_toml_key_path(expr: str) -> tuple[str, ...]:
-    """Parse dotted TOML key path like `mcp_servers."harness-loop"` -> `('mcp_servers', 'harness-loop')`."""
+    """Parse dotted TOML key path like `profiles."fast"` -> `('profiles', 'fast')`."""
     parts: list[str] = []
     i = 0
     n = len(expr)
@@ -396,26 +393,22 @@ def _match_assignment(raw_line: str) -> Optional[tuple[str, str]]:
 
 
 def _parse_codex_toml(text: str) -> dict[str, Any]:
-    """Parse relevant Codex `config.toml` keys (`notify`, `mcp_servers.harness-loop`) on Python 3.9+."""
+    """Parse relevant Codex `config.toml` top-level preamble key (`notify`) on Python 3.9+."""
     if tomllib is not None:
         try:
             data = tomllib.loads(text)
-            mcp = (data.get("mcp_servers") or {}).get(SKILL_NAME)
             return {
                 "valid": True,
                 "has_notify": "notify" in data,
                 "notify": data.get("notify"),
-                "mcp_entry": mcp if isinstance(mcp, dict) else None,
             }
         except ValueError as exc:
-            return {"valid": False, "error": str(exc), "has_notify": False, "notify": None, "mcp_entry": None}
+            return {"valid": False, "error": str(exc), "has_notify": False, "notify": None}
 
     scanned = _scan_toml_lines(text)
     has_notify = False
     notify_val: Any = None
-    mcp_entry: Optional[dict[str, Any]] = None
     in_preamble = True
-    in_hl_mcp = False
 
     idx = 0
     while idx < len(scanned):
@@ -423,24 +416,18 @@ def _parse_codex_toml(text: str) -> dict[str, Any]:
         hdr = _parse_toml_header(info)
         if hdr is not None:
             in_preamble = False
-            is_arr, keys = hdr
-            in_hl_mcp = (not is_arr) and (keys == ("mcp_servers", SKILL_NAME))
-            if in_hl_mcp and mcp_entry is None:
-                mcp_entry = {}
             idx += 1
             continue
-        if info["start_ml"] is None and info["start_depth"] == 0:
+        if in_preamble and info["start_ml"] is None and info["start_depth"] == 0:
             assign = _match_assignment(info["raw"])
             if assign is not None:
                 key, _ = assign
                 end_idx = _find_statement_end(scanned, idx)
                 stmt_raw = "".join(scanned[j]["raw"] for j in range(idx, end_idx))
                 _, _, rhs = stmt_raw.partition("=")
-                if in_preamble and key == "notify":
+                if key == "notify":
                     has_notify = True
                     notify_val = _parse_toml_value_literal(rhs)
-                elif in_hl_mcp and mcp_entry is not None:
-                    mcp_entry[key] = _parse_toml_value_literal(rhs)
                 idx = end_idx
                 continue
         idx += 1
@@ -449,7 +436,6 @@ def _parse_codex_toml(text: str) -> dict[str, Any]:
         "valid": True,
         "has_notify": has_notify,
         "notify": notify_val,
-        "mcp_entry": mcp_entry,
     }
 
 
@@ -473,14 +459,11 @@ def _format_toml_string_array(items: list[str]) -> str:
 def _update_codex_toml_text(
     existing_text: str,
     *,
-    mcp_cmd: str,
-    mcp_args: list[str],
     notify_argv: list[str],
-    update_mcp: bool,
-    update_notify: bool,
-    force_codex_notify: bool,
+    update_notify: bool = True,
+    force_codex_notify: bool = False,
 ) -> dict[str, Any]:
-    """Surgically update Codex `config.toml` preserving comments, formatting, and user sections."""
+    """Surgically update top-level `notify` in Codex `config.toml`, preserving comments and all user sections."""
     if existing_text.strip() and tomllib is not None:
         try:
             tomllib.loads(existing_text)
@@ -492,24 +475,15 @@ def _update_codex_toml_text(
 
     first_section_idx = len(lines)
     notify_span: Optional[tuple[int, int]] = None
-    hl_section_header_idx: Optional[int] = None
-    hl_section_end_idx: Optional[int] = None
 
     idx = 0
     while idx < len(scanned):
         info = scanned[idx]
         hdr = _parse_toml_header(info)
         if hdr is not None:
-            if first_section_idx == len(lines):
-                first_section_idx = idx
-            if hl_section_header_idx is not None and hl_section_end_idx is None:
-                hl_section_end_idx = idx
-            is_arr, keys = hdr
-            if not is_arr and keys == ("mcp_servers", SKILL_NAME) and hl_section_header_idx is None:
-                hl_section_header_idx = idx
-            idx += 1
-            continue
-        if idx < first_section_idx and info["start_ml"] is None and info["start_depth"] == 0:
+            first_section_idx = idx
+            break
+        if info["start_ml"] is None and info["start_depth"] == 0:
             assign = _match_assignment(info["raw"])
             if assign is not None and assign[0] == "notify" and notify_span is None:
                 end_idx = _find_statement_end(scanned, idx)
@@ -518,86 +492,15 @@ def _update_codex_toml_text(
                 continue
         idx += 1
 
-    if hl_section_header_idx is not None and hl_section_end_idx is None:
-        hl_section_end_idx = len(lines)
-
     parsed = _parse_codex_toml(existing_text) if existing_text else {
         "valid": True,
         "has_notify": False,
         "notify": None,
-        "mcp_entry": None,
     }
 
     notify_status = "skipped"
-    mcp_status = "skipped"
 
-    # 1. Update MCP section first (indices >= first_section_idx, won't shift preamble indices)
-    if update_mcp:
-        target_cmd_line = f"command = {json.dumps(mcp_cmd, ensure_ascii=False)}\n"
-        target_args_line = f"args = {_format_toml_string_array(mcp_args)}\n"
-        existing_mcp = parsed.get("mcp_entry")
-
-        if hl_section_header_idx is not None and hl_section_end_idx is not None:
-            if (
-                isinstance(existing_mcp, dict)
-                and existing_mcp.get("command") == mcp_cmd
-                and existing_mcp.get("args") == mcp_args
-            ):
-                mcp_status = "already_ok"
-            else:
-                sec_scanned = _scan_toml_lines("".join(lines[hl_section_header_idx + 1 : hl_section_end_idx]))
-                cmd_span: Optional[tuple[int, int]] = None
-                args_span: Optional[tuple[int, int]] = None
-                s_idx = 0
-                while s_idx < len(sec_scanned):
-                    s_info = sec_scanned[s_idx]
-                    if s_info["start_ml"] is None and s_info["start_depth"] == 0:
-                        assign = _match_assignment(s_info["raw"])
-                        if assign is not None:
-                            s_end = _find_statement_end(sec_scanned, s_idx)
-                            if assign[0] == "command":
-                                cmd_span = (hl_section_header_idx + 1 + s_idx, hl_section_header_idx + 1 + s_end)
-                            elif assign[0] == "args":
-                                args_span = (hl_section_header_idx + 1 + s_idx, hl_section_header_idx + 1 + s_end)
-                            s_idx = s_end
-                            continue
-                    s_idx += 1
-
-                replacements: list[tuple[int, int, str]] = []
-                if cmd_span is not None:
-                    replacements.append((cmd_span[0], cmd_span[1], target_cmd_line))
-                if args_span is not None:
-                    replacements.append((args_span[0], args_span[1], target_args_line))
-                for r_start, r_end, r_line in sorted(replacements, key=lambda x: x[0], reverse=True):
-                    lines[r_start:r_end] = [r_line]
-                    hl_section_end_idx += 1 - (r_end - r_start)
-
-                insert_lines: list[str] = []
-                if cmd_span is None:
-                    insert_lines.append(target_cmd_line)
-                if args_span is None:
-                    insert_lines.append(target_args_line)
-                if insert_lines:
-                    if not lines[hl_section_header_idx].endswith("\n"):
-                        lines[hl_section_header_idx] = lines[hl_section_header_idx] + "\n"
-                    insert_at = hl_section_header_idx + 1
-                    lines[insert_at:insert_at] = insert_lines
-                mcp_status = "updated"
-        else:
-            if lines and not lines[-1].endswith("\n"):
-                lines[-1] = lines[-1] + "\n"
-            if lines and lines[-1].strip():
-                lines.append("\n")
-            lines.extend(
-                [
-                    f"[mcp_servers.{SKILL_NAME}]\n",
-                    target_cmd_line,
-                    target_args_line,
-                ]
-            )
-            mcp_status = "added"
-
-    # 2. Update top-level `notify` strictly in the preamble (before first `[section]`)
+    # Update top-level `notify` strictly in the preamble (before first `[section]`)
     if update_notify:
         target_notify_line = f"notify = {_format_toml_string_array(notify_argv)}\n"
         existing_notify = parsed.get("notify")
@@ -632,7 +535,6 @@ def _update_codex_toml_text(
     return {
         "text": updated_text,
         "changed": updated_text != existing_text,
-        "mcp_status": mcp_status,
         "notify_status": notify_status,
     }
 
@@ -687,7 +589,7 @@ def _entry_has_hook_cmd(entry: Any, matcher: Optional[str], predicate: Callable[
 
 
 def inspect_host_setup(skill_root: Optional[Path] = None) -> dict[str, Any]:
-    """Read-only inspection of host CLI bin, skill symlinks, MCP configs, hooks, and registry."""
+    """Read-only inspection of host CLI bin, skill symlinks, Claude hooks, Codex notify, and registry."""
     root = _resolve_skill_root(skill_root)
     paths = _home_paths(root)
 
@@ -703,28 +605,6 @@ def inspect_host_setup(skill_root: Optional[Path] = None) -> dict[str, Any]:
         label: _inspect_symlink(link_path, root)
         for label, link_path in paths["skill_symlinks"].items()
     }
-
-    expected_mcp_script = os.path.realpath(str(paths["mcp_script"]))
-
-    # Claude MCP (~/.claude.json)
-    c_exists, c_data, c_status = _read_json_readonly(paths["claude_json"])
-    c_mcp_entry = ((c_data or {}).get("mcpServers") or {}).get(SKILL_NAME)
-    c_mcp_args = (c_mcp_entry or {}).get("args") if isinstance(c_mcp_entry, dict) else []
-    c_mcp_ok = isinstance(c_mcp_entry, dict) and any(
-        os.path.realpath(str(a)) == expected_mcp_script
-        for a in (c_mcp_args if isinstance(c_mcp_args, list) else [])
-        if str(a).endswith("mcp_server.py")
-    )
-
-    # AGY MCP (~/.gemini/config/mcp_config.json)
-    a_exists, a_data, a_status = _read_json_readonly(paths["agy_mcp_config"])
-    a_mcp_entry = ((a_data or {}).get("mcpServers") or {}).get(SKILL_NAME)
-    a_mcp_args = (a_mcp_entry or {}).get("args") if isinstance(a_mcp_entry, dict) else []
-    a_mcp_ok = isinstance(a_mcp_entry, dict) and any(
-        os.path.realpath(str(a)) == expected_mcp_script
-        for a in (a_mcp_args if isinstance(a_mcp_args, list) else [])
-        if str(a).endswith("mcp_server.py")
-    )
 
     # Claude Hooks (~/.claude/settings.json)
     cs_exists, cs_data, cs_status = _read_json_readonly(paths["claude_settings"])
@@ -754,20 +634,12 @@ def inspect_host_setup(skill_root: Optional[Path] = None) -> dict[str, Any]:
     # Codex TOML (~/.codex/config.toml)
     codex_path: Path = paths["codex_config"]
     codex_exists = codex_path.exists()
-    codex_parsed: dict[str, Any] = {"valid": True, "has_notify": False, "notify": None, "mcp_entry": None}
+    codex_parsed: dict[str, Any] = {"valid": True, "has_notify": False, "notify": None}
     if codex_exists:
         try:
             codex_parsed = _parse_codex_toml(codex_path.read_text(encoding="utf-8"))
         except OSError as exc:
-            codex_parsed = {"valid": False, "error": str(exc), "has_notify": False, "notify": None, "mcp_entry": None}
-
-    codex_mcp_entry = codex_parsed.get("mcp_entry")
-    codex_mcp_args = (codex_mcp_entry or {}).get("args") if isinstance(codex_mcp_entry, dict) else []
-    codex_mcp_ok = isinstance(codex_mcp_entry, dict) and any(
-        os.path.realpath(str(a)) == expected_mcp_script
-        for a in (codex_mcp_args if isinstance(codex_mcp_args, list) else [])
-        if str(a).endswith("mcp_server.py")
-    )
+            codex_parsed = {"valid": False, "error": str(exc), "has_notify": False, "notify": None}
 
     codex_notify_val = codex_parsed.get("notify")
     codex_notify_set = bool(codex_parsed.get("has_notify"))
@@ -778,29 +650,6 @@ def inspect_host_setup(skill_root: Optional[Path] = None) -> dict[str, Any]:
         "skill_root": str(root),
         "cli_bin": cli_bin_info,
         "skill_symlinks": symlinks_info,
-        "mcp": {
-            "claude": {
-                "path": str(paths["claude_json"]),
-                "exists": c_exists,
-                "parse_status": c_status,
-                "configured": bool(c_mcp_entry is not None),
-                "matches_expected": c_mcp_ok,
-            },
-            "codex": {
-                "path": str(codex_path),
-                "exists": codex_exists,
-                "valid_toml": bool(codex_parsed.get("valid", True)),
-                "configured": bool(codex_mcp_entry is not None),
-                "matches_expected": codex_mcp_ok,
-            },
-            "antigravity": {
-                "path": str(paths["agy_mcp_config"]),
-                "exists": a_exists,
-                "parse_status": a_status,
-                "configured": bool(a_mcp_entry is not None),
-                "matches_expected": a_mcp_ok,
-            },
-        },
         "claude_hooks": {
             "path": str(paths["claude_settings"]),
             "exists": cs_exists,
@@ -813,6 +662,7 @@ def inspect_host_setup(skill_root: Optional[Path] = None) -> dict[str, Any]:
         "codex_notify": {
             "path": str(codex_path),
             "exists": codex_exists,
+            "valid_toml": bool(codex_parsed.get("valid", True)),
             "configured": codex_notify_set,
             "harness_loop_owned": codex_notify_hl,
             "custom_existing": bool(codex_notify_set and not codex_notify_hl),
@@ -859,41 +709,6 @@ def _ensure_symlink(
     out: dict[str, Any] = {"path": str(link_path), "target": str(target), "status": "linked"}
     if backup_path is not None:
         out["backup"] = str(backup_path)
-    return out
-
-
-def _merge_json_mcp(path: Path, mcp_entry: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
-    data: dict[str, Any] = {}
-    existed = path.exists()
-    if existed:
-        raw_text = path.read_text(encoding="utf-8")
-        if raw_text.strip():
-            loaded = json.loads(raw_text)
-            if not isinstance(loaded, dict):
-                raise ValueError(f"{path} root must be a JSON object")
-            data = loaded
-
-    servers = data.get("mcpServers")
-    if servers is None:
-        servers = {}
-    elif not isinstance(servers, dict):
-        raise ValueError(f"{path} mcpServers must be a JSON object")
-
-    if servers.get(SKILL_NAME) == mcp_entry:
-        return {"path": str(path), "status": "already_ok"}
-
-    if dry_run:
-        return {"path": str(path), "status": "would_update" if existed else "would_create"}
-
-    new_data = dict(data)
-    new_servers = dict(servers)
-    new_servers[SKILL_NAME] = mcp_entry
-    new_data["mcpServers"] = new_servers
-
-    out: dict[str, Any] = {"path": str(path), "status": "updated" if existed else "created"}
-    if existed:
-        out["backup"] = str(_create_backup(path, move=False))
-    _write_json_atomic(path, new_data)
     return out
 
 
@@ -1012,14 +827,13 @@ def run_setup(
     dry_run: bool = False,
     yes: bool = False,
     skip_scan: bool = False,
-    no_mcp: bool = False,
     no_hooks: bool = False,
     no_symlinks: bool = False,
     no_bin: bool = False,
     force_codex_notify: bool = False,
     init_agents: Optional[str | Path] = None,
 ) -> dict[str, Any]:
-    """Run idempotent host onboarding setup across symlinks, CLI bin, MCP, hooks, and Codex notify."""
+    """Run idempotent host onboarding setup across symlinks, CLI bin, Claude hooks, and Codex notify."""
     del yes  # Kept in public signature for CLI compatibility; setup is non-destructive and backup-first.
     root = _resolve_skill_root(skill_root)
     paths = _home_paths(root)
@@ -1077,16 +891,7 @@ def run_setup(
                 pass
         steps["cli_bin"] = _ensure_symlink(paths["cli_bin"], bin_src, dry_run=dry_run)
 
-    # 4. MCP Registrations (Claude & Antigravity JSON)
-    mcp_entry = {"command": "python3", "args": ["-B", str(paths["mcp_script"])]}
-    if no_mcp:
-        steps["mcp_claude"] = {"status": "skipped"}
-        steps["mcp_antigravity"] = {"status": "skipped"}
-    else:
-        steps["mcp_claude"] = _merge_json_mcp(paths["claude_json"], mcp_entry, dry_run=dry_run)
-        steps["mcp_antigravity"] = _merge_json_mcp(paths["agy_mcp_config"], mcp_entry, dry_run=dry_run)
-
-    # 5. Claude Hooks (~/.claude/settings.json)
+    # 4. Claude Hooks (~/.claude/settings.json)
     if no_hooks:
         steps["claude_hooks"] = {"status": "skipped"}
     else:
@@ -1096,8 +901,8 @@ def run_setup(
             dry_run=dry_run,
         )
 
-    # 6. Codex TOML (MCP + top-level preamble notify)
-    if no_mcp and no_hooks:
+    # 5. Codex TOML (top-level preamble notify only; never registers MCP servers)
+    if no_hooks:
         steps["codex_config"] = {"status": "skipped"}
     else:
         codex_path: Path = paths["codex_config"]
@@ -1118,20 +923,18 @@ def run_setup(
         ]
         toml_res = _update_codex_toml_text(
             existing_toml,
-            mcp_cmd="python3",
-            mcp_args=["-B", str(paths["mcp_script"])],
             notify_argv=notify_argv,
-            update_mcp=not no_mcp,
-            update_notify=not no_hooks,
+            update_notify=True,
             force_codex_notify=force_codex_notify,
         )
         codex_step: dict[str, Any] = {
             "path": str(codex_path),
-            "mcp_status": toml_res["mcp_status"],
             "notify_status": toml_res["notify_status"],
         }
         if not toml_res["changed"]:
-            codex_step["status"] = "preserved_existing" if toml_res["notify_status"] == "preserved_existing" and toml_res["mcp_status"] in ("already_ok", "skipped") else "already_ok"
+            codex_step["status"] = (
+                "preserved_existing" if toml_res["notify_status"] == "preserved_existing" else "already_ok"
+            )
         elif dry_run:
             codex_step["status"] = "would_update" if codex_existed else "would_create"
         else:
@@ -1141,7 +944,7 @@ def run_setup(
             codex_step["status"] = "updated" if codex_existed else "created"
         steps["codex_config"] = codex_step
 
-    # 7. Optional init_agents (via subprocess -> loopctl.py snippet --append)
+    # 6. Optional init_agents (via subprocess -> loopctl.py snippet --append)
     if init_agents:
         target_repo = Path(init_agents).expanduser().resolve()
         if dry_run:
@@ -1392,7 +1195,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("--yes", "--non-interactive", action="store_true")
     p_run.add_argument("--skip-scan", action="store_true")
-    p_run.add_argument("--no-mcp", action="store_true")
     p_run.add_argument("--no-hooks", action="store_true")
     p_run.add_argument("--no-symlinks", action="store_true")
     p_run.add_argument("--no-bin", action="store_true")
@@ -1434,7 +1236,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         dry_run=bool(getattr(args, "dry_run", False)),
         yes=bool(getattr(args, "yes", False)),
         skip_scan=bool(getattr(args, "skip_scan", False)),
-        no_mcp=bool(getattr(args, "no_mcp", False)),
         no_hooks=bool(getattr(args, "no_hooks", False)),
         no_symlinks=bool(getattr(args, "no_symlinks", False)),
         no_bin=bool(getattr(args, "no_bin", False)),

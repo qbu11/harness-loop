@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Thin CLI routing & integration glue connecting harness-loop v2 modules
-(harness_registry, workspace_ops, scenes_handoff, workflow_board, mcp_server, live_server)
+(harness_registry, workspace_ops, scenes_handoff, workflow_board, live_server, setup_wizard, cli_picker)
 into loopctl.py without bloating loopctl.py.
 """
 
@@ -25,11 +25,12 @@ import exit_policy as ep_mod
 import coordinator_ops as cop_mod
 import harness_registry as hr_mod
 import live_server as live_mod
-import mcp_server as mcp_mod
 import scenes_handoff as sh_mod
 import setup_wizard as setup_mod
 import workflow_board as wb_mod
 import workspace_ops as wops_mod
+
+LOOPCTL_PATH = Path(__file__).resolve().parent / "loopctl.py"
 
 
 _RATE_LIMIT_RE = re.compile(r"\b429\b|rate.?limit|quota|too many requests|overloaded", re.I)
@@ -1022,12 +1023,7 @@ def register_v2_subcommands(
         )
     )
 
-    # 7. `mcp` subcommand (Stdio MCP Server)
-    p_mcp = sub.add_parser("mcp", help="Run zero-dependency Stdio MCP Server for external agents")
-    p_mcp.add_argument("--repo", default=".")
-    p_mcp.set_defaults(func=lambda a: mcp_mod.MCPServer(Path(a.repo).resolve()).serve_stdio())
-
-    # 8. `serve` subcommand (Loopback Hook Receiver + Live Web Dashboard)
+    # 7. `serve` subcommand (Loopback Hook Receiver + Live Web Dashboard)
     p_srv = sub.add_parser("serve", help="Start loopback Hook HTTP receiver + lightweight live Web Dashboard (127.0.0.1)")
     p_srv.add_argument("--repo", default=".")
     p_srv.add_argument("--run-id", default=None)
@@ -1255,7 +1251,7 @@ def register_v2_subcommands(
     p_ggs = gg_sub.add_parser("snippet", help="Print Claude Code --settings PreToolUse hook JSON")
     p_ggs.add_argument("--json", action="store_true")
     p_ggs.set_defaults(
-        func=lambda a: (_print_out(cop_mod.generate_git_guard_settings(mcp_mod.LOOPCTL_PATH), True) or 0)
+        func=lambda a: (_print_out(cop_mod.generate_git_guard_settings(LOOPCTL_PATH), True) or 0)
     )
 
     # 14. `batch` subcommand (Idempotent batch skeleton + black-box handoff pages)
@@ -1438,7 +1434,7 @@ def register_v2_subcommands(
             if rd is None and a.auto_init:
                 slug = re.sub(r"[^A-Za-z0-9._-]+", "-", repo.name or "loop").strip(".-") or "loop"
                 proc = subprocess.run(
-                    [sys.executable, "-B", str(mcp_mod.LOOPCTL_PATH), "init", "--repo", str(repo), "--slug", slug, "--json"],
+                    [sys.executable, "-B", str(LOOPCTL_PATH), "init", "--repo", str(repo), "--slug", slug, "--json"],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -1526,12 +1522,11 @@ def register_v2_subcommands(
     # 18. `setup` subcommand (Idempotent Host Onboarding Wizard)
     p_setup = sub.add_parser(
         "setup",
-        help="Run idempotent host onboarding wizard (symlinks, CLI bin, MCP, hooks, Codex notify)",
+        help="Run idempotent host onboarding wizard (symlinks, CLI bin, Claude hooks, Codex notify)",
     )
     p_setup.add_argument("--dry-run", action="store_true")
     p_setup.add_argument("--yes", "--non-interactive", dest="yes", action="store_true")
     p_setup.add_argument("--skip-scan", action="store_true")
-    p_setup.add_argument("--no-mcp", action="store_true")
     p_setup.add_argument("--no-hooks", action="store_true")
     p_setup.add_argument("--no-symlinks", action="store_true")
     p_setup.add_argument("--no-bin", action="store_true")
@@ -1544,7 +1539,6 @@ def register_v2_subcommands(
             dry_run=bool(a.dry_run),
             yes=bool(a.yes),
             skip_scan=bool(a.skip_scan),
-            no_mcp=bool(a.no_mcp),
             no_hooks=bool(a.no_hooks),
             no_symlinks=bool(a.no_symlinks),
             no_bin=bool(a.no_bin),
@@ -1564,8 +1558,8 @@ def register_v2_subcommands(
                     lines.append(f"    - {lbl}: {info.get('status')} ({info.get('path', '')})")
             elif isinstance(val, dict):
                 extra = ""
-                if "mcp_status" in val or "notify_status" in val:
-                    extra = f" [mcp={val.get('mcp_status')}, notify={val.get('notify_status')}]"
+                if "notify_status" in val:
+                    extra = f" [notify={val.get('notify_status')}]"
                 elif "members_count" in val:
                     extra = f" [members={val.get('members_count')}]"
                 lines.append(f"  {key}: {val.get('status')}{extra} ({val.get('path', val.get('config_path', ''))})")

@@ -21,7 +21,7 @@ Claude Code (~/.claude/skills), Codex (~/.codex/skills), Antigravity
 and ~/.local/bin/harness-loop, then runs `loopctl.py doctor`.
 
 Options:
-  --setup                   Run `loopctl.py setup --yes` (MCP, hooks, symlinks, CLI wrapper) before doctor
+  --setup                   Run `loopctl.py setup --yes` (hooks, symlinks, CLI wrapper) before doctor
   --init-agents <repo_dir>  Also append the 3-line role template to <repo_dir>/AGENTS.md
   -h, --help                Show this help message
 EOF
@@ -337,7 +337,7 @@ release_install_lock
 
 if [ "$RUN_SETUP" -eq 1 ]; then
   echo ""
-  echo "Running host onboarding setup (MCP, hooks, symlinks, CLI wrapper)..."
+  echo "Running host onboarding setup (hooks, symlinks, CLI wrapper)..."
   "$PY_BIN" -B "$CANONICAL_DIR/scripts/loopctl.py" setup --yes
 fi
 

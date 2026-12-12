@@ -8,7 +8,7 @@
 ## 一行零配置安装（macOS / Linux 新电脑直装）
 
 ```bash
-# 安装并自动配齐 MCP / Hooks / ~/.local/bin/harness-loop（推荐）
+# 安装并自动配齐 Hooks / 软链 / ~/.local/bin/harness-loop（推荐，纯 CLI+Skill 无 MCP）
 curl -fsSL https://raw.githubusercontent.com/qbu11/harness-loop/main/install.sh | bash -s -- --setup
 
 # 仅安装目录、技能软链与 CLI 包装器，然后运行 doctor
@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/qbu11/harness-loop/main/install.sh 
 安装脚本要求 Python `>= 3.9`（纯标准库即可运行与执行 `setup`；仅可选的 Codex Provider Failover TOML 解析在 Python `< 3.11` 时需要 `tomli`），自动完成：
 1. 克隆到规范目录 `~/.agents/skills/harness-loop`；
 2. 挂载 **Claude Code**（`~/.claude/skills/`）、**Codex**（`~/.codex/skills/`）、**Antigravity**（`~/.gemini/config/skills/`）与 **Antigravity CLI**（`~/.gemini/antigravity-cli/skills/`）软链，并挂载 `~/.local/bin/harness-loop`（`chmod +x bin/harness-loop`）；
-3. 传入 `--setup` 时先运行 `loopctl.py setup --yes`（注册 Claude/Codex/AGY MCP、Claude `PreToolUse` git-guard + live telemetry Hooks 与 Codex preamble `notify`，修改前自动做 `.bak.<ts>` 备份），最后运行 `loopctl.py doctor`。
+3. 传入 `--setup` 时先运行 `loopctl.py setup --yes`（配置 Claude `PreToolUse` git-guard + live telemetry Hooks 与 Codex preamble `notify`，不注册任何 MCP Server，修改前自动做 `.bak.<ts>` 备份），最后运行 `loopctl.py doctor`。
 
 安装同时为项目写入协作约定：
 
@@ -36,7 +36,7 @@ curl -fsSL https://raw.githubusercontent.com/qbu11/harness-loop/main/install.sh 
   3. **Task DAG & Decisions**：可视化 `backlog → done` 依赖调度、未闭环 `BLOCKING` 阻断门禁、待人类决策队列与 `retro` 经验沉淀；
   4. **Worktrees & Checkpoints**：Worktree Arena 并排跑分对比/择优合并/清理，以及隐藏 Git Ref 快照保存、Diff 与安全回滚；
   5. **Coordinator & Harnesses**：250k/400k 上下文扫描、重资源互斥槽位队列、交卷预检（`wrapup`）、6 规则退出策略、Harness 探针/冷却重置、Hook 片段与实时通知测试。
-- **`harness-loop setup`**：引导式幂等宿主挂载（支持 `--dry-run` 预览与 `--yes` 非交互），在不覆盖已有配置与用户自定义 Codex `notify` 的前提下配齐 MCP、Hooks、软链与 CLI 包装器。
+- **`harness-loop setup`**：引导式幂等宿主挂载（支持 `--dry-run` 预览与 `--yes` 非交互），在不覆盖已有配置与用户自定义 Codex `notify` 的前提下配齐 Hooks、软链与 CLI 包装器（不触碰任何 MCP 配置）。
 - **`harness-loop pick`**：纯标准库终端交互选择器（方向键 + `--plain` 数字兜底），一步触发 `cast`、`resume`（自动排除只读 `consult` 会话）、`handoff` 或 `ui`。
 
 ---
@@ -62,12 +62,12 @@ curl -fsSL https://raw.githubusercontent.com/qbu11/harness-loop/main/install.sh 
 7. **CC Switch 上游故障转移与两级会话断点恢复**
    - 直接以只读 SQLite 读取 `~/.cc-switch/cc-switch.db`，支持用户指定备选供应商链（`providers set-fallback`）、运行中嫌慢手动热切（`failover --to-provider ...`）及 `watch --auto-failover` 自动兜底。
    - 使用隔离 `0600` 运行时（不改全局配置、仓库零密钥），并在原生 `--resume` 跨上游报错时自动降级为确定性 `CHECKPOINT-*.md` 断点续传。
-8. **v2 全链路扩展：15+ CLI/ACP 注册表、Worktree Arena、隐藏 Checkpoints、场景编排、Task DAG 与 MCP/实时看板**
+8. **v2 全链路扩展：15+ CLI/ACP 注册表、Worktree Arena、隐藏 Checkpoints、场景编排、Task DAG 与实时看板**
    - **可扩展注册表 + 纯标准库 ACP 客户端（`harness`）**：内置 `agents.json` 覆盖 15 个主流 CLI/ACP Agent，支持 `--env-file` 派生多模型成员、宿主会话变量净化、协议层只读拦截、并发能力探针与失败冷却；`consult` / `delegate` 无缝支持全部注册成员。
    - **托管 Worktree & 隐藏 Git Ref Checkpoints（`worktree` / `checkpoint`）**：一键建删/竞跑对比（Arena Compare + 验收命令跑分）/择优合并；隐藏引用 `refs/harness-loop/checkpoints/...` 无污染快照与无损隔离恢复；只读调用事后快照防篡改（Exit Code 3）与未跟踪文件完整 diff 自动打包。
    - **声明式场景 `cast` + 预算化跨端 `handoff` + `watch` 自动熔断联动**：内置 5 个场景模板（支持 `~/.config/harness-loop/scenes/` 覆盖）；16k token 预算跨 Harness 无缝接力（永不截断原始需求与新指令）；`watch` 异常自动写入 `exit_policy` Reaction 触发三态熔断与通知。
    - **Task DAG 任务板、行级审查闭环与经验复利（`task`）**：`depends_on` 依赖调度、未闭环 `BLOCKING` finding 阻断 `signoff`、`retro` 沉淀跨运行 `.agent-loop/learnings.md` 并自动检索注入。
-   - **Stdio MCP Server + Loopback Hook 接收器 + 实时 Web Workbench（`mcp` / `ui` / `serve` / `hooks` / `notify`）**：零依赖对外暴露 15 个 MCP 工具、127.0.0.1 双模鉴权（`X-HL-Token` / `Bearer`）Hook 接收器与 SSE 实时交互控制台，支持 macOS 与飞书/通用 Webhook 通知。
+   - **Loopback Hook 接收器 + 实时 Web Workbench（`ui` / `serve` / `hooks` / `notify`）**：纯 CLI + Skill + Hooks 零外挂 MCP，提供 `127.0.0.1` 双模鉴权（`X-HL-Token` / `Bearer`）Hook 接收器与 SSE 实时交互控制台，支持 macOS 与飞书/通用 Webhook 通知。
    - **主控运维与硬守卫（`context` / `slot` / `git-guard` / `batch` / `wrapup` / `handoff --coordinator`）**：借鉴 `coordinator-dispatch`：倒序快扫 Claude+Codex 上下文体积（250k/400k 自动轮换提示）与主控自我换班包、单机重资源互斥槽位 FIFO 队列（PID/TTL 自动回收）、零依赖 Python Worker Git `PreToolUse` 硬拦截 Hook、幂等批次脚手架与待人类决策聚合、以及白名单越界/密钥泄露交卷预检。
 
 ---
@@ -125,14 +125,13 @@ harness-loop/
     ├── v2_cli.py                        # v2 子命令路由与 watch↔exit_policy 联动胶水层
     ├── workbench_ui.py                  # 零外链交互式 Web Workbench SPA（5 大面板 + SSE）
     ├── live_server.py                   # 127.0.0.1 交互 API、SSE 推流、Hook 接收与通知派发
-    ├── setup_wizard.py                  # 引导式 MCP / Hooks / 软链挂载向导与 live hook emit
+    ├── setup_wizard.py                  # 引导式 Hooks / 软链 / CLI 挂载向导与 live hook emit
     ├── cli_picker.py                    # 纯标准库终端交互选择器（cast/resume/handoff/ui）
     ├── coordinator_ops.py               # 上下文监测、主控换班、重资源槽位、Git 硬守卫、批次与交卷检查
     ├── harness_registry.py              # 多 Harness 注册表、内置 ACP 客户端、探针与冷却
     ├── workspace_ops.py                 # Worktree 托管/竞跑对比、隐藏 Checkpoints、防篡改与完整 Diff
     ├── scenes_handoff.py                # 声明式场景编排（cast）、中英文口语路由与跨端交接（handoff）
     ├── workflow_board.py                # Task DAG 任务板、行级审查闭环与经验复利
-    ├── mcp_server.py                    # 零依赖 Stdio JSON-RPC 2.0 MCP Server（15 工具）
     ├── exit_policy.py                   # 三态熔断器、Reaction 指纹去重/覆盖清零与机器合约验证
     ├── provider_failover.py             # 只读 CC Switch 读取、0600 隔离运行时与断点快照构建
     ├── audit_commits.py                 # 多里程碑 CUI-First 与门禁审计

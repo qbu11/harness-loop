@@ -27,13 +27,12 @@ harness-loop/
 │   ├── workspace_ops.py                 # [NEW] M2: Worktree 托管、多方案竞跑对比、隐藏 Git Ref Checkpoint、只读快照守卫、完整 Diff 收集
 │   ├── scenes_handoff.py                # [NEW] M3: 声明式场景解析/路由/执行 + 跨 Harness 预算化 Handoff 打包与派发
 │   ├── workflow_board.py                # [NEW] M4: Task DAG 状态机、列流转、行级 Review Findings、Learnings 经验复利
-│   ├── mcp_server.py                    # [NEW] M5: 零依赖 Stdio JSON-RPC 2.0 MCP Server
-│   ├── live_server.py                   # [NEW] M5: Loopback Hook HTTP 接收器（Bearer + 防抖）+ 单页 Web 看板 + Notify 派发器
+│   ├── live_server.py                   # [NEW] M5: Loopback Hook HTTP 接收器（Bearer + 防抖）+ 交互式 Web Workbench API/SSE + Notify 派发器
 │   ├── test_harness_registry.py         # [NEW] M1 隔离单测（含本地 Mock ACP Server 端到端）
 │   ├── test_workspace_ops.py            # [NEW] M2 隔离单测（真实临时 Git 仓库测 worktree/compare/checkpoint/tamper/diff）
 │   ├── test_scenes_handoff.py           # [NEW] M3 隔离单测（场景解析/覆盖/cast/handoff 预算/watch 熔断联动）
 │   ├── test_workflow_board.py           # [NEW] M4 隔离单测（DAG 依赖/流转/finding 闭环/learnings 检索）
-│   └── test_mcp_and_live.py             # [NEW] M5 隔离单测（MCP JSON-RPC 协议、Hook HTTP 鉴权防抖、Web 看板、Notify 降级）
+│   └── test_live_server.py              # [NEW] M5 隔离单测（Hook HTTP 鉴权防抖、Web 看板、Notify 降级）
 └── references/
     └── v2-capabilities-guide.md         # [NEW] v2 新增能力速查与接入指南
 ```
@@ -115,18 +114,14 @@ harness-loop/
    - `task retro` 自动汇总本轮已解决的 `BLOCKING` findings、熔断原因码与用户显式补充的规则，去重追加到 `<repo>/.agent-loop/learnings.md`（带标签、日期、适用模块路径）；
    - `search_learnings(repo, query, limit=5)` 按关键词/路径匹配返回最相关条目，供 `cast` / `handoff` / `delegate --with-learnings` 自动注入。
 
-### 阶段 M5：`mcp_server.py` + `live_server.py`（AC-16 ~ AC-18）
+### 阶段 M5：`live_server.py`（AC-17 ~ AC-18；按决策移除 MCP Server）
 
-1. **零依赖 Stdio MCP Server（`mcp_server.py`）**：
-   - 标准 JSON-RPC 2.0 over stdin/stdout（支持 `Content-Length` 帧与 newline JSON 两种常见 MCP stdio 传输自动兼容）；
-   - 协议版本协商（`2024-11-05` / `2025-03-26`），实现 `initialize`、`ping`、`tools/list`、`tools/call`、`resources/list`、`resources/read`；
-   - 暴露 10 个核心 Tool + 2 个只读 Resource（`harness-loop://latest`、`harness-loop://board`），所有工具复用 Python 模块内部函数，不产生多余子进程开销。
-2. **Loopback Hook 接收器 + 轻量 Web 实时看板（`live_server.py`）**：
+1. **Loopback Hook 接收器 + 轻量 Web 实时看板（`live_server.py`）**：
    - 基于 `http.server.ThreadingHTTPServer`，强制绑定 `127.0.0.1`；启动时自动生成随机高熵 Bearer Token（也可由 `--token` 指定）并写入 `0600` 文件 `.agent-loop/<run>/live-server.json`；
    - `POST /api/hooks/event`：校验 Bearer Token，规范化字段（`harness, session_id, job_id, event_type, tool_name, status, message, ts`），采用 250ms trailing-edge debounce 原子落盘 `live-hooks.json`；
    - `loopctl.py hooks snippet`：输出带 `curl --max-time 1.5` 死端点兜底的 Claude / Codex / AGY Hook 配置 JSON/TOML；
-   - `GET /`：内嵌轻量零外链 HTML+CSS+Vanilla JS 实时看板（支持深浅暖纸双色变量、自动轮询 `/api/state` 刷新：展示 Run 概览、三态熔断器、Task DAG 列看板、Worktree 状态、Checkpoints、Hook 活动流、审查 Finding 计数）。
-3. **通知派发器（`notify`）**：
+   - `GET /`：内嵌轻量零外链 HTML+CSS+Vanilla JS 实时看板（支持深浅暖纸双色变量、自动轮询 `/api/state` 与 SSE 刷新：展示 Run 概览、三态熔断器、Task DAG 列看板、Worktree 状态、Checkpoints、Hook 活动流、审查 Finding 计数）。
+2. **通知派发器（`notify`）**：
    - 支持通道：`macos`（`osascript display notification`）、`webhook`（通用 JSON POST，自动兼容飞书 `msg_type: text/interactive` 与通用 Slack/Discord `text` 字段）；
    - 通过环境变量 `HARNESS_LOOP_NOTIFY_WEBHOOK` 或 `manifest["notify"]` 配置，超短超时（3s），任何网络异常只记日志不抛错中断编排。
 
@@ -139,6 +134,6 @@ harness-loop/
    - `test_workspace_ops.py`：在真实临时 Git 仓库测 `worktree create/list/compare/merge/cleanup`、`checkpoint save/list/diff/restore`（验证 `git log` 零污染）、只读防篡改触发 Exit Code 3、新建未跟踪文件 diff 自动收集。
    - `test_scenes_handoff.py`：测 5 个内置场景解析与用户覆盖、自动跳宿主 `--me`、并行竞评、`handoff` 预算裁剪与源需求保留、以及 `watch` 触发 `STALLED` / `429` 自动联动 `exit_policy` 三态熔断与 `COMPLETED` 自动 `supersede`。
    - `test_workflow_board.py`：测 Task DAG 环检测、前置依赖阻断、`ready` 调度、状态流转、行级 finding 闭环与阻断 `signoff`、`retro` 沉淀与检索注入。
-   - `test_mcp_and_live.py`：测 MCP Server `initialize / tools/list / tools/call / resources/read` 完整往返、Loopback Hook HTTP 鉴权（无 token 401 / 有效 token 200 + debounce 落盘）、Web 看板 HTML/JSON 响应、Webhook 本地回环接收与失败静默降级。
+   - `test_live_server.py`：测 Loopback Hook HTTP 鉴权（无 token 401 / 有效 token 200 + debounce 落盘）、Web 看板 HTML/JSON 响应、Webhook 本地回环接收与失败静默降级。
 2. **全量回归**：执行 `python3 -B -m unittest discover -s ~/.agents/skills/harness-loop/scripts -p "test_*.py"`，确保新旧全部测试 100% 通过。
 3. **文档与 Git 提交**：同步更新 `SKILL.md`、`README.md`、`references/v2-capabilities-guide.md`，按里程碑细粒度本地 commit（不主动 `git push`，留待用户拍板）。

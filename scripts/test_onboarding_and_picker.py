@@ -137,10 +137,9 @@ class TestOnboardingAndPicker(unittest.TestCase):
     def test_setup_wizard_idempotence_backups_preserve_existing_and_toml_fallback(self) -> None:
         # 1. Pre-populate user configs with existing MCP servers, hooks, TOML comments/tables & custom notify
         claude_json = self.fake_home / ".claude.json"
-        claude_json.write_text(
-            json.dumps({"theme": "dark", "mcpServers": {"user-mcp": {"command": "echo", "args": ["1"]}}}),
-            encoding="utf-8",
-        )
+        original_claude_json = json.dumps({"theme": "dark", "mcpServers": {"user-mcp": {"command": "echo", "args": ["1"]}}})
+        claude_json.write_text(original_claude_json, encoding="utf-8")
+
         claude_settings = self.fake_home / ".claude" / "settings.json"
         claude_settings.parent.mkdir(parents=True, exist_ok=True)
         claude_settings.write_text(
@@ -154,7 +153,8 @@ class TestOnboardingAndPicker(unittest.TestCase):
         )
         agy_mcp = self.fake_home / ".gemini" / "config" / "mcp_config.json"
         agy_mcp.parent.mkdir(parents=True, exist_ok=True)
-        agy_mcp.write_text(json.dumps({"mcpServers": {"other": {"command": "true"}}}), encoding="utf-8")
+        original_agy_mcp = json.dumps({"mcpServers": {"other": {"command": "true"}}})
+        agy_mcp.write_text(original_agy_mcp, encoding="utf-8")
 
         codex_toml = self.fake_home / ".codex" / "config.toml"
         codex_toml.parent.mkdir(parents=True, exist_ok=True)
@@ -164,9 +164,9 @@ class TestOnboardingAndPicker(unittest.TestCase):
             'notify = ["sh", "-c", "echo custom-user-notify"]\n\n'
             "[profiles.fast]\n"
             'model = "o4-mini"\n\n'
-            '[mcp_servers."harness-loop"]\n'
-            'command = "old-python"\n'
-            'args = ["old.py"]\n'
+            "[mcp_servers.user-tool]\n"
+            'command = "echo"\n'
+            'args = ["keep-me"]\n'
         )
         codex_toml.write_text(original_codex, encoding="utf-8")
 
@@ -181,23 +181,37 @@ class TestOnboardingAndPicker(unittest.TestCase):
         self.assertEqual(codex_toml.read_text(encoding="utf-8"), original_codex)
         self.assertFalse(cli_bin.is_symlink())
 
-        # 3. First real run: creates .bak.<ts>, preserves user MCP/hooks/notify/comments, updates [mcp_servers."harness-loop"]
+        # 3. First real run: creates .bak.<ts> for modified files, NEVER touches MCP configs, preserves custom notify
         r1 = sw_mod.run_setup(skip_scan=True)
         self.assertTrue(r1["ok"])
+        self.assertNotIn("mcp_claude", r1["steps"])
+        self.assertNotIn("mcp_antigravity", r1["steps"])
+        self.assertNotIn("mcp_status", r1["steps"]["codex_config"])
         self.assertEqual(r1["steps"]["codex_config"]["notify_status"], "preserved_existing")
-        self.assertEqual(r1["steps"]["codex_config"]["mcp_status"], "updated")
+        self.assertEqual(r1["steps"]["codex_config"]["status"], "preserved_existing")
         self.assertTrue(cli_bin.is_symlink())
         self.assertIn("backup", r1["steps"]["cli_bin"])
         self.assertTrue(Path(r1["steps"]["cli_bin"]["backup"]).exists())
-        self.assertTrue(Path(r1["steps"]["mcp_claude"]["backup"]).is_file())
         self.assertTrue(Path(r1["steps"]["claude_hooks"]["backup"]).is_file())
-        self.assertTrue(Path(r1["steps"]["codex_config"]["backup"]).is_file())
+        self.assertNotIn("backup", r1["steps"]["codex_config"])
 
-        # Existing Claude MCP & hooks preserved
-        c_data = json.loads(claude_json.read_text(encoding="utf-8"))
-        self.assertIn("user-mcp", c_data["mcpServers"])
-        self.assertIn("harness-loop", c_data["mcpServers"])
-        self.assertEqual(c_data["theme"], "dark")
+        # Guard: ~/.claude.json and ~/.gemini/config/mcp_config.json remain byte-for-byte untouched
+        self.assertEqual(claude_json.read_text(encoding="utf-8"), original_claude_json)
+        self.assertEqual(agy_mcp.read_text(encoding="utf-8"), original_agy_mcp)
+        self.assertEqual(codex_toml.read_text(encoding="utf-8"), original_codex)
+
+        # Guard: inspect_host_setup() reports no MCP section and `loopctl.py mcp` subcommand is removed
+        insp = sw_mod.inspect_host_setup()
+        self.assertNotIn("mcp", insp)
+        self.assertFalse((SCRIPTS_DIR / "mcp_server.py").exists())
+        p_no_mcp = subprocess.run(
+            [sys.executable, "-B", str(LOOPCTL), "mcp"],
+            env=self.iso_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(p_no_mcp.returncode, 0, "`loopctl.py mcp` must be removed")
 
         cs_data = json.loads(claude_settings.read_text(encoding="utf-8"))
         self.assertEqual(cs_data["model"], "sonnet")
@@ -207,51 +221,44 @@ class TestOnboardingAndPicker(unittest.TestCase):
         self.assertIn("*", pre_matchers)
         self.assertEqual(len(cs_data["hooks"]["Stop"]), 1)
 
-        # Codex comments, profiles, custom notify preserved; only 1 harness-loop mcp_servers table exists
-        updated_toml = codex_toml.read_text(encoding="utf-8")
-        self.assertIn("# User top-level comment", updated_toml)
-        self.assertIn("[profiles.fast]", updated_toml)
-        self.assertIn("custom-user-notify", updated_toml)
-        self.assertEqual(len(re.findall(r"^\[mcp_servers\.", updated_toml, re.M)), 1)
-        if tomllib is not None:
-            parsed_codex = tomllib.loads(updated_toml)
-            self.assertEqual(parsed_codex["notify"], ["sh", "-c", "echo custom-user-notify"])
-            self.assertIn("harness-loop", parsed_codex["mcp_servers"])
-
         # 4. Second run is idempotent (no new backups, all already_ok / preserved_existing)
         baks_before = sorted(p.name for p in self.fake_home.rglob("*.bak.*"))
         r2 = sw_mod.run_setup(skip_scan=True)
         self.assertTrue(r2["ok"])
-        self.assertEqual(r2["steps"]["mcp_claude"]["status"], "already_ok")
         self.assertEqual(r2["steps"]["claude_hooks"]["status"], "already_ok")
         self.assertEqual(r2["steps"]["codex_config"]["status"], "preserved_existing")
         self.assertEqual(r2["steps"]["cli_bin"]["status"], "already_ok")
         self.assertEqual(baks_before, sorted(p.name for p in self.fake_home.rglob("*.bak.*")))
 
-        # 5. --force-codex-notify overwrites custom notify in preamble
+        # 5. --force-codex-notify overwrites custom notify in preamble while preserving comments & user sections
         r3 = sw_mod.run_setup(skip_scan=True, force_codex_notify=True)
         self.assertEqual(r3["steps"]["codex_config"]["notify_status"], "updated")
+        self.assertTrue(Path(r3["steps"]["codex_config"]["backup"]).is_file())
         forced_toml = codex_toml.read_text(encoding="utf-8")
+        self.assertIn("# User top-level comment", forced_toml)
+        self.assertIn("[profiles.fast]", forced_toml)
+        self.assertIn("[mcp_servers.user-tool]", forced_toml)
+        self.assertNotIn("harness-loop]", forced_toml)
         self.assertIn("hooks", forced_toml)
         self.assertLess(forced_toml.index("notify = "), forced_toml.index("[profiles.fast]"))
+        if tomllib is not None:
+            parsed_forced = tomllib.loads(forced_toml)
+            self.assertNotIn("harness-loop", parsed_forced.get("mcp_servers") or {})
+            self.assertIn("user-tool", parsed_forced["mcp_servers"])
 
         # 6. Python 3.9/3.10 fallback (tomllib=None) places top-level notify strictly in preamble before first [section]
         sample_no_notify = (
             "# Header comment\n"
             'model = "gpt-5"\n\n'
-            "[mcp_servers.harness-loop]\n"
-            'command = "python3"\n'
-            'args = ["-B", "old.py"]\n'
+            "[profiles.fast]\n"
+            'model = "o4-mini"\n'
         )
         old_tomllib = sw_mod.tomllib
         sw_mod.tomllib = None  # type: ignore[assignment]
         try:
             fb_res = sw_mod._update_codex_toml_text(
                 sample_no_notify,
-                mcp_cmd="python3",
-                mcp_args=["-B", "/tmp/mcp_server.py"],
                 notify_argv=["python3", "-B", "/tmp/loopctl.py", "hooks", "emit", "--harness", "codex"],
-                update_mcp=True,
                 update_notify=True,
                 force_codex_notify=False,
             )
@@ -261,13 +268,12 @@ class TestOnboardingAndPicker(unittest.TestCase):
 
         self.assertTrue(fb_res["changed"])
         self.assertEqual(fb_res["notify_status"], "added")
-        self.assertEqual(fb_res["mcp_status"], "updated")
         self.assertTrue(fb_parsed["has_notify"])
-        self.assertLess(fb_res["text"].index("notify = "), fb_res["text"].index("[mcp_servers.harness-loop]"))
+        self.assertLess(fb_res["text"].index("notify = "), fb_res["text"].index("[profiles.fast]"))
         if tomllib is not None:
             real_parsed = tomllib.loads(fb_res["text"])
             self.assertIn("notify", real_parsed)
-            self.assertEqual(real_parsed["mcp_servers"]["harness-loop"]["args"], ["-B", "/tmp/mcp_server.py"])
+            self.assertNotIn("mcp_servers", real_parsed)
 
     def test_emit_live_hook_worktree_stdin_codex_argv_and_fast_silent_exit(self) -> None:
         repo = self.tmp / "emit_repo"
@@ -506,7 +512,7 @@ class TestOnboardingAndPicker(unittest.TestCase):
         cmd_cases = [
             ("打开实时控制台", "ui"),
             ("launch the web workbench", "ui"),
-            ("一键配置环境 MCP hooks", "setup"),
+            ("一键配置环境 hooks", "setup"),
             ("run onboarding setup", "setup"),
             ("打开交互式选择器", "pick"),
             ("查一下上下文体积", "context"),
@@ -549,8 +555,14 @@ class TestOnboardingAndPicker(unittest.TestCase):
         self.assertTrue((self.fake_home / ".codex" / "skills" / "harness-loop").is_symlink())
         self.assertTrue((self.fake_home / ".gemini" / "config" / "skills" / "harness-loop").is_symlink())
         self.assertTrue((self.fake_home / ".gemini" / "antigravity-cli" / "skills" / "harness-loop").is_symlink())
-        self.assertTrue((self.fake_home / ".claude.json").is_file())
+        self.assertFalse((self.fake_home / ".claude.json").exists(), "setup must not create Claude MCP config")
+        self.assertFalse(
+            (self.fake_home / ".gemini" / "config" / "mcp_config.json").exists(),
+            "setup must not create Antigravity MCP config",
+        )
+        self.assertTrue((self.fake_home / ".claude" / "settings.json").is_file())
         self.assertTrue((self.fake_home / ".codex" / "config.toml").is_file())
+        self.assertNotIn("mcp_servers", (self.fake_home / ".codex" / "config.toml").read_text(encoding="utf-8"))
         self.assertIn("harness-loop doctor", p_inst.stdout)
 
 
