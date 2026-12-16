@@ -312,6 +312,70 @@ class TestHarnessRegistry(unittest.TestCase):
             hr.note_member_failure("claude", "err")
         self.assertEqual(hr.state_path().read_bytes(), corrupt_rt)
 
+        # B2: Pre-dispatch refuses corrupt state even with --force / cooldown=0; mid-exec corruption STILL saves manifest + reply!
+        import argparse
+        import v2_cli
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            run_dir = repo / ".agent-loop" / "20261217-b2"
+            run_dir.mkdir(parents=True)
+            m_path = run_dir / "manifest.json"
+            m_path.write_text(json.dumps({"run_id": "20261217-b2", "jobs": []}), encoding="utf-8")
+
+            reg_stub = {"members": {"ext-b2": {"kind": "acp", "cmd": ["fake"], "model": "m", "effort": ""}}, "tested": {}, "scenes": {}}
+            helpers = {
+                "append_event": lambda *_a, **_kw: None,
+                "manifest_lock": lambda _rd: mock.MagicMock(__enter__=lambda s: None, __exit__=lambda s, *a: False),
+                "load_manifest": lambda rd: json.loads((rd / "manifest.json").read_text(encoding="utf-8")),
+                "save_manifest": lambda rd, data: (rd / "manifest.json").write_text(json.dumps(data), encoding="utf-8"),
+            }
+            args = argparse.Namespace(
+                from_role="agy", to="ext-b2", model="", reasoning_effort="", dry_run=False,
+                raw_prompt=True, force=True, wave="W1", label="ext-b2", summary="", timeout=60,
+                session_id="", attach_diff=False, skip_tamper_check=True, json=True,
+            )
+
+            # 1) Pre-dispatch with corrupt state.json + --force + cooldown=0 -> MUST fail BEFORE invoking member!
+            executed = {"n": 0}
+            def _spy_exec(*_a, **_kw):
+                executed["n"] += 1
+                return {"answer": "DONE", "kind": "acp", "session": "s1", "problems": [], "log_path": ""}
+
+            old_cd = os.environ.get("HARNESS_LOOP_RETRY_COOLDOWN")
+            os.environ["HARNESS_LOOP_RETRY_COOLDOWN"] = "0"
+            try:
+                with mock.patch.object(hr, "load_registry", return_value=reg_stub), \
+                     mock.patch.object(hr, "call_registered_member", side_effect=_spy_exec):
+                    rc_pre = v2_cli.delegate_registered_member(args, repo, run_dir, repo, "ext-b2", "do work", helpers)
+                self.assertEqual(rc_pre, 1)
+                self.assertEqual(executed["n"], 0, "Member MUST NOT execute when state.json is corrupt pre-dispatch!")
+
+                # 2) Clean pre-dispatch, corrupt state.json DURING execution -> MUST STILL save reply & manifest job!
+                hr.state_path().write_text(json.dumps({"rounds": {}, "failed": {}}), encoding="utf-8")
+                def _corrupt_during_exec(*_a, **_kw):
+                    executed["n"] += 1
+                    hr.state_path().write_bytes(corrupt_rt)
+                    return {"answer": "DELIVERED_B2", "kind": "acp", "session": "s2", "problems": [], "log_path": ""}
+
+                with mock.patch.object(hr, "load_registry", return_value=reg_stub), \
+                     mock.patch.object(hr, "call_registered_member", side_effect=_corrupt_during_exec):
+                    rc_mid = v2_cli.delegate_registered_member(args, repo, run_dir, repo, "ext-b2", "do work", helpers)
+                self.assertEqual(rc_mid, 0, "Mid-execution state.json corruption MUST NOT drop completed delivery!")
+                self.assertEqual(executed["n"], 1)
+                saved_m = json.loads(m_path.read_text(encoding="utf-8"))
+                self.assertEqual(len(saved_m["jobs"]), 1)
+                self.assertEqual(saved_m["jobs"][0]["status"], "COMPLETED")
+                self.assertTrue(Path(saved_m["jobs"][0]["reply_file"]).read_text(encoding="utf-8") == "DELIVERED_B2")
+                self.assertEqual(hr.state_path().read_bytes(), corrupt_rt, "Corrupt state.json MUST remain untouched on disk!")
+            finally:
+                if old_cd is None:
+                    os.environ.pop("HARNESS_LOOP_RETRY_COOLDOWN", None)
+                else:
+                    os.environ["HARNESS_LOOP_RETRY_COOLDOWN"] = old_cd
+
 
 if __name__ == "__main__":
     unittest.main()

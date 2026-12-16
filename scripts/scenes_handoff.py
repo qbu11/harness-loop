@@ -528,6 +528,11 @@ def run_cast(
     if len(targets) > 1 and resume_sid:
         raise SceneHandoffError("--resume cannot be combined with multiple parallel targets", 1)
 
+    try:
+        rt_state = hr.load_runtime_state()
+    except hr.RegistryError as err:
+        raise SceneHandoffError(str(err), err.code)
+
     for m in targets:
         if m not in reg["members"]:
             raise SceneHandoffError(f"Unknown member {m!r}; available: {', '.join(reg['members'])}", 1)
@@ -540,7 +545,7 @@ def run_cast(
     next_round = 1
     if resume_sid:
         session_key = f"{targets[0]}:{resume_sid}"
-        next_round = int(hr.load_runtime_state()["rounds"].get(session_key, 1)) + 1
+        next_round = int(rt_state["rounds"].get(session_key, 1)) + 1
         if scene["max_rounds"] is not None and next_round > scene["max_rounds"] and not force:
             raise SceneHandoffError(f"Scene {scene_id!r} reached max_rounds={scene['max_rounds']} on session {session_key}", 1)
 
@@ -585,23 +590,33 @@ def run_cast(
                 )
             except hr.RegistryError as err:
                 cancelled = bool(cancel_event is not None and cancel_event.is_set())
+                warnings_err: list[str] = []
                 if err.code == 2 and not cancelled:
-                    hr.note_member_failure(member_name, str(err))
+                    try:
+                        hr.note_member_failure(member_name, str(err))
+                    except hr.RegistryError as st_err:
+                        warnings_err.append(str(st_err))
                 entry: dict[str, Any] = {
                     "ok": False, "member": member_name, "error": str(err),
                     "exit_code": err.code, "duration_sec": round(time.monotonic() - t0, 2),
                 }
+                if warnings_err:
+                    entry["warnings"] = warnings_err
                 if cancelled:
                     entry["cancelled"] = True
                 return entry
             sid = str(got.get("session") or "")
             skey = f"{member_name}:{sid}" if sid else ""
-            hr.note_member_success(member_name, skey, next_round)
+            warnings_ok = list(got.get("warnings") or [])
+            try:
+                hr.note_member_success(member_name, skey, next_round)
+            except hr.RegistryError as st_err:
+                warnings_ok.append(str(st_err))
             entry = {
                 "ok": True, "member": member_name, "kind": got.get("kind", ""),
                 "answer": got.get("answer", ""), "session": sid, "session_ref": skey,
                 "round": next_round, "problems": list(got.get("problems") or []),
-                "warnings": list(got.get("warnings") or []), "log_path": got.get("log_path", ""),
+                "warnings": warnings_ok, "log_path": got.get("log_path", ""),
                 "duration_sec": round(time.monotonic() - t0, 2),
             }
             if cancel_event is not None and cancel_event.is_set():

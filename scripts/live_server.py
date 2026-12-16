@@ -247,16 +247,19 @@ class HookStateStore:
         self.debounce_sec = max(0.0, float(debounce_sec))
         self._lock = threading.Lock()
         self._timer: Optional[threading.Timer] = None
-        self._corrupt_on_disk = False
+        self._persist_error: str = ""
         self._state = self._hydrate()
+
+    @property
+    def persist_error(self) -> str:
+        with self._lock:
+            return self._persist_error
 
     def _empty_state(self) -> dict[str, Any]:
         return {"version": HOOK_STORE_VERSION, "updated_at": _now_iso(), "sessions": {}, "recent_events": []}
 
-    def _hydrate(self) -> dict[str, Any]:
-        st, raw = read_json_dict_checked(self.store_path, strict_utf8=True)
-        self._corrupt_on_disk = st == "UNREADABLE"
-        if st != "OK" or raw.get("version") != HOOK_STORE_VERSION:
+    def _hydrate_from_raw(self, raw: dict[str, Any]) -> dict[str, Any]:
+        if raw.get("version") != HOOK_STORE_VERSION:
             return self._empty_state()
         now_ts = time.time()
         fresh = lambda e: isinstance(e, dict) and (now_ts - float(e.get("received_epoch", 0.0))) <= HYDRATE_MAX_AGE_SECONDS
@@ -266,6 +269,22 @@ class HookStateStore:
             "version": HOOK_STORE_VERSION, "updated_at": str(raw.get("updated_at") or _now_iso()),
             "sessions": sessions, "recent_events": events,
         }
+
+    def _merge_states(self, base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+        merged_sessions = {**(base.get("sessions") or {}), **(overlay.get("sessions") or {})}
+        merged_events = (list(base.get("recent_events") or []) + list(overlay.get("recent_events") or []))[-MAX_RECENT_EVENTS:]
+        return {
+            "version": HOOK_STORE_VERSION, "updated_at": _now_iso(),
+            "sessions": merged_sessions, "recent_events": merged_events,
+        }
+
+    def _hydrate(self) -> dict[str, Any]:
+        st, raw = read_json_dict_checked(self.store_path, strict_utf8=True)
+        if st == "UNREADABLE":
+            self._persist_error = f"Corrupted/unreadable hooks file: {self.store_path} (refusing to overwrite)"
+            return self._empty_state()
+        self._persist_error = ""
+        return self._hydrate_from_raw(raw) if st == "OK" else self._empty_state()
 
     def _cancel_timer_locked(self) -> None:
         if self._timer is not None:
@@ -302,12 +321,20 @@ class HookStateStore:
             "received_at": now_iso, "received_epoch": now_epoch,
         }
         with self._lock:
+            disk_st, disk_raw = read_json_dict_checked(self.store_path, strict_utf8=True)
+            if disk_st == "UNREADABLE":
+                self._persist_error = f"Corrupted/unreadable hooks file: {self.store_path} (refusing to overwrite)"
+            else:
+                if disk_st == "OK" and self._persist_error:
+                    self._state = self._merge_states(self._hydrate_from_raw(disk_raw), self._state)
+                self._persist_error = ""
             prev = self._state["sessions"].get(session_id) or {}
             entry["state_started_at"] = (prev.get("state_started_at") if prev.get("status") == status else now_iso) or now_iso
             self._state["sessions"][session_id] = entry
             self._state["recent_events"] = (self._state["recent_events"] + [entry])[-MAX_RECENT_EVENTS:]
             self._state["updated_at"] = now_iso
-            self._schedule_flush_locked()
+            if not self._persist_error:
+                self._schedule_flush_locked()
         return entry
 
     def _schedule_flush_locked(self) -> None:
@@ -319,10 +346,16 @@ class HookStateStore:
         self._timer.daemon = True
         self._timer.start()
 
-    def _flush_now_locked(self) -> None:
-        if self._corrupt_on_disk:
-            return
+    def _flush_now_locked(self) -> bool:
+        disk_st, disk_raw = read_json_dict_checked(self.store_path, strict_utf8=True)
+        if disk_st == "UNREADABLE":
+            self._persist_error = f"Corrupted/unreadable hooks file: {self.store_path} (refusing to overwrite)"
+            return False
+        if disk_st == "OK" and self._persist_error:
+            self._state = self._merge_states(self._hydrate_from_raw(disk_raw), self._state)
+        self._persist_error = ""
         write_json_atomic(self.store_path, self._state)
+        return True
 
     def flush(self) -> None:
         with self._lock:
@@ -331,7 +364,10 @@ class HookStateStore:
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
-            return json.loads(json.dumps(self._state, ensure_ascii=False))
+            snap = json.loads(json.dumps(self._state, ensure_ascii=False))
+            if self._persist_error:
+                snap["persist_error"] = self._persist_error
+            return snap
 
 
 def _infer_status(event_type: str) -> str:
@@ -635,20 +671,25 @@ def _harness_snapshot(*, auto_scan: bool = False) -> dict[str, Any]:
         reg = hr_mod.load_registry(auto_scan=auto_scan)
     except hr_mod.RegistryError:
         pass
+    state_error = ""
     try:
         cooldowns = {
             m_name: cd
             for m_name in (reg.get("members") or {})
             if (cd := hr_mod.check_member_cooldown(m_name)) is not None
         }
-    except hr_mod.RegistryError:
+    except hr_mod.RegistryError as exc:
         cooldowns = {}
-    return {
+        state_error = str(exc)
+    out_hs: dict[str, Any] = {
         "me": hr_mod.detect_host_member(reg),
         "members": reg.get("members") or {},
         "tested": reg.get("tested") or {},
         "cooldowns": cooldowns,
     }
+    if state_error:
+        out_hs["state_error"] = state_error
+    return out_hs
 
 
 def collect_dashboard_state(
@@ -697,8 +738,8 @@ def collect_dashboard_state(
         scenes_out = []
     try:
         slots = cop_mod.slot_status(repo, reclaim=True)
-    except Exception:
-        slots = {"ok": True, "state": {"capacity": 1, "holders": [], "queue": []}}
+    except Exception as exc:
+        slots = {"ok": False, "error": str(exc), "state": {"capacity": 1, "holders": [], "queue": []}}
 
     active_run_id = str(manifest.get("run_id") or (run_dir.name if has_active_run else ""))
     return {
@@ -1009,7 +1050,10 @@ class LiveServer:
             except Exception as exc:
                 cancelled = cancel_event.is_set()
                 if on_error is not None:
-                    on_error(exc, cancelled)
+                    try:
+                        on_error(exc, cancelled)
+                    except Exception:
+                        pass
                 final_status = "CANCELLED" if cancelled else "FAILED"
                 with self._live_runs_lock:
                     rec["status"], rec["error"], rec["completed_at"] = final_status, str(exc), _now_iso()
@@ -1030,7 +1074,11 @@ class LiveServer:
         if not task.strip():
             return 400, {"ok": False, "error": "Task prompt cannot be empty", "code": "empty_task"}
 
-        reg = hr_mod.load_registry(auto_scan=True)
+        try:
+            reg = hr_mod.load_registry(auto_scan=True)
+            hr_mod.load_runtime_state()
+        except hr_mod.RegistryError as exc:
+            return 500, {"ok": False, "error": str(exc), "code": "registry_error"}
         host_me = hr_mod.detect_host_member(reg, me)
         if to_members:
             targets = list(to_members)
@@ -1141,10 +1189,17 @@ class LiveServer:
             return 200, res
 
         # Extended member tracked background worker (202)
-        reg = hr_mod.load_registry(auto_scan=True)
+        try:
+            reg = hr_mod.load_registry(auto_scan=True)
+            hr_mod.load_runtime_state()
+        except hr_mod.RegistryError as exc:
+            return 500, {"ok": False, "error": str(exc), "code": "registry_error"}
         if to_harness not in reg.get("members", {}):
             return 400, {"ok": False, "error": f"Unknown harness {to_harness!r}", "code": "unknown_member"}
-        cool = hr_mod.check_member_cooldown(to_harness, force=bool(payload.get("force")))
+        try:
+            cool = hr_mod.check_member_cooldown(to_harness, force=bool(payload.get("force")))
+        except hr_mod.RegistryError as exc:
+            return 500, {"ok": False, "error": str(exc), "code": "registry_error"}
         if cool is not None:
             return 409, {"ok": False, "error": f"Member {to_harness!r} in cooldown ({cool['remaining_sec']}s left)", "code": "member_cooldown"}
 
@@ -1173,7 +1228,10 @@ class LiveServer:
             reply_file.write_text(ans, encoding="utf-8")
             cancelled = cancel_event.is_set()
             if not cancelled and not problems:
-                hr_mod.note_member_success(to_harness)
+                try:
+                    hr_mod.note_member_success(to_harness)
+                except hr_mod.RegistryError:
+                    pass
             with self._live_runs_lock:
                 if cancelled or rec.get("status") == "CANCELLED":
                     final_status = "CANCELLED"
@@ -1189,7 +1247,10 @@ class LiveServer:
 
         def _on_err(exc: Exception, cancelled: bool) -> None:
             if not cancelled and isinstance(exc, hr_mod.RegistryError) and exc.code == 2:
-                hr_mod.note_member_failure(to_harness, str(exc))
+                try:
+                    hr_mod.note_member_failure(to_harness, str(exc))
+                except hr_mod.RegistryError:
+                    pass
 
         self._start_live_worker(
             run_key, "delegate", to_harness, [to_harness], prompt, workdir, jobs_dir, {to_harness: str(log_path)},
@@ -1595,7 +1656,10 @@ class LiveServer:
                     self._send_json(200, cop_mod.scan_context_sizes(parent.repo, hours=hours, over=over))
                     return
                 if path == "/api/coordinator/slots":
-                    self._send_json(200, cop_mod.slot_status(parent.repo, reclaim=True))
+                    try:
+                        self._send_json(200, cop_mod.slot_status(parent.repo, reclaim=True))
+                    except cop_mod.CoordinatorOpsError as exc:
+                        self._send_error_json(500, str(exc), "slots_error")
                     return
                 if (job_id := self._route_id(path, "/api/runs/", "/logs")) is not None:
                     try:
@@ -1683,7 +1747,12 @@ class LiveServer:
                 if payload is None:
                     return
                 entry = parent.store.ingest(payload)
-                parent._emit_sse("hook_event", {"ts": _now_iso(), "entry": entry, "sessions": parent.store.snapshot().get("sessions") or {}})
+                snap = parent.store.snapshot()
+                parent._emit_sse("hook_event", {"ts": _now_iso(), "entry": entry, "sessions": snap.get("sessions") or {}})
+                persist_err = parent.store.persist_error
+                if persist_err:
+                    self._send_json(500, {"ok": False, "error": persist_err, "code": "hooks_store_corrupt", "entry": entry})
+                    return
                 self._send_json(200, {"ok": True, "entry": entry})
 
             def _handle_mutating_method(self) -> None:
@@ -1699,45 +1768,50 @@ class LiveServer:
                 if payload is None:
                     return
 
-                # 1. Run & Thread Lifecycle
-                if path == "/api/run/init":
-                    self._handle_run_init(payload)
-                elif path == "/api/cast":
-                    workdir = self._require_workdir(payload.get("workdir"))
-                    if workdir is None:
+                try:
+                    # 1. Run & Thread Lifecycle
+                    if path == "/api/run/init":
+                        self._handle_run_init(payload)
+                    elif path == "/api/cast":
+                        workdir = self._require_workdir(payload.get("workdir"))
+                        if workdir is None:
+                            return
+                        sc_code, body = parent._spawn_cast_run(
+                            scene=str(payload.get("scene") or "").strip(), task=str(payload.get("task") or ""),
+                            to_members=parse_str_list(payload.get("to")) or None,
+                            me=str(payload["me"]).strip() if payload.get("me") else None,
+                            diff_base=str(payload["diff_base"]).strip() if payload.get("diff_base") else None,
+                            model=str(payload.get("model") or "").strip(), effort=str(payload.get("effort") or "").strip(),
+                            workdir=workdir, allow_dirty=bool(payload.get("allow_dirty")),
+                            with_learnings=bool(payload.get("with_learnings")), force=bool(payload.get("force")),
+                        )
+                        self._send_json(sc_code, body)
+                    elif path == "/api/jobs/delegate":
+                        sc_code, body = parent._spawn_delegate_run(payload)
+                        self._send_json(sc_code, body)
+                    elif (job_id := self._route_id(path, "/api/jobs/", "/reply")) is not None:
+                        self._handle_job_reply(job_id, payload)
+                    elif (job_id := self._route_id(path, "/api/jobs/", "/cancel")) is not None:
+                        self._handle_job_cancel(job_id)
+                    elif (job_id := self._route_id(path, "/api/jobs/", "/switch")) is not None:
+                        self._handle_job_switch(job_id, payload)
+                    elif path == "/api/handoff":
+                        self._handle_portable_handoff(payload)
+                    # 2. Board, Findings, Decisions & Retro
+                    elif path.startswith("/api/board/"):
+                        self._handle_board_post(path, payload)
+                    # 3. Worktrees & Checkpoints
+                    elif self._handle_worktree_checkpoint_post(path, payload):
                         return
-                    sc_code, body = parent._spawn_cast_run(
-                        scene=str(payload.get("scene") or "").strip(), task=str(payload.get("task") or ""),
-                        to_members=parse_str_list(payload.get("to")) or None,
-                        me=str(payload["me"]).strip() if payload.get("me") else None,
-                        diff_base=str(payload["diff_base"]).strip() if payload.get("diff_base") else None,
-                        model=str(payload.get("model") or "").strip(), effort=str(payload.get("effort") or "").strip(),
-                        workdir=workdir, allow_dirty=bool(payload.get("allow_dirty")),
-                        with_learnings=bool(payload.get("with_learnings")), force=bool(payload.get("force")),
-                    )
-                    self._send_json(sc_code, body)
-                elif path == "/api/jobs/delegate":
-                    sc_code, body = parent._spawn_delegate_run(payload)
-                    self._send_json(sc_code, body)
-                elif (job_id := self._route_id(path, "/api/jobs/", "/reply")) is not None:
-                    self._handle_job_reply(job_id, payload)
-                elif (job_id := self._route_id(path, "/api/jobs/", "/cancel")) is not None:
-                    self._handle_job_cancel(job_id)
-                elif (job_id := self._route_id(path, "/api/jobs/", "/switch")) is not None:
-                    self._handle_job_switch(job_id, payload)
-                elif path == "/api/handoff":
-                    self._handle_portable_handoff(payload)
-                # 2. Board, Findings, Decisions & Retro
-                elif path.startswith("/api/board/"):
-                    self._handle_board_post(path, payload)
-                # 3. Worktrees & Checkpoints
-                elif self._handle_worktree_checkpoint_post(path, payload):
-                    return
-                # 4. Coordinator, Exit Policy, Harnesses & Notifications
-                elif self._handle_coordinator_post(path, payload):
-                    return
-                else:
-                    self._send_error_json(404, "not_found", "not_found")
+                    # 4. Coordinator, Exit Policy, Harnesses & Notifications
+                    elif self._handle_coordinator_post(path, payload):
+                        return
+                    else:
+                        self._send_error_json(404, "not_found", "not_found")
+                except (cop_mod.CoordinatorOpsError, hr_mod.RegistryError, wb.BoardError, sh_mod.SceneHandoffError) as exc:
+                    msg_l = str(exc).lower()
+                    status_code = 500 if ("corrupt" in msg_l or "unreadable" in msg_l) else 400
+                    self._send_error_json(status_code, str(exc), type(exc).__name__.lower())
 
             def _handle_run_init(self, payload: dict[str, Any]) -> None:
                 slug = self._require_str(payload, "slug", "slug is required", "missing_slug")

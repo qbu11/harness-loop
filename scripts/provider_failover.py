@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from urllib.parse import urlparse
 
-from _common import atomic_write_text, now_iso, parse_nonneg_pid_field, parse_str_list, read_json_dict, read_pid_file_checked, run_git
+from _common import atomic_write_text, now_iso, parse_nonneg_pid_field, parse_str_list, read_json_dict, read_json_dict_checked, read_pid_file_checked, run_git
 
 try:
     import tomllib  # Python 3.11+
@@ -836,7 +836,9 @@ def materialize_claude_runtime(
     """Synthesize an isolated 0600 Claude Code settings JSON for a CC Switch provider."""
     summary, target_cfg = _load_provider_raw_config("claude", provider_id, db_path=db_path)
     base_path = Path(user_settings_path).expanduser() if user_settings_path else (Path.home() / ".claude" / "settings.json")
-    base_cfg = read_json_dict(base_path)
+    st_base, base_cfg = read_json_dict_checked(base_path, strict_utf8=True)
+    if st_base == "UNREADABLE":
+        raise ValueError(f"Refusing to materialize degraded Claude runtime: unreadable user settings file {base_path}")
 
     merged: dict[str, Any] = {k: base_cfg[k] for k in CLAUDE_SAFE_TOP_LEVEL_DEFAULTS if k in base_cfg}
     merged.update({k: v for k, v in target_cfg.items() if k not in ("env", "model")})

@@ -2488,13 +2488,17 @@ def _load_pid_file_checked(job: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     pf_str = str(job.get("pid_file") or "").strip()
     if not pf_str:
         return "ABSENT", {}
-    return _common.read_pid_file_checked(Path(pf_str))
+    return _common.read_pid_file_checked(
+        Path(pf_str),
+        expected_spawn_token=str(job.get("spawn_token") or "").strip(),
+        expected_job_id=str(job.get("job_id") or "").strip(),
+    )
 
 
 def _read_pid_file_snapshot(job: dict[str, Any]) -> tuple[int, int, int, str, dict[str, Any]]:
     """Single-read `(child_pid, child_pgid, wrapper_pid, pf_state, pdata)` combining job/claim fields and pid_file.
 
-    All-or-nothing invariant: corrupt/unreadable pid_file NEVER overrides job PIDs with partial values.
+    All-or-nothing invariant: corrupt, foreign-token, or conflicting-PID pid_file NEVER overrides recorded job PIDs.
     """
     pid = int(job.get("pid") or 0)
     pgid = int(job.get("child_pgid") or job.get("pgid") or 0)
@@ -2505,12 +2509,18 @@ def _read_pid_file_snapshot(job: dict[str, Any]) -> tuple[int, int, int, str, di
         cp = int(pdata.get("child_pid") or 0)
         cg = int(pdata.get("child_pgid") or 0)
         wp = int(pdata.get("wrapper_pid") or 0)
-        if cp > 0:
-            pid = cp
-        if cg > 0:
-            pgid = cg
-        if wp > 0:
-            wpid = wp
+        wp_conflict = wpid > 0 and wp > 0 and wp != wpid
+        cp_conflict = pid > 0 and pid != wpid and cp > 0 and cp != pid
+        pg_conflict = pgid > 1 and pgid != wpid and cg > 1 and cg != pgid
+        if wp_conflict or cp_conflict or pg_conflict:
+            pf_state, pdata = "UNREADABLE", {}
+        else:
+            if cp > 0:
+                pid = cp
+            if cg > 0:
+                pgid = cg
+            if wp > 0:
+                wpid = wp
     # Invariant (#4): baseline 92f44f0 `--no-tmux` jobs launched with `start_new_session=True` recorded ONLY
     # leader `pid` (no `child_pgid`/`pid_file`). If `pid` is a group leader OR already exited (leaving same-group
     # children alive under PGID `pid`), expose `pgid = pid` so both liveness probes and stop paths cover the group!
@@ -2695,19 +2705,24 @@ def _verify_job_entities_identity(
 
     job_wpid = int(job.get("wrapper_pid") or 0)
     job_cpid = int(job.get("pid") or 0)
+    job_tok = str(job.get("spawn_token") or "").strip()
     rec_wlstart = str(job.get("wrapper_lstart") or "").strip() if (job_wpid == 0 or wrapper_pid == job_wpid) else ""
     rec_clstart = str(job.get("child_lstart") or "").strip() if (job_cpid == 0 or pid == job_cpid) else ""
-    spawn_tok = str(job.get("spawn_token") or "").strip()
+    spawn_tok = job_tok
     pf_state, pdata = pid_file_snap if pid_file_snap is not None else _load_pid_file_checked(job)
-    pid_file_unreadable = pf_state == "UNREADABLE"
-    if pf_state == "OK":
+    wp_mismatch = job_wpid > 0 and wrapper_pid > 0 and wrapper_pid != job_wpid
+    cp_mismatch = job_cpid > 0 and job_cpid != job_wpid and pid > 0 and pid != job_cpid
+    pf_tok = str(pdata.get("spawn_token") or "").strip() if pf_state == "OK" else ""
+    tok_conflict = bool(job_tok and pf_tok and pf_tok != job_tok)
+    pid_file_unreadable = pf_state == "UNREADABLE" or tok_conflict or wp_mismatch or cp_mismatch
+    if pf_state == "OK" and not tok_conflict:
         pf_wp = int(pdata.get("wrapper_pid") or 0)
         pf_cp = int(pdata.get("child_pid") or 0)
-        if pf_wp == 0 or wrapper_pid == pf_wp:
+        if not wp_mismatch and (pf_wp == 0 or wrapper_pid == pf_wp):
             rec_wlstart = rec_wlstart or str(pdata.get("wrapper_lstart") or "").strip()
-        if pf_cp == 0 or pid == pf_cp:
+        if not cp_mismatch and (pf_cp == 0 or pid == pf_cp):
             rec_clstart = rec_clstart or str(pdata.get("child_lstart") or "").strip()
-        spawn_tok = spawn_tok or str(pdata.get("spawn_token") or "").strip()
+        spawn_tok = spawn_tok or pf_tok
 
     ex_rec = _is_job_exit_recorded(job)
     group_stopped = bool(
@@ -4333,7 +4348,9 @@ def _launch_in_tmux(
         while time.monotonic() < deadline:
             if cancel_check is not None and cancel_check():
                 break
-            pf_st, pdata = _common.read_pid_file_checked(pid_file)
+            pf_st, pdata = _common.read_pid_file_checked(
+                pid_file, expected_spawn_token=spec_tok, expected_job_id=spec_jid,
+            )
             if pf_st == "OK":
                 child_pid = int(pdata.get("child_pid") or 0)
                 child_pgid = int(pdata.get("child_pgid") or 0)
@@ -5445,7 +5462,9 @@ def _request_cancel_and_stop_job(
         return False, stop_detail or "worker still alive after stop"
 
     if job_snap.get("mode", "write") == "write":
-        _release_workdir_writer_claim(repo, wd, job_id=job_id)
+        _release_workdir_writer_claim(
+            repo, wd, job_id=job_id, spawn_token=str(job_snap.get("spawn_token") or ""),
+        )
     rt_dir = str(job_snap.get("runtime_dir") or "")
     if rt_dir:
         pf.release_runtime_lease(rt_dir, job_id=job_id)
@@ -7424,8 +7443,13 @@ def _launch_wrapper_process(
         t_pid = tmux_info["child_pid"] or tmux_info["tmux_pane_pid"]
         t_pgid = int(tmux_info.get("child_pgid") or 0)
         w_pid = int(tmux_info.get("tmux_pane_pid") or 0)
+        spec_meta = _common.read_json_dict(spec_file)
+        exp_tok = str(spec_meta.get("spawn_token") or "").strip()
+        exp_jid = str(spec_meta.get("job_id") or "").strip()
         if read_lstarts:
-            pf_st0, pdata = _common.read_pid_file_checked(pid_file)
+            pf_st0, pdata = _common.read_pid_file_checked(
+                pid_file, expected_spawn_token=exp_tok, expected_job_id=exp_jid,
+            )
             if pf_st0 == "OK":
                 wrapper_lstart = str(pdata.get("wrapper_lstart") or "").strip()
                 child_lstart = str(pdata.get("child_lstart") or "").strip()
@@ -7433,6 +7457,9 @@ def _launch_wrapper_process(
                 _, wrapper_lstart = _read_pid_lstart(w_pid)
         return tmux_info, None, t_pid, t_pgid, w_pid, wrapper_lstart, child_lstart
 
+    spec_meta = _common.read_json_dict(spec_file)
+    exp_tok = str(spec_meta.get("spawn_token") or "").strip()
+    exp_jid = str(spec_meta.get("job_id") or "").strip()
     wrapper_proc = subprocess.Popen(
         [sys.executable, "-B", str(Path(__file__).resolve()), "_run-job", "--spec", str(spec_file)],
         cwd=str(workdir), env=proc_env,
@@ -7449,7 +7476,9 @@ def _launch_wrapper_process(
     while time.monotonic() < deadline:
         if cancel_check is not None and cancel_check():
             break
-        pf_st_p, pdata = _common.read_pid_file_checked(pid_file)
+        pf_st_p, pdata = _common.read_pid_file_checked(
+            pid_file, expected_spawn_token=exp_tok, expected_job_id=exp_jid,
+        )
         if pf_st_p == "OK":
             cpid = int(pdata.get("child_pid") or 0)
             cpgid = int(pdata.get("child_pgid") or 0)

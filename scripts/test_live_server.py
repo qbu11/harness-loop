@@ -232,16 +232,65 @@ class TestLiveServer(unittest.TestCase):
                 finally:
                     srv_adopt2.stop()
 
-                # B3: HookStateStore refuses to overwrite corrupt UTF-8 live_hooks.json on disk
+                # B3: HookStateStore refuses to overwrite corrupt live_hooks.json, reports HTTP 500, AND recovers on repair/removal!
                 bad_hooks_dir = repo / ".agent-loop" / "runs" / "r-bad-hooks"
                 bad_hooks_dir.mkdir(parents=True)
                 bad_hooks_path = bad_hooks_dir / ls_mod.LIVE_HOOKS_FILE
-                bad_hooks_bytes = b'{"version": 1, "sessions": {"s1": {"message": "bad-\xff"}}, "recent_events": []}\n'
+                bad_hooks_bytes = b'{"version": 2, "sessions": {"s1": {"message": "bad-\xff"}}, "recent_events": []}\n'
                 bad_hooks_path.write_bytes(bad_hooks_bytes)
-                hs_bad = ls_mod.HookStateStore(bad_hooks_dir, debounce_sec=0.0)
-                hs_bad.ingest({"harness": "claude", "session_id": "s2", "event_type": "PreToolUse"})
-                hs_bad.flush()
-                self.assertEqual(bad_hooks_path.read_bytes(), bad_hooks_bytes, "Corrupt live_hooks.json MUST NOT be overwritten!")
+                srv_hk = ls_mod.LiveServer(repo, bad_hooks_dir, port=0, debounce_sec=0.0)
+                info_hk = srv_hk.start_background()
+                try:
+                    # 1) While corrupt: POST /api/hooks/event returns HTTP 500 (NOT silent 200) and keeps corrupt file untouched
+                    req_bad = urllib.request.Request(
+                        info_hk["hook_url"],
+                        data=json.dumps({"harness": "claude", "session_id": "s-pending", "event_type": "PreToolUse"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "Authorization": f"Bearer {info_hk['token']}"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_hk:
+                        urllib.request.urlopen(req_bad, timeout=3)
+                    self.assertEqual(ctx_hk.exception.code, 500)
+                    err_body = json.loads(ctx_hk.exception.read().decode("utf-8"))
+                    self.assertFalse(err_body["ok"])
+                    self.assertEqual(err_body["code"], "hooks_store_corrupt")
+                    self.assertEqual(bad_hooks_path.read_bytes(), bad_hooks_bytes, "Corrupt live-hooks.json MUST NOT be overwritten!")
+
+                    # 2) Repair file to valid v2 JSON -> next POST returns HTTP 200 and merges repaired + new events!
+                    now_ep = time.time()
+                    repaired = {
+                        "version": ls_mod.HOOK_STORE_VERSION, "updated_at": ts,
+                        "sessions": {"s-repaired": {"harness": "codex", "session_id": "s-repaired", "status": "idle", "received_epoch": now_ep}},
+                        "recent_events": [{"harness": "codex", "session_id": "s-repaired", "status": "idle", "received_epoch": now_ep}],
+                    }
+                    bad_hooks_path.write_text(json.dumps(repaired), encoding="utf-8")
+                    req_ok = urllib.request.Request(
+                        info_hk["hook_url"],
+                        data=json.dumps({"harness": "claude", "session_id": "s-after", "event_type": "PreToolUse"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "Authorization": f"Bearer {info_hk['token']}"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_ok, timeout=3) as resp_ok:
+                        self.assertEqual(resp_ok.status, 200)
+                        self.assertTrue(json.loads(resp_ok.read().decode("utf-8"))["ok"])
+                    srv_hk.store.flush()
+                    reloaded = ls_mod.HookStateStore(bad_hooks_dir, debounce_sec=0.0).snapshot()
+                    self.assertIn("s-repaired", reloaded["sessions"], "Recovered disk sessions MUST be preserved on merge!")
+                    self.assertIn("s-after", reloaded["sessions"], "Post-recovery hook event MUST persist!")
+                    self.assertIn("s-pending", reloaded["sessions"], "Pending in-memory event MUST survive recovery!")
+
+                    # N1 + N2: Corrupt slots.json returns structured HTTP 500 JSON (not unhandled exception) and dashboard ok=False
+                    bad_slots_p = repo / ".agent-loop" / "slots.json"
+                    bad_slots_p.parent.mkdir(parents=True, exist_ok=True)
+                    bad_slots_p.write_bytes(b'{"capacity": 1, "holders": [{"owner": "bad-\xff"}]}\n')
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_sl:
+                        urllib.request.urlopen(info_hk["dashboard_url"] + "/api/coordinator/slots", timeout=3)
+                    self.assertEqual(ctx_sl.exception.code, 500)
+                    self.assertFalse(json.loads(ctx_sl.exception.read().decode("utf-8"))["ok"])
+                    dash_st = ls_mod.collect_dashboard_state(repo, bad_hooks_dir, srv_hk.store, server=srv_hk)
+                    self.assertFalse(dash_st["slots"]["ok"], "Dashboard MUST report slots ok=False when slots.json is corrupt!")
+                finally:
+                    srv_hk.stop()
 
                 # N7: Assert json.dumps runs OUTSIDE `_sse_lock` and `_format_sse_frame` NEVER iterates `_sse_subscribers`
                 class CountingSet(set):

@@ -137,6 +137,13 @@ def _run_registered_member(
         emit_json({"ok": False, "error": msg, "available": sorted(members.keys())}, stderr=True)
         return 1
 
+    # Pre-dispatch runtime state readability check (covers --force and cooldown=0)
+    try:
+        hr_mod.load_runtime_state()
+    except hr_mod.RegistryError as err:
+        emit_json({"ok": False, "to": target, "error": str(err)}, stderr=True)
+        return err.code
+
     cool = hr_mod.check_member_cooldown(target, force=bool(getattr(args, "force", False)))
     if cool is not None:
         emit_json({"ok": False, "reason": "member_cooldown", **cool}, stderr=True)
@@ -185,9 +192,16 @@ def _run_registered_member(
             timeout_minutes=max(1.0 if is_write else 0.5, float(args.timeout) / 60.0),
         )
     except hr_mod.RegistryError as err:
+        state_warning = ""
         if err.code == 2:
-            hr_mod.note_member_failure(target, str(err))
-        emit_json({"ok": False, "job_id": job_id, "to": target, "error": str(err)}, stderr=True)
+            try:
+                hr_mod.note_member_failure(target, str(err))
+            except hr_mod.RegistryError as st_err:
+                state_warning = str(st_err)
+        err_out: dict[str, Any] = {"ok": False, "job_id": job_id, "to": target, "error": str(err)}
+        if state_warning:
+            err_out["state_warning"] = state_warning
+        emit_json(err_out, stderr=True)
         return err.code
     finally:
         tmp_diff = diff_info.get("temp_file")
@@ -205,7 +219,11 @@ def _run_registered_member(
     }
     if not is_write:
         tamper = wops_mod.detect_workspace_tampering(before_snap or {}, wops_mod.snapshot_workspace(workdir))
-        hr_mod.note_member_success(target)
+        state_warning = ""
+        try:
+            hr_mod.note_member_success(target)
+        except hr_mod.RegistryError as st_err:
+            state_warning = str(st_err)
         helpers["append_event"](
             repo, run_dir, role=target if target in ("agy", "claude", "codex") else "user",
             event="cross_feedback", summary=f"扩展成员 {target} 返回只读评审意见（回复给 {args.from_role}）", body=reply_text,
@@ -213,12 +231,12 @@ def _run_registered_member(
         )
         guard = (not getattr(args, "skip_tamper_check", False) and tamper["tampered"]) or bool(problems)
         out = {"ok": not guard, "from": args.from_role, **base_out, "tamper_check": tamper, "guard_triggered": guard, "dialogue_md": str(run_dir / "DIALOGUE.md")}
+        if state_warning:
+            out["state_warning"] = state_warning
         emit_json(out) if args.json else print(reply_text)
         return 3 if guard else 0
 
     final_status = "BLOCKED_OR_FAILED" if problems else "COMPLETED"
-    if not problems:
-        hr_mod.note_member_success(target)
     jobs_dir = run_dir / "jobs"
     jobs_dir.mkdir(parents=True, exist_ok=True)
     reply_file = jobs_dir / f"{job_id}-reply.md"
@@ -232,7 +250,15 @@ def _run_registered_member(
             "status": final_status, "problems": problems, "completed_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         })
         helpers["save_manifest"](run_dir, manifest)
+    state_warning = ""
+    if not problems:
+        try:
+            hr_mod.note_member_success(target)
+        except hr_mod.RegistryError as st_err:
+            state_warning = str(st_err)
     out = {"ok": not problems, **base_out, "status": final_status, "reply_file": str(reply_file)}
+    if state_warning:
+        out["state_warning"] = state_warning
     emit_json(out) if args.json else print(reply_text)
     return 2 if problems else 0
 

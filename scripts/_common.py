@@ -102,8 +102,16 @@ def parse_nonneg_pid_field(raw: Any) -> tuple[bool, int]:
     return False, 0
 
 
-def read_pid_file_checked(path: Path) -> tuple[str, dict[str, Any]]:
-    """All-or-nothing tri-state validated pid_file reader: ('ABSENT', {}), ('OK', normalized), or ('UNREADABLE', {})."""
+def read_pid_file_checked(
+    path: Path,
+    *,
+    expected_spawn_token: str = "",
+    expected_job_id: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """All-or-nothing tri-state validated pid_file reader: ('ABSENT', {}), ('OK', normalized), or ('UNREADABLE', {}).
+
+    Rejects foreign pid_files when expected_spawn_token or expected_job_id conflicts with a non-empty file value.
+    """
     st, raw = read_json_dict_checked(path, strict_utf8=False)
     if st != "OK":
         return st, {}
@@ -112,9 +120,17 @@ def read_pid_file_checked(path: Path) -> tuple[str, dict[str, Any]]:
     ok_wp, wp = parse_nonneg_pid_field(raw.get("wrapper_pid"))
     ok_strs = all(
         raw.get(k) is None or isinstance(raw.get(k), str)
-        for k in ("wrapper_lstart", "child_lstart", "spawn_token")
+        for k in ("wrapper_lstart", "child_lstart", "spawn_token", "job_id")
     )
     if not (ok_cp and ok_cg and ok_wp and ok_strs):
+        return "UNREADABLE", {}
+    exp_tok = expected_spawn_token.strip()
+    pf_tok = str(raw.get("spawn_token") or "").strip()
+    if exp_tok and pf_tok and pf_tok != exp_tok:
+        return "UNREADABLE", {}
+    exp_jid = expected_job_id.strip()
+    pf_jid = str(raw.get("job_id") or "").strip()
+    if exp_jid and pf_jid and pf_jid != exp_jid:
         return "UNREADABLE", {}
     return "OK", {**raw, "child_pid": cp, "child_pgid": cg, "wrapper_pid": wp}
 

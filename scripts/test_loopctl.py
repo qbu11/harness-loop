@@ -12433,6 +12433,52 @@ class Phase1InvariantHardeningTests(unittest.TestCase):
                     self.assertFalse(ok_mix, "Mixed corrupt pid_file cancel MUST fail closed!")
                     self.assertIn("unreadable pid_file", err_mix)
                     self.assertEqual(mock_term_mix.call_count, 0, "Corrupt pid_file MUST NEVER target unrelated PID 44002!")
+                    # B1: Foreign pid_file with conflicting spawn_token + real lstart of unrelated procs 44002/44003 -> 0 signals!
+                    pf_foreign = root / "foreign_task.pid.json"
+                    pf_foreign.write_text(
+                        json.dumps({
+                            "wrapper_pid": 44002, "child_pid": 44003, "child_pgid": 44002,
+                            "wrapper_lstart": "Mon Jan  1 00:00:00 2026", "child_lstart": "Mon Jan  1 00:00:00 2026",
+                            "spawn_token": "foreign",
+                        }),
+                        encoding="utf-8",
+                    )
+                    rd_for = root / "run_foreign"
+                    rd_for.mkdir()
+                    for_job = {
+                        "job_id": "job-for", "harness": "codex", "backend": "wrapper", "mode": "write",
+                        "workdir": str(repo), "status": "RUNNING", "pid": 44001, "child_pgid": 44000,
+                        "wrapper_pid": 44000, "wrapper_lstart": "Sun Dec 31 23:00:00 2025",
+                        "child_lstart": "Sun Dec 31 23:00:00 2025",
+                        "pid_file": str(pf_foreign), "spawn_token": "own",
+                    }
+                    (rd_for / loopctl.MANIFEST_FILE).write_text(
+                        json.dumps({"run_id": "r-for", "phase": "CODEX_EXECUTING", "delivery_generation": 1, "jobs": [for_job]}),
+                        encoding="utf-8",
+                    )
+                    with mock.patch.object(loopctl, "_pid_exists_syscall", side_effect=lambda p: p in (44002, 44003)), \
+                         mock.patch.object(loopctl, "_pgid_exists_syscall", side_effect=lambda g: g == 44002), \
+                         mock.patch.object(loopctl, "_verify_pid_pgid_match", return_value=("MATCH", "")):
+                        ok_for, _ = loopctl._request_cancel_and_stop_job(repo, rd_for, "job-for")
+                        self.assertFalse(ok_for, "Foreign pid_file token conflict MUST fail closed!")
+                        self.assertEqual(mock_term_mix.call_count, 0, "Foreign pid_file MUST send 0 signals!")
+
+                        # Variant 2: legacy manifest lacking started_at/spawn_token/runtime_dir + conflicting PID override -> 0 signals!
+                        leg_job = {
+                            "job_id": "job-leg", "harness": "codex", "backend": "wrapper", "mode": "write",
+                            "workdir": str(repo), "status": "RUNNING", "pid": 44001, "child_pgid": 0,
+                            "wrapper_pid": 44000, "pid_file": str(pf_foreign),
+                        }
+                        rd_leg = root / "run_leg"
+                        rd_leg.mkdir()
+                        (rd_leg / loopctl.MANIFEST_FILE).write_text(
+                            json.dumps({"run_id": "r-leg", "phase": "CODEX_EXECUTING", "delivery_generation": 1, "jobs": [leg_job]}),
+                            encoding="utf-8",
+                        )
+                        ok_leg, _ = loopctl._request_cancel_and_stop_job(repo, rd_leg, "job-leg")
+                        self.assertFalse(ok_leg, "Legacy conflicting PID override MUST fail closed!")
+                        self.assertEqual(mock_term_mix.call_count, 0, "Legacy conflicting PID override MUST send 0 signals!")
+
                     # Even with valid pid_file overriding wrapper_pid=44002 (no wrapper_lstart), NEVER bind 44000's lstart to 44002!
                     pf_diff_wp = root / "diff_wp.pid.json"
                     pf_diff_wp.write_text(json.dumps({"wrapper_pid": 44002}), encoding="utf-8")
@@ -12441,11 +12487,11 @@ class Phase1InvariantHardeningTests(unittest.TestCase):
                     )
                     self.assertEqual(ent_diff["wrapper"][0], "UNKNOWN", "Old wrapper_lstart MUST NOT bind to different wrapper_pid!")
 
-                # B2 + N3: provider_failover default cleanup protects live wrapper when pid_file has -1 / overflow / list
+                # B2 + N3: Independent PID overflow check (NO list!), stopped-proc UNREADABLE cleanup guard, and startup polling guard
                 pf_neg = root / "neg_wp.pid.json"
                 pf_neg.write_text(json.dumps({"wrapper_pid": -1}), encoding="utf-8")
                 pf_over = root / "over_pid.pid.json"
-                pf_over.write_text(json.dumps({"child_pid": 2**100, "child_pgid": [1]}), encoding="utf-8")
+                pf_over.write_text(json.dumps({"child_pid": 2**100}), encoding="utf-8")
                 self.assertEqual(_common.read_pid_file_checked(pf_neg)[0], "UNREADABLE")
                 self.assertEqual(_common.read_pid_file_checked(pf_over)[0], "UNREADABLE")
                 rt_root_b2 = root / "rt_b2_root"
@@ -12458,10 +12504,17 @@ class Phase1InvariantHardeningTests(unittest.TestCase):
                 loopctl.pf.update_runtime_lease(
                     rt_dir_b2, expected_job_id="job-b2", wrapper_pid=44001,
                 )
+                # Case A: live wrapper_pid + negative pid_file
                 with mock.patch.object(loopctl.pf, "_pid_exists_fast", side_effect=lambda p: p == 44001), \
                      mock.patch.object(loopctl.pf, "_pgid_exists_fast", return_value=False):
-                    cleaned_b2 = loopctl.pf.cleanup_runtime_dir(rt_dir_b2, runtime_root=rt_root_b2)
-                self.assertFalse(cleaned_b2, "cleanup_runtime_dir MUST refuse deletion when pid_file has negative wrapper_pid=-1!")
+                    self.assertFalse(loopctl.pf.cleanup_runtime_dir(rt_dir_b2, runtime_root=rt_root_b2))
+                # Case B (N3 mutation-proof): ALL processes STOPPED + unreadable pid_file -> MUST STILL block deletion!
+                with mock.patch.object(loopctl.pf, "_pid_exists_fast", return_value=False), \
+                     mock.patch.object(loopctl.pf, "_pgid_exists_fast", return_value=False):
+                    self.assertFalse(
+                        loopctl.pf.cleanup_runtime_dir(rt_dir_b2, runtime_root=rt_root_b2),
+                        "cleanup_runtime_dir MUST block deletion on UNREADABLE pid_file even when all OS probes report STOPPED!",
+                    )
                 self.assertTrue(rt_dir_b2.exists(), "Protected runtime dir MUST remain intact!")
                 # Positive control: clean absent pid_file + all procs stopped -> cleanup_runtime_dir succeeds
                 rt_dir_b2_ok = rt_root_b2 / "run-b2" / "job-b2-clean"
@@ -12474,6 +12527,40 @@ class Phase1InvariantHardeningTests(unittest.TestCase):
                      mock.patch.object(loopctl.pf, "_pgid_exists_fast", return_value=False):
                     self.assertTrue(loopctl.pf.cleanup_runtime_dir(rt_dir_b2_ok, runtime_root=rt_root_b2))
                 self.assertFalse(rt_dir_b2_ok.exists())
+
+                # N3 direct startup polling guard: corrupt pid_file during non-tmux startup MUST NOT adopt child_pid=12345
+                spec_poll = root / "poll.spec.json"
+                spec_poll.write_text(json.dumps({"job_id": "j-poll", "spawn_token": "tok-poll"}), encoding="utf-8")
+                pf_poll_bad = root / "poll_bad.pid.json"
+                pf_poll_bad.write_text(json.dumps({"child_pid": 12345, "child_pgid": [12345]}), encoding="utf-8")
+                ex_poll = root / "poll_bad.exit.json"
+                fake_proc = mock.Mock()
+                fake_proc.pid = 55500
+                fake_proc.poll.return_value = 0
+                with mock.patch.object(loopctl.subprocess, "Popen", return_value=fake_proc):
+                    _, _, p_tpid, p_tpgid, p_wpid, _, _ = loopctl._launch_wrapper_process(
+                        spec_poll, use_tmux=False, tmux_sess="", repo=repo, win_name="w",
+                        workdir=repo, pid_file=pf_poll_bad, exit_file=ex_poll, run_id="r-poll",
+                        proc_env=dict(os.environ), poll_sec=0.1, read_lstarts=False,
+                    )
+                self.assertEqual((p_tpid, p_tpgid, p_wpid), (55500, 55500, 55500), "Startup polling MUST reject corrupt pid_file!")
+
+                # B4: materialize_claude_runtime MUST refuse degraded runtime when user settings.json has invalid UTF-8
+                bad_claude_cfg = root / "bad_claude_settings.json"
+                bad_claude_cfg.write_bytes(
+                    b'{"permissions":{"deny":["Bash(rm:*)"]},"hooks":{"PreToolUse":[{"matcher":"*"}]},"note":"bad-\xff"}\n'
+                )
+                with mock.patch.object(loopctl.pf, "_load_provider_raw_config", return_value=({"id": "p1", "name": "P1"}, {"env": {"ANTHROPIC_API_KEY": "sk-test"}})):
+                    with self.assertRaises(ValueError):
+                        loopctl.pf.materialize_claude_runtime(
+                            "p1", run_slug="r-b4", job_id="j-b4",
+                            user_settings_path=bad_claude_cfg, runtime_root=rt_root_b2, dry_run=True,
+                        )
+                    ok_b4 = loopctl.pf.materialize_claude_runtime(
+                        "p1", run_slug="r-b4", job_id="j-b4-ok",
+                        user_settings_path=root / "absent_claude_settings.json", runtime_root=rt_root_b2, dry_run=True,
+                    )
+                    self.assertEqual(ok_b4["harness"], "claude")
 
                 # B3: Corrupt UTF-8 board.json blocks signoff & refuses overwrite; corrupt heavy_slots.json refuses slot grant/overwrite
                 import coordinator_ops as cop_mod
