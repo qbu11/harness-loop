@@ -79,8 +79,8 @@ loopctl.py checkpoint restore --repo . --ref refs/harness-loop/checkpoints/run-1
   loopctl.py scene show
 
   # 长期修改某场景优先成员或某成员专属模型/深度（写 default 恢复默认）
-  loopctl.py scene set review --first codex --for codex --model gpt-6.3-astra --effort xhigh
-  loopctl.py scene set plan --order agy,claude,codex
+  loopctl.py scene set review --first codex --for codex --model gpt-6.3-astra --effort high
+  loopctl.py scene set plan --order agy,kimi,claude,codex
 
   # 新建用户专属场景（写入 ~/.config/harness-loop/scenes/copy-review.md，升级不覆盖）
   loopctl.py scene new copy-review --name 审文案 --access read --say "让 {who} 审一下这页文案" --when "页面文案定稿前" --body "按普通读者视角检查文案是否啰嗦、生硬或有工程师腔"

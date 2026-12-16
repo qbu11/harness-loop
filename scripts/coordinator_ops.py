@@ -820,6 +820,7 @@ def scaffold_batch(
         "3. Request a heavy-work slot (`loopctl.py slot request`) before running full builds, full `cargo test`, or full E2E.\n"
         "4. Log progress lines immediately into your handoff page (`Where I am`, `Next`, `Log`); never paste secrets.\n"
         "5. Items needing human judgment go into Pending Decisions with options + recommendation.\n"
+        "6. Read full target files/callers/tests before editing; fix root causes via a unified invariant across all sibling sites (zero band-aid patching); run the full relevant test suite to 0 failures and report ALL remaining issues/risks in one complete pass.\n"
     )
     _create_new(b_dir / "common.md", common_md)
 

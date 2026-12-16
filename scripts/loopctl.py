@@ -64,7 +64,7 @@ LATEST_MD_FILE = "LATEST.md"
 JOBS_DIR = "jobs"
 
 HARNESSES = ("agy", "claude", "codex")
-ROLES_WITH_USER = ("agy", "claude", "codex", "user")
+ROLES_WITH_USER = ("agy", "claude", "codex", "kimi", "user")
 
 CLAUDE_PROJECTS_ROOT = Path.home() / ".claude" / "projects"
 AGY_BRAIN_ROOT = Path.home() / ".gemini" / "antigravity" / "brain"
@@ -76,7 +76,8 @@ DEFAULT_MAX_ROUNDS = 2
 DEFAULT_MAX_FAILOVERS = 2
 TERMINAL_PHASES = ("DONE", "ESCALATED", "ABORTED")
 BLOCKED_DISPATCH_PHASES = ("DONE", "ESCALATED", "ABORTED", "ABORTING", "ABORT_FAILED")
-CODEX_REASONING_EFFORTS = ("low", "medium", "high", "xhigh")
+REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+CODEX_REASONING_EFFORTS = REASONING_EFFORTS
 RECOVERY_MODES = ("auto", "resume", "checkpoint")
 TERMINAL_JOB_STATUSES = (
     "COMPLETED",
@@ -200,10 +201,14 @@ MODEL_ALIASES: dict[str, dict[str, str]] = {
         "codex auto review": "codex-auto-review",
     },
     "agy": {
+        "gemini 4 neon": "gemini-4-neon",
+        "neon": "gemini-4-neon",
         "gemini 4 neon xhigh": "gemini-4-neon-xhigh",
         "neon xhigh": "gemini-4-neon-xhigh",
         "gemini 4 neon high": "gemini-4-neon-high",
         "neon high": "gemini-4-neon-high",
+        "gemini 4 neon medium": "gemini-4-neon-medium",
+        "neon medium": "gemini-4-neon-medium",
         "gemini 4 carbon high": "gemini-4-carbon-high",
         "carbon high": "gemini-4-carbon-high",
         "orchestrator neon": "gemini-pro-orchestrator-neon",
@@ -211,7 +216,15 @@ MODEL_ALIASES: dict[str, dict[str, str]] = {
         "claude opus 5 5 high": "claude-opus-5-5-high",
         "opus 5 5 high": "claude-opus-5-5-high",
     },
-    "claude": {},
+    "claude": {
+        "deepseek v4 1 flash": "deepseek-v4.1-flash",
+        "deepseek v41 flash": "deepseek-v4.1-flash",
+        "ds v4 1 flash": "deepseek-v4.1-flash",
+    },
+    "kimi": {
+        "k3 1 pro highspeed": "cc-switch-kimi-for-coding/k3.1-pro-highspeed",
+        "k3 1 pro": "cc-switch-kimi-for-coding/k3.1-pro",
+    },
 }
 
 
@@ -305,6 +318,28 @@ def normalize_model(harness: str, raw: str | None) -> str:
     return MODEL_ALIASES.get(harness, {}).get(key, cleaned)
 
 
+def _known_extended_harnesses() -> dict[str, str]:
+    """Return lowercase -> canonical harness id map from agents.json and registered members."""
+    names: dict[str, str] = {}
+    try:
+        for spec in hr_mod.load_agents_catalog():
+            sid = str(spec.get("id") or "").strip()
+            if sid:
+                names[sid.lower()] = sid
+    except Exception:
+        pass
+    if hr_mod.config_path().exists():
+        try:
+            reg = hr_mod.load_registry(auto_scan=False)
+            for k in reg.get("members") or {}:
+                ks = str(k).strip()
+                if ks:
+                    names[ks.lower()] = ks
+        except Exception:
+            pass
+    return names
+
+
 def parse_role_spec(spec: str) -> dict[str, str]:
     """Parse '<harness>[:<model>]' spec into normalized harness + model dict."""
     raw = spec.strip()
@@ -312,9 +347,14 @@ def parse_role_spec(spec: str) -> dict[str, str]:
         harness_raw, model_raw = raw.split(":", 1)
     else:
         harness_raw, model_raw = raw, ""
-    harness = harness_raw.strip().lower()
-    if harness not in HARNESSES:
-        raise ValueError(f"Unsupported harness {harness!r}; choose from {HARNESSES}")
+    low = harness_raw.strip().lower()
+    if low in HARNESSES:
+        harness = low
+    else:
+        ext_map = _known_extended_harnesses()
+        if low not in ext_map:
+            raise ValueError(f"Unsupported harness {low!r}; choose from {HARNESSES} or registered members")
+        harness = ext_map[low]
     return {"harness": harness, "model": normalize_model(harness, model_raw)}
 
 
@@ -642,12 +682,21 @@ def resolve_run_dir(repo: Path, run_id: str | None) -> Path:
 
 
 def default_sessions_dict() -> dict[str, dict[str, Any]]:
-    """Return canonical session slot structure for all three harnesses."""
+    """Return canonical session slot structure for built-in harnesses."""
     return {
         "agy": {"session_id": "", "model": "", "transcript_path": ""},
         "claude": {"session_id": "", "bg_id": "", "name": "", "kind": "", "model": "", "jsonl_path": ""},
         "codex": {"session_id": "", "name": "", "model": "", "rollout_path": "", "last_job_id": ""},
     }
+
+
+def ensure_session_slot(sessions: dict[str, dict[str, Any]], harness: str) -> dict[str, Any]:
+    """Return (creating if absent) the session slot for built-in or extended harness members."""
+    defaults = default_sessions_dict().get(harness) or {"session_id": "", "model": "", "name": ""}
+    slot = sessions.setdefault(harness, dict(defaults))
+    for k, v in defaults.items():
+        slot.setdefault(k, v)
+    return slot
 
 
 _MANIFEST_LOCK_MUTEX = threading.Lock()
@@ -740,10 +789,16 @@ def ensure_manifest_v2(manifest: dict[str, Any]) -> dict[str, Any]:
             roster["tracks"] = {}
 
     sessions = manifest.setdefault("sessions", default_sessions_dict())
-    for h, defaults in default_sessions_dict().items():
-        slot = sessions.setdefault(h, dict(defaults))
-        for k, v in defaults.items():
-            slot.setdefault(k, v)
+    for h in default_sessions_dict():
+        ensure_session_slot(sessions, h)
+    if isinstance(roster, dict):
+        for role_key in ("architect", "executor", "verifier", "advisor"):
+            r_spec = roster.get(role_key)
+            if isinstance(r_spec, dict) and r_spec.get("harness"):
+                ensure_session_slot(sessions, str(r_spec["harness"]))
+        for t_spec in (roster.get("tracks") or {}).values():
+            if isinstance(t_spec, dict) and t_spec.get("harness"):
+                ensure_session_slot(sessions, str(t_spec["harness"]))
 
     if manifest.get("agy_conversation_id") and not sessions["agy"].get("session_id"):
         sessions["agy"]["session_id"] = manifest["agy_conversation_id"]
@@ -814,7 +869,7 @@ def sync_manifest_session(
 ) -> None:
     """Update unified sessions[harness] and sync legacy top-level fields."""
     ensure_manifest_v2(manifest)
-    slot = manifest["sessions"][harness]
+    slot = ensure_session_slot(manifest["sessions"], harness)
     if session_id:
         slot["session_id"] = session_id
     if model:
@@ -1109,6 +1164,20 @@ def apply_ultracode_prefix(prompt_text: str, enabled: bool) -> str:
     return f"ultracode\n\n{prompt_text.lstrip()}"
 
 
+def _registry_member_defaults(harness: str) -> tuple[str, str]:
+    """Read-only lookup of (model, effort) from harness_registry without triggering disk writes."""
+    if not hr_mod.config_path().exists():
+        return "", ""
+    try:
+        reg = hr_mod.load_registry(auto_scan=False)
+    except Exception:
+        return "", ""
+    member = (reg.get("members") or {}).get(harness)
+    if not isinstance(member, dict):
+        return "", ""
+    return str(member.get("model") or "").strip(), str(member.get("effort") or "").strip().lower()
+
+
 def resolve_harness_model(
     manifest: dict[str, Any],
     harness: str,
@@ -1116,25 +1185,51 @@ def resolve_harness_model(
     *,
     role_name: str | None = None,
     track: str | None = None,
+    allow_registry_fallback: bool = True,
 ) -> str:
-    """Resolve model slug: explicit flag > roster.tracks[track] > role > harness fallback."""
+    """Resolve model slug: explicit flag > roster.tracks[track] > role > harness fallback > registry default."""
     if explicit_model is not None and explicit_model != "":
         return normalize_model(harness, explicit_model)
     roster = manifest.get("roster") or {}
     tracks = roster.get("tracks") if isinstance(roster.get("tracks"), dict) else {}
     if track and isinstance(tracks.get(track), dict):
         t_spec = tracks[track]
-        if t_spec.get("harness") == harness:
-            return str(t_spec.get("model") or "")
+        if t_spec.get("harness") == harness and t_spec.get("model"):
+            return normalize_model(harness, str(t_spec["model"]))
     if role_name and isinstance(roster.get(role_name), dict):
         spec = roster[role_name]
         if spec.get("harness") == harness and spec.get("model"):
-            return str(spec["model"])
+            return normalize_model(harness, str(spec["model"]))
     for key in ("advisor", "executor", "verifier", "architect"):
         spec = roster.get(key)
         if isinstance(spec, dict) and spec.get("harness") == harness and spec.get("model"):
-            return str(spec["model"])
+            return normalize_model(harness, str(spec["model"]))
+    if allow_registry_fallback:
+        reg_model, _ = _registry_member_defaults(harness)
+        if reg_model:
+            return normalize_model(harness, reg_model)
     return ""
+
+
+def reconcile_harness_effort(harness: str, model: str, effort: str) -> str:
+    """Reconcile effective effort so CLI argv, manifest, and JSON receipt match what the harness receives."""
+    eff = (effort or "").strip().lower()
+    if harness == "agy":
+        m = re.search(r"-(low|medium|high|xhigh|max)$", (model or "").strip().lower())
+        if m:
+            return m.group(1)
+    if harness == "claude" and eff and eff not in REASONING_EFFORTS:
+        return ""
+    return eff
+
+
+def resolve_harness_effort(harness: str, explicit_effort: str | None = "", *, model: str = "") -> str:
+    """Resolve reasoning/thinking effort: explicit flag > registry member default > '' (reconciled with model)."""
+    cleaned = (explicit_effort or "").strip().lower()
+    if cleaned:
+        return reconcile_harness_effort(harness, model, cleaned)
+    _, reg_effort = _registry_member_defaults(harness)
+    return reconcile_harness_effort(harness, model, reg_effort)
 
 
 @contextmanager
@@ -6198,24 +6293,27 @@ def build_consult_argv(
     binary = harness_bin(to_harness) or to_harness
     if to_harness == "agy":
         # Read-only consult strictly uses --mode plan --sandbox and NEVER passes --dangerously-skip-permissions
-        argv = [binary, "-p", "--mode", "plan", "--sandbox", "--output-format", "stream-json"]
+        argv = [binary, "--mode", "plan", "--sandbox", "--output-format", "stream-json"]
         if timeout and timeout > 0:
             argv.extend(["--print-timeout", f"{int(timeout)}s"])
         if model:
             argv.extend(["--model", model])
-        if reasoning_effort:
+        if reasoning_effort and not re.search(r"-(low|medium|high|xhigh|max)$", model):
             argv.extend(["--effort", reasoning_effort])
         if session_id:
             argv.extend(["--conversation", session_id])
         if prompt_text.startswith("-"):
-            argv.append("--")
-        argv.append(prompt_text)
+            argv.append(f"-p={prompt_text}")
+        else:
+            argv.extend(["-p", prompt_text])
         return argv
 
     if to_harness == "claude":
         argv = [binary, "-p", "--permission-mode", "plan", "--output-format", "stream-json", "--verbose"]
         if model:
             argv.extend(["--model", model])
+        if reasoning_effort and reasoning_effort in REASONING_EFFORTS:
+            argv.extend(["--effort", reasoning_effort])
         if claude_settings_file:
             argv.extend(["--setting-sources", "project,local", "--settings", claude_settings_file])
         if session_id:
@@ -6274,6 +6372,8 @@ def build_delegate_argv(
                 argv.extend(["-n", session_name])
         if model:
             argv.extend(["--model", model])
+        if reasoning_effort and reasoning_effort in REASONING_EFFORTS:
+            argv.extend(["--effort", reasoning_effort])
         if claude_settings_file:
             argv.extend(["--setting-sources", "project,local", "--settings", claude_settings_file])
         if prompt_text.startswith("-"):
@@ -6295,18 +6395,19 @@ def build_delegate_argv(
         )
 
     # agy non-interactive write execution requires --dangerously-skip-permissions to avoid tool approval hangs
-    argv = [binary, "-p", "--mode", "accept-edits", "--dangerously-skip-permissions", "--output-format", "stream-json"]
+    argv = [binary, "--mode", "accept-edits", "--dangerously-skip-permissions", "--output-format", "stream-json"]
     if timeout and timeout > 0:
         argv.extend(["--print-timeout", f"{int(timeout)}s"])
     if model:
         argv.extend(["--model", model])
-    if reasoning_effort:
+    if reasoning_effort and not re.search(r"-(low|medium|high|xhigh|max)$", model):
         argv.extend(["--effort", reasoning_effort])
     if session_id:
         argv.extend(["--conversation", session_id])
     if prompt_text.startswith("-"):
-        argv.append("--")
-    argv.append(prompt_text)
+        argv.append(f"-p={prompt_text}")
+    else:
+        argv.extend(["-p", prompt_text])
     return argv
 
 
@@ -6454,14 +6555,14 @@ def cmd_init(args: argparse.Namespace) -> int:
         sessions["agy"]["transcript_path"] = agy_log
     for k_role in ("architect", "executor", "verifier", "advisor"):
         r_spec = roster.get(k_role)
-        if isinstance(r_spec, dict) and r_spec.get("model"):
-            h = r_spec["harness"]
-            if not sessions[h].get("model"):
-                sessions[h]["model"] = r_spec["model"]
+        if isinstance(r_spec, dict) and r_spec.get("harness"):
+            slot = ensure_session_slot(sessions, str(r_spec["harness"]))
+            if r_spec.get("model") and not slot.get("model"):
+                slot["model"] = r_spec["model"]
     for t_spec in tracks.values():
-        h = t_spec["harness"]
-        if t_spec.get("model") and not sessions[h].get("model"):
-            sessions[h]["model"] = t_spec["model"]
+        slot = ensure_session_slot(sessions, str(t_spec["harness"]))
+        if t_spec.get("model") and not slot.get("model"):
+            slot["model"] = t_spec["model"]
 
     tmux_sess = sanitize_tmux_name(args.tmux_session, max_len=36) if getattr(args, "tmux_session", "") else f"{TMUX_SESSION_PREFIX}{sanitize_tmux_name(args.slug or repo.name, max_len=28)}"
 
@@ -6527,14 +6628,16 @@ def cmd_set_roster(args: argparse.Namespace) -> int:
             if val:
                 spec = parse_role_spec(val)
                 manifest["roster"][role_key] = spec
+                slot = ensure_session_slot(manifest["sessions"], spec["harness"])
                 if spec["model"]:
-                    manifest["sessions"][spec["harness"]]["model"] = spec["model"]
+                    slot["model"] = spec["model"]
                 changes[role_key] = spec
         for raw_t in getattr(args, "track", None) or []:
             t_name, t_spec = parse_track_spec(raw_t)
             manifest["roster"].setdefault("tracks", {})[t_name] = t_spec
+            slot = ensure_session_slot(manifest["sessions"], t_spec["harness"])
             if t_spec["model"]:
-                manifest["sessions"][t_spec["harness"]]["model"] = t_spec["model"]
+                slot["model"] = t_spec["model"]
             changes[f"track:{t_name}"] = t_spec
         if not changes:
             print(json.dumps({"ok": False, "error": "no roster role or track flags provided"}, ensure_ascii=False), file=sys.stderr)
@@ -10360,10 +10463,15 @@ def cmd_consult(args: argparse.Namespace) -> int:
         raise FileNotFoundError(f"Workdir not found: {workdir}")
     branch = resolve_worktree_branch(workdir)
 
-    prompt_text = read_prompt_or_body(args.prompt, args.prompt_file)
-    if not prompt_text.strip():
+    raw_user_prompt = read_prompt_or_body(args.prompt, args.prompt_file)
+    if not raw_user_prompt.strip():
         print(json.dumps({"ok": False, "error": "empty prompt"}, ensure_ascii=False), file=sys.stderr)
         return 1
+    prompt_text = (
+        raw_user_prompt
+        if getattr(args, "raw_prompt", False)
+        else sh_mod.apply_dispatch_discipline(raw_user_prompt, "consult", exec_allowed=True)
+    )
 
     cap_info = _evaluate_consult_round_cap(
         manifest,
@@ -10397,6 +10505,9 @@ def cmd_consult(args: argparse.Namespace) -> int:
         )
         return 2
 
+    model = resolve_harness_model(manifest, args.to, args.model)
+    reasoning_effort = resolve_harness_effort(args.to, getattr(args, "reasoning_effort", "") or "", model=model)
+
     if args.to not in HARNESSES:
         return v2_cli.consult_registered_member(
             args,
@@ -10405,6 +10516,9 @@ def cmd_consult(args: argparse.Namespace) -> int:
             workdir,
             prompt_text,
             helpers={"append_event": append_event},
+            resolved_model=model,
+            resolved_effort=reasoning_effort,
+            task_preview=raw_user_prompt[:300],
         )
 
     if getattr(args, "attach_diff", False) and not args.dry_run:
@@ -10415,9 +10529,6 @@ def cmd_consult(args: argparse.Namespace) -> int:
     consult_before_snap: dict[str, Any] | None = (
         None if (args.dry_run or getattr(args, "skip_tamper_check", False)) else wops_mod.snapshot_workspace(workdir)
     )
-
-    model = resolve_harness_model(manifest, args.to, args.model)
-    reasoning_effort = (getattr(args, "reasoning_effort", "") or "").strip().lower()
     # Consult defaults to a fresh read-only session unless --session-id is explicitly requested
     sid = (args.session_id or "").strip()
     ts_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -10474,7 +10585,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
             else None
         )
         cli_model = model if (args.model or not provider_summary) else ""
-        display_model = model or (provider_summary.get("model") if provider_summary else "") or ""
+        display_model = cli_model or (provider_summary.get("model") if provider_summary else "") or ""
 
         argv = build_consult_argv(
             args.to,
@@ -11089,16 +11200,23 @@ def cmd_delegate(args: argparse.Namespace) -> int:
         raise FileNotFoundError(f"Workdir not found: {workdir}")
     branch = resolve_worktree_branch(workdir)
 
-    prompt_text = read_prompt_or_body(args.prompt, args.prompt_file)
-    if not prompt_text.strip():
+    raw_user_prompt = read_prompt_or_body(args.prompt, args.prompt_file)
+    if not raw_user_prompt.strip():
         print(json.dumps({"ok": False, "error": "empty prompt"}, ensure_ascii=False), file=sys.stderr)
         return 1
 
+    prompt_text = raw_user_prompt
     if getattr(args, "with_learnings", False):
         _lhits = wb_mod.search_learnings(repo, prompt_text)
         _lblock = wb_mod.format_learnings_injection(_lhits)
         if _lblock:
             prompt_text = _lblock + "\n\n" + prompt_text
+
+    if not getattr(args, "raw_prompt", False):
+        prompt_text = sh_mod.apply_dispatch_discipline(prompt_text, "delegate", exec_allowed=True)
+
+    model = resolve_harness_model(manifest, to_harness, args.model, role_name=args.role_name, track=track or None)
+    reasoning_effort = resolve_harness_effort(to_harness, getattr(args, "reasoning_effort", "") or "", model=model)
 
     if to_harness not in HARNESSES:
         return v2_cli.delegate_registered_member(
@@ -11114,10 +11232,10 @@ def cmd_delegate(args: argparse.Namespace) -> int:
                 "load_manifest": load_manifest,
                 "save_manifest": save_manifest,
             },
+            resolved_model=model,
+            resolved_effort=reasoning_effort,
+            task_preview=raw_user_prompt[:300],
         )
-
-    model = resolve_harness_model(manifest, to_harness, args.model, role_name=args.role_name, track=track or None)
-    reasoning_effort = (getattr(args, "reasoning_effort", "") or "").strip().lower()
     # Explicit session isolation: never bleed sessions across parallel worktrees or from consult slots.
     sid = (args.session_id or "").strip()
     if not sid and is_rework:
@@ -11200,7 +11318,7 @@ def cmd_delegate(args: argparse.Namespace) -> int:
         pid_file=str(pid_file) if del_backend == "wrapper" else "",
     )
     cli_model = model if (args.model or not provider_summary) else ""
-    display_model = model or (provider_summary.get("model") if provider_summary else "") or ""
+    display_model = cli_model or (provider_summary.get("model") if provider_summary else "") or ""
 
     raw_reply_file: Path | None = None
     fallback_providers: list[dict[str, Any]] = []
@@ -18407,9 +18525,10 @@ AGENTS_SNIPPET_END = "<!-- harness-loop:roles:end -->"
 AGENTS_SNIPPET = f"""{AGENTS_SNIPPET_START}
 ## 多 Harness 协作角色（默认口径，均调用 `{SKILL_NAME}`）
 
-- **Antigravity（`agy`）**：默认任 **Architect + Post-Verifier + 体验官**——负责项目审查、撰写 PRD/Tech-Spec/Test-Plan/Handoff 规格包，用 `loopctl.py delegate`（默认跑进 `tmux` 总览看板与分窗）派活并挂 `loopctl.py watch` 后台守候等待退出通知（严禁设定时器或轮询），完工后独立四维终审、实机体验并向用户结项。
-- **Claude Code（`claude`，沿用当前全局默认模型，不传 `--model`）**：默认任 **Executor**（复杂需求默认首行 `ultracode`）——严格按规格包 CUI-First 分阶段施工与提交，遇口径疑问可 `loopctl.py consult` 取经，收口前自跑 `audit_commits.py` 并回写 `.agent-loop/LATEST.md`。
-- **Codex（`codex`，默认 `GPT-6.3-Astra` `xhigh`）**：按用户指定任 **Executor / 审校顾问**——承担独立模块实现或合并前两级对抗性代码审校（默认 `--reasoning-effort xhigh`，轻量脚本可降为 `high`，按根因收口至阻断清零），保持原生会话可追溯（`codex resume`），进度与交付同步至 `.agent-loop/LATEST.md`。
+- **Antigravity（`agy`，本机默认 `gemini-4-neon` `xhigh`）**：默认任 **Architect + Post-Verifier + 体验官**——负责项目审查、撰写 PRD/Tech-Spec/Test-Plan/Handoff 规格包，用 `loopctl.py delegate`（默认跑进 `tmux` 总览看板与分窗）派活并挂 `loopctl.py watch` 后台守候等待退出通知（严禁设定时器或轮询），完工后独立四维终审、实机体验并向用户结项。
+- **Claude Code（`claude`，未指定时沿用全局默认、不传 `--model`；本机默认 `deepseek-v4.1-flash` `max`）**：默认任 **Executor**（复杂需求默认首行 `ultracode`）——完整通读相关代码与调用链，严格按规格包 CUI-First 分阶段施工、跑完完整测试并拒绝点修，遇口径疑问可 `loopctl.py consult` 取经，收口前自跑 `audit_commits.py` 并回写 `.agent-loop/LATEST.md`。
+- **Codex（`codex`，本机默认 `gpt-6.3-astra` `high`）**：按用户指定任 **Executor / 审校顾问**——承担独立模块实现或合并前两级对抗性代码审校（完整读码并实跑验证，一次性把范围内全部问题列清，严禁留待下次 loop；按根因收口至阻断清零，遵循统一不变量+同模块扫全，拒绝点修），保持原生会话可追溯（`codex resume`），进度与交付同步至 `.agent-loop/LATEST.md`。
+- **Kimi Code（`kimi`，本机默认 `k3.1-pro-highspeed` via ACP）**：作为高速并发实现与独立二审端，遵守同等全量通读、完整跑测、一次性暴露全部问题与防点修协议。
 {AGENTS_SNIPPET_END}
 """
 
@@ -18428,8 +18547,12 @@ KNOWN_STOCK_ROLE_BULLETS: dict[str, str] = {
     "- **Codex（`codex`，如 `GPT-6.2-Sol`）**：按用户指定任 **Executor / 审校顾问**——承担独立模块实现或合并前两级对抗性代码审校（可用 `--reasoning-effort high|xhigh` 分级、默认最多 2 轮），保持原生会话可追溯（`codex resume`），进度与交付同步至 `.agent-loop/LATEST.md`。": "codex",
     "- **Codex（`codex`，如 `GPT-6.2-Sol`）**：按用户指定任 **Executor / 审校顾问**——承担独立模块实现或合并前两级对抗性代码审校（可用 `--reasoning-effort high|xhigh` 分级，按根因收口至阻断清零），保持原生会话可追溯（`codex resume`），进度与交付同步至 `.agent-loop/LATEST.md`。": "codex",
     "- **Codex（`codex`，默认 `GPT-6.2-Astra` `xhigh`）**：按用户指定任 **Executor / 审校顾问**——承担独立模块实现或合并前两级对抗性代码审校（默认 `--reasoning-effort xhigh`，轻量脚本可降为 `high`，按根因收口至阻断清零），保持原生会话可追溯（`codex resume`），进度与交付同步至 `.agent-loop/LATEST.md`。": "codex",
-    # Current AGENTS_SNIPPET verbatim lines (if markers were manually removed)
     "- **Codex（`codex`，默认 `GPT-6.3-Astra` `xhigh`）**：按用户指定任 **Executor / 审校顾问**——承担独立模块实现或合并前两级对抗性代码审校（默认 `--reasoning-effort xhigh`，轻量脚本可降为 `high`，按根因收口至阻断清零），保持原生会话可追溯（`codex resume`），进度与交付同步至 `.agent-loop/LATEST.md`。": "codex",
+    # Current AGENTS_SNIPPET verbatim lines (if markers were manually removed)
+    "- **Antigravity（`agy`，本机默认 `gemini-4-neon` `xhigh`）**：默认任 **Architect + Post-Verifier + 体验官**——负责项目审查、撰写 PRD/Tech-Spec/Test-Plan/Handoff 规格包，用 `loopctl.py delegate`（默认跑进 `tmux` 总览看板与分窗）派活并挂 `loopctl.py watch` 后台守候等待退出通知（严禁设定时器或轮询），完工后独立四维终审、实机体验并向用户结项。": "agy",
+    "- **Claude Code（`claude`，未指定时沿用全局默认、不传 `--model`；本机默认 `deepseek-v4.1-flash` `max`）**：默认任 **Executor**（复杂需求默认首行 `ultracode`）——完整通读相关代码与调用链，严格按规格包 CUI-First 分阶段施工、跑完完整测试并拒绝点修，遇口径疑问可 `loopctl.py consult` 取经，收口前自跑 `audit_commits.py` 并回写 `.agent-loop/LATEST.md`。": "claude",
+    "- **Codex（`codex`，本机默认 `gpt-6.3-astra` `high`）**：按用户指定任 **Executor / 审校顾问**——承担独立模块实现或合并前两级对抗性代码审校（完整读码并实跑验证，一次性把范围内全部问题列清，严禁留待下次 loop；按根因收口至阻断清零，遵循统一不变量+同模块扫全，拒绝点修），保持原生会话可追溯（`codex resume`），进度与交付同步至 `.agent-loop/LATEST.md`。": "codex",
+    "- **Kimi Code（`kimi`，本机默认 `k3.1-pro-highspeed` via ACP）**：作为高速并发实现与独立二审端，遵守同等全量通读、完整跑测、一次性暴露全部问题与防点修协议。": "kimi",
 }
 
 
@@ -19358,16 +19481,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_cons.add_argument("--model", default=None)
     p_cons.add_argument(
         "--reasoning-effort",
-        choices=CODEX_REASONING_EFFORTS,
+        "--effort",
+        dest="reasoning_effort",
+        choices=REASONING_EFFORTS,
         default="",
-        help="Codex reasoning effort override (-c model_reasoning_effort=<level>)",
+        help="Reasoning/thinking effort override (low|medium|high|xhigh|max; falls back to registry member default)",
     )
     p_cons.add_argument("--session-id", default="")
     p_cons.add_argument("--label", default="")
     p_cons.add_argument("--prompt", default="")
     p_cons.add_argument("--prompt-file", default="")
+    p_cons.add_argument("--raw-prompt", action="store_true", help="Disable automatic full-review/anti-bandaid protocol preamble")
     p_cons.add_argument("--summary", default="")
-    p_cons.add_argument("--timeout", type=int, default=300)
+    p_cons.add_argument("--timeout", type=int, default=900)
     p_cons.add_argument("--attach-diff", action="store_true", help="Auto-attach complete uncommitted diff (incl. untracked files)")
     p_cons.add_argument("--skip-tamper-check", action="store_true", help="Disable post-consult read-only directory snapshot verification")
     p_cons.add_argument(
@@ -19406,14 +19532,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_del.add_argument("--model", default=None)
     p_del.add_argument(
         "--reasoning-effort",
-        choices=CODEX_REASONING_EFFORTS,
+        "--effort",
+        dest="reasoning_effort",
+        choices=REASONING_EFFORTS,
         default="",
-        help="Codex reasoning effort override (-c model_reasoning_effort=<level>)",
+        help="Reasoning/thinking effort override (low|medium|high|xhigh|max; falls back to registry member default)",
     )
     p_del.add_argument("--session-id", default="")
     p_del.add_argument("--name", default="")
     p_del.add_argument("--prompt", default="")
     p_del.add_argument("--prompt-file", default="")
+    p_del.add_argument("--raw-prompt", action="store_true", help="Disable automatic full-test/anti-bandaid protocol preamble")
     p_del.add_argument("--summary", default="")
     _add_ultracode_args(p_del)
     _add_tmux_args(p_del)
@@ -19421,7 +19550,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode_grp.add_argument("--background", dest="sync", action="store_false", default=False)
     mode_grp.add_argument("--sync", dest="sync", action="store_true")
     p_del.add_argument("--sandbox", choices=("workspace-write", "danger-full-access"), default="workspace-write")
-    p_del.add_argument("--timeout", type=int, default=600)
+    p_del.add_argument("--timeout", type=int, default=1200)
     p_del.add_argument("--rework", action="store_true")
     p_del.add_argument("--force", action="store_true")
     p_del.add_argument("--allow-nested", action="store_true")

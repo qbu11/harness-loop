@@ -170,6 +170,10 @@ def consult_registered_member(
     workdir: Path,
     prompt_text: str,
     helpers: dict[str, Callable[..., Any]],
+    *,
+    resolved_model: str = "",
+    resolved_effort: str = "",
+    task_preview: str = "",
 ) -> int:
     """Run read-only consultation against any extended harness in harness_registry (ACP/ZCode/OpenClaw/custom)."""
     reg = hr_mod.load_registry(auto_scan=True)
@@ -194,6 +198,10 @@ def consult_registered_member(
         print(json.dumps({"ok": False, "reason": "member_cooldown", **cool}, ensure_ascii=False, indent=2), file=sys.stderr)
         return 2
 
+    member_cfg = reg["members"][target]
+    eff_model = resolved_model or str(args.model or "").strip() or str(member_cfg.get("model") or "")
+    eff_effort = resolved_effort or str(getattr(args, "reasoning_effort", "") or "").strip().lower() or str(member_cfg.get("effort") or "")
+
     ts_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
     job_id = f"consult-{target}-{ts_tag}-{secrets.token_hex(2)}"
     if args.dry_run:
@@ -203,9 +211,14 @@ def consult_registered_member(
             "job_id": job_id,
             "from": args.from_role,
             "to": target,
-            "kind": reg["members"][target]["kind"],
+            "kind": member_cfg["kind"],
+            "model": eff_model,
+            "reasoning_effort": eff_effort,
             "workdir": str(workdir),
-            "cmd": reg["members"][target]["cmd"],
+            "cmd": member_cfg["cmd"],
+            "prompt_protocol": "raw" if getattr(args, "raw_prompt", False) else "consult_full_sweep",
+            "task_preview": task_preview or sh_mod.strip_dispatch_discipline(prompt_text)[:300],
+            "prompt_preview": prompt_text[:500],
         }
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
@@ -235,8 +248,8 @@ def consult_registered_member(
             prompt=full_prompt,
             write=False,
             exec_allowed=True,
-            model=str(args.model or ""),
-            effort=str(getattr(args, "reasoning_effort", "") or ""),
+            model=eff_model,
+            effort=eff_effort,
             firm_effort=bool(getattr(args, "reasoning_effort", "")),
             resume=(args.session_id or "").strip() or None,
             timeout_minutes=max(0.5, float(args.timeout) / 60.0),
@@ -303,6 +316,10 @@ def delegate_registered_member(
     to_harness: str,
     prompt_text: str,
     helpers: dict[str, Callable[..., Any]],
+    *,
+    resolved_model: str = "",
+    resolved_effort: str = "",
+    task_preview: str = "",
 ) -> int:
     """Delegate write task to an extended member in harness_registry (ACP/ZCode/OpenClaw/custom)."""
     reg = hr_mod.load_registry(auto_scan=True)
@@ -314,6 +331,10 @@ def delegate_registered_member(
         print(json.dumps({"ok": False, "reason": "member_cooldown", **cool}, ensure_ascii=False, indent=2), file=sys.stderr)
         return 2
 
+    member_cfg = reg["members"][to_harness]
+    eff_model = resolved_model or str(args.model or "").strip() or str(member_cfg.get("model") or "")
+    eff_effort = resolved_effort or str(getattr(args, "reasoning_effort", "") or "").strip().lower() or str(member_cfg.get("effort") or "")
+
     ts_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
     job_id = f"job-{to_harness}-{ts_tag}-{secrets.token_hex(2)}"
     if args.dry_run:
@@ -323,9 +344,14 @@ def delegate_registered_member(
             "job_id": job_id,
             "from": args.from_role,
             "to": to_harness,
-            "kind": reg["members"][to_harness]["kind"],
+            "kind": member_cfg["kind"],
+            "model": eff_model,
+            "reasoning_effort": eff_effort,
             "workdir": str(workdir),
             "wave": getattr(args, "wave", "") or "",
+            "prompt_protocol": "raw" if getattr(args, "raw_prompt", False) else "delegate_anti_bandaid",
+            "task_preview": task_preview or sh_mod.strip_dispatch_discipline(prompt_text)[:300],
+            "prompt_preview": prompt_text[:500],
         }
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
@@ -347,8 +373,8 @@ def delegate_registered_member(
             prompt=prompt_text,
             write=True,
             exec_allowed=True,
-            model=str(args.model or ""),
-            effort=str(getattr(args, "reasoning_effort", "") or ""),
+            model=eff_model,
+            effort=eff_effort,
             firm_effort=bool(getattr(args, "reasoning_effort", "")),
             resume=(args.session_id or "").strip() or None,
             timeout_minutes=max(1.0, float(args.timeout) / 60.0),
@@ -359,7 +385,10 @@ def delegate_registered_member(
         print(json.dumps({"ok": False, "job_id": job_id, "to": to_harness, "error": str(err)}, ensure_ascii=False, indent=2), file=sys.stderr)
         return err.code
 
-    hr_mod.note_member_success(to_harness)
+    problems = list(got.get("problems") or [])
+    final_status = "BLOCKED_OR_FAILED" if problems else "COMPLETED"
+    if not problems:
+        hr_mod.note_member_success(to_harness)
     jobs_dir = run_dir / "jobs"
     jobs_dir.mkdir(parents=True, exist_ok=True)
     reply_file = jobs_dir / f"{job_id}-reply.md"
@@ -379,24 +408,27 @@ def delegate_registered_member(
                 "session_id": got.get("session", ""),
                 "reply_file": str(reply_file),
                 "log_path": got.get("log_path", ""),
-                "status": "COMPLETED",
+                "status": final_status,
+                "problems": problems,
                 "completed_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             }
         )
         helpers["save_manifest"](run_dir, manifest)
 
     out = {
-        "ok": True,
+        "ok": not problems,
         "job_id": job_id,
         "to": to_harness,
         "kind": got.get("kind", ""),
         "workdir": str(workdir),
         "session_id": got.get("session", ""),
+        "status": final_status,
+        "problems": problems,
         "reply_file": str(reply_file),
         "reply": got.get("answer", ""),
     }
     print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else out["reply"])
-    return 0
+    return 2 if problems else 0
 
 
 # ---------- Subcommand Handlers ----------

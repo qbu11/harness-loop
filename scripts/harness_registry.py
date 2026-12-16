@@ -95,7 +95,7 @@ class RegistryError(Exception):
 
 def config_path() -> Path:
     override = (os.environ.get("HARNESS_LOOP_CONFIG") or "").strip()
-    return Path(override).expanduser() if override else DEFAULT_CONFIG_PATH
+    return Path(override).expanduser() if override else (Path.home() / ".config" / "harness-loop" / "registry.json")
 
 
 def state_path() -> Path:
@@ -951,22 +951,27 @@ def call_agy(
     try:
         remaining_sec = max(60, int(deadline - time.time()))
         args = list(member["cmd"]) + [
-            "-p",
-            cli_prompt,
             "--output-format",
             "json",
             "--mode",
             "accept-edits" if write else "plan",
             "--print-timeout",
             f"{remaining_sec}s",
-            "--dangerously-skip-permissions",
         ]
+        if write:
+            args.append("--dangerously-skip-permissions")
+        else:
+            args.append("--sandbox")
         if model:
             args += ["--model", model]
         if effort and not re.search(r"-(low|medium|high|xhigh|max)$", model):
             args += ["--effort", effort]
         if resume:
             args += ["--conversation", resume]
+        if cli_prompt.startswith("-"):
+            args.append(f"-p={cli_prompt}")
+        else:
+            args += ["-p", cli_prompt]
         start = log.tell()
         _, stdout = _run_subprocess(
             args,
@@ -1106,6 +1111,40 @@ def call_openclaw(
     return {"answer": final_ans, "session": "", "problems": [], "warnings": env_warnings}
 
 
+_READONLY_BLOCKED_CMD_RE = re.compile(
+    r"(?:"
+    r"(?:^|[;&|]\s*)(?:/(?:usr/)?bin/)?(?:rm|mv|cp|touch|mkdir|rmdir|chmod|chown|truncate|dd|install|ln)\b"
+    r"|\bgit\s+(?:add|commit|push|reset|checkout|switch|clean|apply|am|rebase|merge|cherry-pick|revert|stash|rm|mv|tag|branch\s+-[dDmMf]|config\s+(?!--(?:get|list)))"
+    r"|\bsed\s+(?:-[A-Za-z]*i|--in-place)\b"
+    r"|\bperl\s+-[A-Za-z]*i\b"
+    r"|\btee\b"
+    r"|(?:^|[^0-9&])>{1,2}\s*(?!/dev/null\b)"
+    r"|(?:^|\s)(?:--update-snapshots|-u|--snapshot-update|--fix|--write)(?=\s|$)"
+    r"|\b(?:pip3?|uv|npm|pnpm|yarn|brew)\s+(?:install|uninstall|add|remove|upgrade|update)\b"
+    r"|\bcargo\s+fmt\b(?!.*--check)"
+    r")",
+    re.I,
+)
+
+
+def _extract_tool_call_cmd_text(tool_call: dict[str, Any]) -> str:
+    parts: list[str] = []
+    title = str(tool_call.get("title") or "").strip()
+    if title:
+        parts.append(title)
+    raw_in = tool_call.get("rawInput")
+    if isinstance(raw_in, str) and raw_in.strip():
+        parts.append(raw_in.strip())
+    elif isinstance(raw_in, dict):
+        for k in ("command", "cmd", "script", "input", "argv", "args"):
+            v = raw_in.get(k)
+            if isinstance(v, str) and v.strip():
+                parts.append(v.strip())
+            elif isinstance(v, list):
+                parts.append(" ".join(str(x) for x in v))
+    return " ".join(parts)
+
+
 def _acp_permission_is_denied(tool_call: dict[str, Any], *, write: bool, exec_allowed: bool) -> Optional[str]:
     """Protocol-level permission guard for ACP read-only / no-exec modes."""
     if write:
@@ -1114,8 +1153,13 @@ def _acp_permission_is_denied(tool_call: dict[str, Any], *, write: bool, exec_al
     title = str(tool_call.get("title") or "").strip().lower()
     if kind in _MUTATING_TOOL_KINDS or any(tok in title for tok in ("write_file", "edit_file", "delete", "apply_patch")):
         return f"read-only mode blocked mutating ACP tool: {kind or title}"
-    if not exec_allowed and (kind in _EXEC_TOOL_KINDS or any(tok in title for tok in ("run_command", "bash", "shell"))):
+    is_exec = kind in _EXEC_TOOL_KINDS or any(tok in title for tok in ("run_command", "bash", "shell"))
+    if is_exec and not exec_allowed:
         return f"no-exec read-only mode blocked command ACP tool: {kind or title}"
+    if is_exec:
+        cmd_text = _extract_tool_call_cmd_text(tool_call)
+        if cmd_text and _READONLY_BLOCKED_CMD_RE.search(cmd_text):
+            return f"read-only mode blocked potentially mutating command: {cmd_text[:160]}"
     return None
 
 
@@ -1221,8 +1265,10 @@ def call_acp(
                 )
                 send({"id": message["id"], "result": {"outcome": outcome}})
             else:
+                # Never grant blanket `allow_always` during read-only runs!
+                allow_kinds = ("allow_once", "allow_always") if write else ("allow_once",)
                 allow_opt = next(
-                    (o for k in ("allow_once", "allow_always") for o in opts if o.get("kind") == k),
+                    (o for k in allow_kinds for o in opts if o.get("kind") == k),
                     None,
                 )
                 write_log_line(f"[acp:allow] {asked.get('kind', '')} {asked.get('title', '')}")

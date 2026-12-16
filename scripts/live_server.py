@@ -1486,6 +1486,8 @@ class LiveServer:
             block = wb.format_learnings_injection(hits)
             if block:
                 full_prompt = block + "\n\n" + prompt
+        if not payload.get("raw_prompt"):
+            full_prompt = sh_mod.apply_dispatch_discipline(full_prompt, "delegate", exec_allowed=True)
 
         ts_tag = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         run_key = f"job-{to_harness}-{ts_tag}-{secrets.token_hex(2)}"
@@ -1548,11 +1550,18 @@ class LiveServer:
                 ans = str(got.get("answer") or "")
                 reply_file.write_text(ans, encoding="utf-8")
                 sid = str(got.get("session") or "")
+                problems = list(got.get("problems") or [])
                 cancelled = cancel_event.is_set()
-                if not cancelled:
+                if not cancelled and not problems:
                     hr_mod.note_member_success(to_harness)
                 with self._live_runs_lock:
-                    final_status = "CANCELLED" if (cancelled or rec.get("status") == "CANCELLED") else "COMPLETED"
+                    if cancelled or rec.get("status") == "CANCELLED":
+                        final_status = "CANCELLED"
+                    elif problems:
+                        final_status = "FAILED"
+                        rec["error"] = "; ".join(problems)
+                    else:
+                        final_status = "COMPLETED"
                     rec["status"] = final_status
                     rec["reply"] = ans
                     rec["session_id"] = sid
@@ -1644,8 +1653,10 @@ class LiveServer:
             "## 1. New Instruction (Authoritative — Never Truncated)",
             instruction.strip() or "Continue and complete the in-progress task cleanly, verify all checks, and summarize your changes.",
             "",
+            sh_mod.build_dispatch_discipline("delegate", exec_allowed=True),
+            "",
             "## 2. Prior Task",
-            str(live_run.get("task") or ""),
+            sh_mod.strip_dispatch_discipline(str(live_run.get("task") or "")),
             "",
             "## 3. Workspace Status",
             "```text\n" + (st_out.strip() if rc_st == 0 and st_out.strip() else "clean") + "\n```",

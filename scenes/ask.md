@@ -7,8 +7,8 @@ when: 排障卡壳、权衡细节或需要第二视角时
 access: read
 exec: true
 effort: medium
-prefer: agy codex claude gemini
+prefer: agy codex claude kimi gemini
 task: 现象与上下文 具体问题
 after: 对照真实代码与日志验证后采用
 ---
-请结合当前目录的代码与下方问题，给出简洁、可验证的判断或排查路径。先说结论，再给具体文件/命令依据，并标明“已查证”或“推测”。
+请完整查阅当前目录相关代码与日志后，结合下方问题一次性给出全部关键判断、潜在隐患与可验证的排查路径。先说结论，再给具体文件/行号/命令依据，并标明“已查证”或“推测”。

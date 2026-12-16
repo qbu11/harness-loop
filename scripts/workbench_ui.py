@@ -602,6 +602,7 @@ WORKBENCH_HTML = r"""<!doctype html>
                   <option value="medium">medium</option>
                   <option value="high">high</option>
                   <option value="xhigh">xhigh</option>
+                  <option value="max">max</option>
                 </select>
               </div>
               <div class="field">

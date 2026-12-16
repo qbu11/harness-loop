@@ -1,6 +1,6 @@
 # harness-loop
 
-> 多 Harness 动态闭环协作与 `tmux` 并行编排 Skill —— 内置 **Antigravity (`agy`) ↔ Claude Code (`claude`) ↔ Codex (`codex`, 默认 `GPT-6.3-Astra` `xhigh`)**，并可平顺扩展更多 CLI/ACP Harness。  
+> 多 Harness 动态闭环协作与 `tmux` 并行编排 Skill —— 内置 **Antigravity (`agy`, `gemini-4-neon` `xhigh`) ↔ Claude Code (`claude`, `deepseek-v4.1-flash` `max`) ↔ Codex (`codex`, `gpt-6.3-astra` `high`) ↔ Kimi Code (`kimi`, `k3.1-pro-highspeed`)**，并可平顺扩展更多 CLI/ACP Harness。
 > 纯 Python 3 标准库实现（零外部依赖）、全会话 `tmux` 实时可视化、零等待 Token 消耗。
 
 ---
@@ -58,7 +58,7 @@ curl -fsSL https://raw.githubusercontent.com/qbu11/harness-loop/main/install.sh 
 6. **确定性退出策略、三态熔断器与机器验收合约（`DONE / ESCALATED / ABORTED`）**
    - 借鉴 Composio Agent Orchestrator、Ralph 与 loop-eng：内置 **6 规则退出决策器**、**三态熔断器（`CLOSED → HALF_OPEN → OPEN`）**、**事件指纹去重（滑动窗）**、**Event Superseding（恢复事件自动清零同类失败计数）** 与 **业务轮次/基础设施重试解耦**（429/网络/failover 计入 `infra_retries`，不消耗业务 `round`；能力边界 0 重试直出 `CAPABILITY_BOUNDARY`）。
    - 支持 `contract arm / verify` 冻结 SHA-256 哈希锁定的验收命令清单，由控制面亲自执行并写出不可伪造的 `verification_results.json` 与 `evidence/*.log`；`record --event signoff` 硬校验当前交付代次（`delivery_generation`）+ 完整 40 位 `HEAD` 的 `verifier_audit PASS` + `ux_walkthrough` + 机器合约全绿 + 洁净工作区与审计通过后才落为 `DONE`。
-   - 支持 Codex `--reasoning-effort <low|medium|high|xhigh>` 审查分级（常规 `high`、高危 `xhigh`）与两级对抗审校标准，只以可复现高危触发路径阻断放行。
+   - 支持全端 `--reasoning-effort` / `--effort <low|medium|high|xhigh|max>` 审查与执行分级，且 `consult` / `delegate` / `cast` / `handoff` 自动注入全量读码、完整跑测、一次性指出全部问题与拒绝点修硬协议。
 7. **CC Switch 上游故障转移与两级会话断点恢复**
    - 直接以只读 SQLite 读取 `~/.cc-switch/cc-switch.db`，支持用户指定备选供应商链（`providers set-fallback`）、运行中嫌慢手动热切（`failover --to-provider ...`）及 `watch --auto-failover` 自动兜底。
    - 使用隔离 `0600` 运行时（不改全局配置、仓库零密钥），并在原生 `--resume` 跨上游报错时自动降级为确定性 `CHECKPOINT-*.md` 断点续传。
@@ -80,9 +80,10 @@ harness-loop setup --dry-run --json
 harness-loop pick --repo .
 harness-loop ui --repo .
 
-# 1. 口语 / 声明式场景调用（自动附带 diff、防篡改与提取目标/深度）
-harness-loop scene match --text "让 GPT 用 xhigh 审一下刚才的改动" --json
-harness-loop cast review --repo . --to codex --effort xhigh --task "核对本次改动" --json
+# 1. 口语 / 声明式场景调用（自动附带 diff、防篡改、全量审校硬协议与提取目标/深度）
+harness-loop scene match --text "让 GPT 用 high 审一下刚才的改动" --json
+harness-loop cast review --repo . --to codex --effort high --task "核对本次改动" --json
+harness-loop cast review --repo . --to kimi --task "独立二审本次改动" --json
 
 # 2. 初始化并绑定赛道模型（未显式指定则继承目标 CLI 全局默认）
 harness-loop init --repo . --slug my-feature --track backend_codex=codex:GPT-6.3-Astra --track frontend=claude --json

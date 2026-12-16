@@ -8,9 +8,10 @@
 
 | 发起方 | 目标端 | 只读评审（`consult`） | 派活写码（`delegate`） | 实时进度（`inspect`） |
 |---|---|---|---|---|
-| 任意端 | **Antigravity (`agy`)** | `agy -p --mode plan --output-format json [--model <m>]` | `agy -p --mode accept-edits --output-format json [--model <m>]` | `inspect --harness agy --agy-id <id>` |
-| 任意端 | **Claude Code (`claude`)** | `claude -p --permission-mode plan --output-format json [--model <m>]` | `claude --bg -n <名>`（自动进 tmux 窗执行 `claude attach`） | `inspect --harness claude --workdir <wt>` |
+| 任意端 | **Antigravity (`agy`)** | `agy --mode plan --sandbox --output-format stream-json [--model <m>] [--effort <lvl>] -p <prompt>` | `agy --mode accept-edits --dangerously-skip-permissions --output-format stream-json [--model <m>] [--effort <lvl>] -p <prompt>` | `inspect --harness agy --agy-id <id>` |
+| 任意端 | **Claude Code (`claude`)** | `claude -p --permission-mode plan --output-format stream-json --verbose [--model <m>] [--effort <lvl>]` | `claude --bg -n <名> [--model <m>] [--effort <lvl>]`（自动进 tmux 窗执行 `claude attach`） | `inspect --harness claude --workdir <wt>` |
 | 任意端 | **Codex (`codex`)** | `codex exec -C <workdir> -s read-only --json -o <reply.md> [-m <m>] [-c model_reasoning_effort="<lvl>"]` | `codex exec -C <workdir> -s workspace-write --json -o <last.md> [-m <m>] [-c model_reasoning_effort="<lvl>"]` | `inspect --harness codex --workdir <wt> [--job-id <id>]` |
+| 任意端 | **Kimi Code (`kimi`)** | `kimi acp`（协议层禁止写操作、允许只读跑测 + 事后防篡改快照） | `kimi acp`（完整读写 + 自动选择 `k3.1-pro-highspeed`） | `loopctl.py view --repo <r>` / `cast` log |
 
 **`loopctl.py` 自动执行的护栏与记账**：
 1. 注入 `HARNESS_LOOP_DEPTH`（兼容旧变量 `AGY_LOOP_DEPTH`），默认限制嵌套 `< 2`；
@@ -68,16 +69,17 @@ python3 -B "$HOME/.agents/skills/harness-loop/scripts/loopctl.py" watch \
 
 | Harness | 常见简称 | 真实 CLI slug | 说明 |
 |---|---|---|---|
-| **Codex** | `GPT-6.3-Astra` / `6.3-astra` | `gpt-6.3-astra` | **默认主力**：高推理深度实现、设计、对抗性代码审校（默认 `xhigh`） |
+| **Codex** | `GPT-6.3-Astra` / `6.3-astra` | `gpt-6.3-astra` | **本机默认主力**：实现、设计与对抗性代码审校（本机默认 `high`，高危复杂审校可升 `xhigh`） |
 | **Codex** | `GPT-6.2-Astra` / `6.2-astra` | `gpt-6.2-astra` | 上代 Astra 型号 |
 | **Codex** | `GPT-6.2-Sol` / `6.2-sol` | `gpt-6.2-sol` | 备选后端实现与代码审校 |
 | **Codex** | `GPT-6-Astra` | `gpt-6-astra` | 上代 Astra 型号 |
 | **Codex** | `Codex Auto Review` | `codex-auto-review` | 独立只读审校 |
-| **Antigravity** | `Gemini 4 Neon XHigh` / `Claude Opus 5.5 High` | `gemini-4-neon-xhigh` / `claude-opus-5-5-high` | 架构、文档包、终审 |
-| **Claude Code** | `fable` / `opus` / `sonnet` | **默认不传 `--model`** | 自动沿用用户当前切换的全局/供应商默认模型；仅在用户明确指定时传 `--model` |
+| **Antigravity** | `Gemini 4 Neon` / `Gemini 4 Neon XHigh` | `gemini-4-neon`（`--effort xhigh`）/ `gemini-4-neon-xhigh` | **本机默认 `gemini-4-neon` `xhigh`**，架构、文档包、终审 |
+| **Claude Code** | `deepseek-v4.1-flash` / `fable` / `opus` | `deepseek-v4.1-flash`（`--effort max`） | **本机默认 `deepseek-v4.1-flash` `max`**；未配置注册表默认值时不传 `--model` 沿用全局设置 |
+| **Kimi Code** | `k3.1-pro-highspeed` / `k3.1-pro` | `cc-switch-kimi-for-coding/k3.1-pro-highspeed` | **本机默认 `k3.1-pro-highspeed` via ACP**，高速并行实现与独立二审 |
 
 > 显式指定的模型若在目标客户端不可用，CLI 返回非零时 `loopctl.py` 立即报错并拒绝绑定会话，不静默替换模型。  
-> Codex `consult`/`delegate` 另支持 `--reasoning-effort <low|medium|high|xhigh>`（映射为 `-c model_reasoning_effort="<level>"`），全局默认 `xhigh`，轻量工具脚本审查可按需传 `high`。
+> `consult`/`delegate` 支持全端 `--reasoning-effort` / `--effort <low|medium|high|xhigh|max>`，未显式传入时自动读取 `~/.config/harness-loop/registry.json` 中成员默认配置。
 
 ### 派活粒度与独立盲审协作原则
 1. **派活粒度门槛**：几十行以内的小改、修审查指出的局部问题、或需要与页面频繁来回对接口的微调，由主控端直接完成；只将接口边界已定死、与页面解耦的独立成块模块（后端服务、算法、数据处理、性能优化、复杂多步浏览器操作）派给子执行端，避免跨端写提示词与验收的成本高过改动本身。
