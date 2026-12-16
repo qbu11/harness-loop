@@ -708,7 +708,7 @@ def collect_dashboard_state(
     }
 
 
-DASHBOARD_HTML = ui_mod.WORKBENCH_HTML
+# ---------- Interactive Web Workbench SPA (loaded lazily from workbench_ui) ----------
 
 
 # ---------- LiveServer ----------
@@ -786,12 +786,12 @@ class LiveServer:
 
         if self.has_active_run:
             m_path = self.run_dir / "manifest.json"
-            m_status, m = read_json_dict_checked(m_path)
+            m_status, m = read_json_dict_checked(m_path, strict_utf8=True)
             if m_status == "OK":
                 m["notify_config"] = cfg
                 try:
                     write_json_atomic(m_path, m)
-                except OSError:
+                except (OSError, ValueError):
                     pass
         else:
             write_json_atomic(self.repo / ".agent-loop" / "live" / LIVE_NOTIFY_FILE, cfg)
@@ -895,7 +895,7 @@ class LiveServer:
             if live_meta != old_meta:
                 self._unlink_owned_metadata(live_meta)
             m_path = self.run_dir / "manifest.json"
-            m_status, m = read_json_dict_checked(m_path)
+            m_status, m = read_json_dict_checked(m_path, strict_utf8=True)
             if m_status == "OK":
                 if isinstance(m.get("notify_config"), dict):
                     with self._notify_lock:
@@ -906,7 +906,7 @@ class LiveServer:
                         m["notify_config"] = cfg
                         try:
                             write_json_atomic(m_path, m)
-                        except OSError:
+                        except (OSError, ValueError):
                             pass
             if self.metadata_file is not None or self._thread is not None:
                 self.write_runtime_metadata()
@@ -2244,3 +2244,9 @@ class LiveServer:
         live_meta = (self.repo / ".agent-loop" / "live" / LIVE_SERVER_FILE).resolve()
         if live_meta != (self.run_dir / LIVE_SERVER_FILE).resolve():
             self._unlink_owned_metadata(live_meta)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "DASHBOARD_HTML":
+        return ui_mod._load_workbench_html()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

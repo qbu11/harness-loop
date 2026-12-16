@@ -55,13 +55,17 @@ def write_json_atomic(path: Path, data: Any, *, mode: Optional[int] = None, fsyn
     atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=mode, fsync=fsync)
 
 
-def read_json_dict_checked(path: Path) -> tuple[str, dict[str, Any]]:
-    """Tri-state JSON dict reader: ('ABSENT', {}), ('OK', dict), or ('UNREADABLE', {})."""
+def read_json_dict_checked(path: Path, *, strict_utf8: bool = True) -> tuple[str, dict[str, Any]]:
+    """Tri-state JSON dict reader: ('ABSENT', {}), ('OK', dict), or ('UNREADABLE', {}).
+
+    Uses strict UTF-8 decoding by default so read-modify-write paths never silently rewrite corrupt files.
+    Pass `strict_utf8=False` only for read-only identity probes that tolerate bad bytes in non-identity strings.
+    """
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = path.read_text(encoding="utf-8") if strict_utf8 else path.read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
         return "ABSENT", {}
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return "UNREADABLE", {}
     try:
         raw = json.loads(text)
@@ -70,8 +74,8 @@ def read_json_dict_checked(path: Path) -> tuple[str, dict[str, Any]]:
     return ("OK", raw) if isinstance(raw, dict) else ("UNREADABLE", {})
 
 
-def read_json_dict(path: Path) -> dict[str, Any]:
-    status, data = read_json_dict_checked(path)
+def read_json_dict(path: Path, *, strict_utf8: bool = True) -> dict[str, Any]:
+    status, data = read_json_dict_checked(path, strict_utf8=strict_utf8)
     return data if status == "OK" else {}
 
 

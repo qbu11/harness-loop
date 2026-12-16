@@ -145,13 +145,25 @@ class TestLiveServer(unittest.TestCase):
         ts = ls_mod._now_iso()
         self.assertEqual(ts[-6:], local_sample[-6:], f"_now_iso() must preserve local tz offset: {ts} vs {local_sample}")
 
-        # N6: Importing workbench_ui performs zero disk reads until HTML is requested
+        # N6: Importing full CLI chain (`loopctl -> v2_cli -> live_server -> workbench_ui`) performs ZERO HTML disk reads
         probe_script = (
-            "import sys; sys.path.insert(0, 'scripts'); "
-            "import workbench_ui; "
-            "assert workbench_ui._WORKBENCH_HTML_CACHE is None, 'HTML read eagerly at import!'; "
-            "assert len(workbench_ui.WORKBENCH_HTML) > 1000; "
-            "assert workbench_ui._WORKBENCH_HTML_CACHE is not None"
+            "import sys, pathlib\n"
+            "sys.path.insert(0, 'scripts')\n"
+            "orig_rt = pathlib.Path.read_text\n"
+            "reads = []\n"
+            "def spy_rt(self, *a, **kw):\n"
+            "    if self.name == 'workbench.html':\n"
+            "        reads.append(str(self))\n"
+            "        raise FileNotFoundError('simulated missing workbench.html during import')\n"
+            "    return orig_rt(self, *a, **kw)\n"
+            "pathlib.Path.read_text = spy_rt\n"
+            "import loopctl, v2_cli, live_server, workbench_ui\n"
+            "assert reads == [], f'HTML read eagerly during import: {reads}'\n"
+            "assert workbench_ui._WORKBENCH_HTML_CACHE is None\n"
+            "pathlib.Path.read_text = orig_rt\n"
+            "assert len(live_server.DASHBOARD_HTML) > 1000\n"
+            "assert live_server.DASHBOARD_HTML == workbench_ui.WORKBENCH_HTML\n"
+            "assert workbench_ui._WORKBENCH_HTML_CACHE is not None\n"
         )
         p = subprocess.run(
             [sys.executable, "-B", "-c", probe_script],
@@ -160,7 +172,7 @@ class TestLiveServer(unittest.TestCase):
         )
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
 
-        # N3 + N7: update_notify_config persists into empty `{}` manifest & catches OSError; _format_sse_frame avoids subscriber copy
+        # N3 + N3-R + N7: manifest strict UTF-8 / surrogate safety & SSE lock/subscriber invariants
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             run_dir = repo / ".agent-loop" / "runs" / "r-empty"
@@ -178,11 +190,76 @@ class TestLiveServer(unittest.TestCase):
                     cfg = srv.update_notify_config({"enable_macos": False})
                     self.assertFalse(cfg["enable_macos"])
 
-                # N7: _format_sse_frame serializes outside _sse_lock without touching _sse_subscribers
+                # N3-R: Corrupt UTF-8 manifest (`jo\xffs`) MUST NEVER be lossily rewritten by update_notify_config or adopt_active_run
+                bad_run = repo / ".agent-loop" / "runs" / "r-corrupt"
+                bad_run.mkdir(parents=True)
+                bad_m_path = bad_run / "manifest.json"
+                corrupt_bytes = b'{"jo\xffs": [{"job_id": "j-live", "status": "RUNNING"}], "phase": "CODEX_EXECUTING"}\n'
+                bad_m_path.write_bytes(corrupt_bytes)
+                srv_bad = ls_mod.LiveServer(repo, bad_run, port=0)
+                try:
+                    srv_bad.update_notify_config({"webhook_url": "https://example.invalid/bad", "enable_macos": True})
+                    self.assertEqual(bad_m_path.read_bytes(), corrupt_bytes, "Corrupt UTF-8 manifest MUST remain untouched!")
+                finally:
+                    srv_bad.stop()
+
+                srv_adopt = ls_mod.LiveServer(repo, None, port=0)
+                try:
+                    srv_adopt.update_notify_config({"webhook_url": "https://example.invalid/adopt", "enable_macos": True})
+                    self.assertTrue(srv_adopt.adopt_active_run(bad_run))
+                    self.assertEqual(bad_m_path.read_bytes(), corrupt_bytes, "adopt_active_run MUST NOT rewrite corrupt UTF-8 manifest!")
+                finally:
+                    srv_adopt.stop()
+
+                # N3-R surrogate: lone surrogate `\ud800` in manifest MUST NOT raise UnicodeEncodeError on write-back
+                surr_run = repo / ".agent-loop" / "runs" / "r-surrogate"
+                surr_run.mkdir(parents=True)
+                surr_m_path = surr_run / "manifest.json"
+                surr_raw = '{"note": "\\ud800", "jobs": []}\n'
+                surr_m_path.write_text(surr_raw, encoding="utf-8")
+                srv_surr = ls_mod.LiveServer(repo, surr_run, port=0)
+                try:
+                    cfg_s = srv_surr.update_notify_config({"enable_macos": True})
+                    self.assertTrue(cfg_s["enable_macos"])
+                    self.assertEqual(surr_m_path.read_text(encoding="utf-8"), surr_raw)
+                finally:
+                    srv_surr.stop()
+                srv_adopt2 = ls_mod.LiveServer(repo, None, port=0)
+                try:
+                    srv_adopt2.update_notify_config({"enable_macos": True})
+                    self.assertTrue(srv_adopt2.adopt_active_run(surr_run))
+                    self.assertEqual(surr_m_path.read_text(encoding="utf-8"), surr_raw)
+                finally:
+                    srv_adopt2.stop()
+
+                # N7: Assert json.dumps runs OUTSIDE `_sse_lock` and `_format_sse_frame` NEVER iterates `_sse_subscribers`
+                class CountingSet(set):
+                    def __init__(self) -> None:
+                        super().__init__()
+                        self.iter_count = 0
+
+                    def __iter__(self):
+                        self.iter_count += 1
+                        return super().__iter__()
+
+                counting_subs = CountingSet()
+                srv._sse_subscribers = counting_subs
+                lock_states: list[bool] = []
+                orig_dumps = ls_mod.json.dumps
+
+                def _spy_dumps(*a, **kw):
+                    lock_states.append(srv._sse_lock.locked())
+                    return orig_dumps(*a, **kw)
+
                 seq_before = srv._sse_seq
-                frame = srv._format_sse_frame("heartbeat", {"ts": ts})
-                self.assertEqual(srv._sse_seq, seq_before + 1)
+                with mock.patch.object(ls_mod.json, "dumps", side_effect=_spy_dumps):
+                    frame = srv._format_sse_frame("heartbeat", {"ts": ts})
+                    _, subs_copy = srv._next_sse_frame("run_event", {"ts": ts})
+                self.assertEqual(srv._sse_seq, seq_before + 2)
                 self.assertIn("event: heartbeat\n", frame)
+                self.assertEqual(lock_states, [False, False], "SSE JSON serialization MUST run outside _sse_lock!")
+                self.assertEqual(counting_subs.iter_count, 1, "_format_sse_frame MUST NOT copy/iterate _sse_subscribers!")
+                self.assertEqual(subs_copy, [])
             finally:
                 srv.stop()
 

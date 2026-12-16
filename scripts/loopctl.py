@@ -2488,7 +2488,27 @@ def _load_pid_file_checked(job: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     pf_str = str(job.get("pid_file") or "").strip()
     if not pf_str:
         return "ABSENT", {}
-    return _common.read_json_dict_checked(Path(pf_str))
+    return _common.read_json_dict_checked(Path(pf_str), strict_utf8=False)
+
+
+def _parse_nonneg_int_field(raw: Any) -> tuple[bool, int]:
+    """Parse an optional non-negative integer PID/PGID field strictly (rejects bool/list/dict/float/invalid str)."""
+    if raw is None or raw == "":
+        return True, 0
+    if isinstance(raw, bool):
+        return False, 0
+    if isinstance(raw, int):
+        return (True, raw) if raw >= 0 else (False, 0)
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return True, 0
+        try:
+            val = int(s)
+            return (True, val) if val >= 0 else (False, 0)
+        except ValueError:
+            return False, 0
+    return False, 0
 
 
 def _read_pid_file_snapshot(job: dict[str, Any]) -> tuple[int, int, int, str, dict[str, Any]]:
@@ -2499,18 +2519,21 @@ def _read_pid_file_snapshot(job: dict[str, Any]) -> tuple[int, int, int, str, di
     pf_str = str(job.get("pid_file") or "").strip()
     pf_state, pdata = _load_pid_file_checked(job)
     if pf_state == "OK":
-        try:
-            cp = int(pdata.get("child_pid") or 0)
-            cg = int(pdata.get("child_pgid") or 0)
-            wp = int(pdata.get("wrapper_pid") or 0)
-            if cp > 0:
-                pid = cp
-            if cg > 0:
-                pgid = cg
-            if wp > 0:
-                wpid = wp
-        except (TypeError, ValueError):
-            pass
+        ok_cp, cp = _parse_nonneg_int_field(pdata.get("child_pid"))
+        ok_cg, cg = _parse_nonneg_int_field(pdata.get("child_pgid"))
+        ok_wp, wp = _parse_nonneg_int_field(pdata.get("wrapper_pid"))
+        if ok_cp and cp > 0:
+            pid = cp
+        if ok_cg and cg > 0:
+            pgid = cg
+        if ok_wp and wp > 0:
+            wpid = wp
+        ok_id_strs = all(
+            pdata.get(k) is None or isinstance(pdata.get(k), str)
+            for k in ("wrapper_lstart", "child_lstart", "spawn_token")
+        )
+        if not (ok_cp and ok_cg and ok_wp and ok_id_strs):
+            pf_state = "UNREADABLE"
     # Invariant (#4): baseline 92f44f0 `--no-tmux` jobs launched with `start_new_session=True` recorded ONLY
     # leader `pid` (no `child_pgid`/`pid_file`). If `pid` is a group leader OR already exited (leaving same-group
     # children alive under PGID `pid`), expose `pgid = pid` so both liveness probes and stop paths cover the group!
@@ -3537,7 +3560,7 @@ def _writer_claim_path(repo: Path, workdir: Path) -> Path:
 
 def _read_claim_file_checked(claim_path: Path) -> tuple[str, dict[str, Any] | None]:
     """Tri-state writer-claim reader: ('ABSENT', None), ('OK', dict), or ('UNREADABLE', None)."""
-    st, data = _common.read_json_dict_checked(claim_path)
+    st, data = _common.read_json_dict_checked(claim_path, strict_utf8=False)
     return (st, data) if st == "OK" else (st, None)
 
 
@@ -3580,7 +3603,7 @@ def _probe_writer_claim_state(
     ef = str(claim.get("exit_file") or "").strip()
     exit_data: dict[str, Any] | None = None
     if ef:
-        ef_state, ex_raw = _common.read_json_dict_checked(Path(ef))
+        ef_state, ex_raw = _common.read_json_dict_checked(Path(ef), strict_utf8=False)
         if ef_state == "UNREADABLE":
             return "UNKNOWN", f"unreadable exit_file {ef}"
         if ef_state == "OK" and "exit_code" in ex_raw:
@@ -3801,17 +3824,25 @@ def _update_workdir_writer_claim(
         return True
 
 
-def _release_workdir_writer_claim(repo: Path, workdir: Path, *, job_id: str, spawn_token: str = "") -> None:
-    """Release workdir writer claim ONLY when readable and positively owned by (job_id, spawn_token)."""
+def _release_workdir_writer_claim(repo: Path, workdir: Path, *, job_id: str, spawn_token: str = "") -> bool:
+    """Release workdir writer claim ONLY when readable and positively owned by (job_id, spawn_token).
+
+    Returns True if the claim is confirmed absent or was positively released; False if unreadable,
+    owned by another job, or unlink failed.
+    """
     scope_dir = workdir.resolve()
     claim_path = _writer_claim_path(repo, scope_dir)
     with _writers_lock(repo, scope_dir):
         ex_state, existing = _read_claim_file_checked(claim_path)
+        if ex_state == "ABSENT":
+            return True
         if ex_state == "OK" and _claim_owned_by(existing, job_id, spawn_token):
             try:
                 claim_path.unlink(missing_ok=True)
+                return True
             except OSError:
-                pass
+                return False
+        return False
 
 
 def find_active_write_conflicts(
@@ -7410,7 +7441,7 @@ def _launch_wrapper_process(
         t_pgid = int(tmux_info.get("child_pgid") or 0)
         w_pid = int(tmux_info.get("tmux_pane_pid") or 0)
         if read_lstarts:
-            pdata = _common.read_json_dict(pid_file)
+            pdata = _common.read_json_dict(pid_file, strict_utf8=False)
             wrapper_lstart = str(pdata.get("wrapper_lstart") or "").strip()
             child_lstart = str(pdata.get("child_lstart") or "").strip()
             if not wrapper_lstart and w_pid > 0:
@@ -7433,13 +7464,10 @@ def _launch_wrapper_process(
     while time.monotonic() < deadline:
         if cancel_check is not None and cancel_check():
             break
-        pdata = _common.read_json_dict(pid_file)
+        pdata = _common.read_json_dict(pid_file, strict_utf8=False)
         if pdata:
-            try:
-                cpid = int(pdata.get("child_pid") or 0)
-                cpgid = int(pdata.get("child_pgid") or 0)
-            except ValueError:
-                cpid = cpgid = 0
+            _, cpid = _parse_nonneg_int_field(pdata.get("child_pid"))
+            _, cpgid = _parse_nonneg_int_field(pdata.get("child_pgid"))
             if read_lstarts:
                 if pdata.get("wrapper_lstart"):
                     wrapper_lstart = str(pdata["wrapper_lstart"]).strip()
@@ -9895,7 +9923,7 @@ def _is_runtime_lease_active_global(
         return False
 
     owner_pid = int(lease.get("owner_pid") or 0)
-    worker_pid, worker_pgid, wrapper_pid = _read_pid_file_meta(
+    worker_pid, worker_pgid, wrapper_pid, lease_pf_state, _ = _read_pid_file_snapshot(
         {
             "pid": lease.get("worker_pid"),
             "child_pgid": lease.get("worker_pgid"),
@@ -9903,6 +9931,8 @@ def _is_runtime_lease_active_global(
             "pid_file": lease.get("pid_file"),
         }
     )
+    if lease_pf_state == "UNREADABLE":
+        return True
     # Invariant: even if state == RELEASED, NEVER delete credentials while worker/wrapper process group is alive!
     if worker_pgid > 1 or worker_pid > 0:
         if _probe_process_group_state(worker_pid, worker_pgid)[0] != "STOPPED":
@@ -13013,8 +13043,9 @@ def _update_job_terminal_state(
 
     if raw_reply_to_clean is not None:
         _publish_redacted_reply_file(raw_reply_to_clean[0], raw_reply_to_clean[1])
+    claim_released = False
     if release_wd is not None:
-        _release_workdir_writer_claim(repo, release_wd, job_id=job_id)
+        claim_released = _release_workdir_writer_claim(repo, release_wd, job_id=job_id)
     if rt_to_clean:
         _cleanup_job_runtime(rt_to_clean, job_id)
         if not Path(rt_to_clean).exists():
@@ -13025,7 +13056,7 @@ def _update_job_terminal_state(
                     j2["runtime_dir"] = ""
                 save_manifest(run_dir, m2)
     return {
-        "finalized": finalized, "claim_released": release_wd is not None,
+        "finalized": finalized, "claim_released": claim_released,
         "worker_liveness": worker_liveness, "effective_reason": effective_reason,
     }
 

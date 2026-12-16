@@ -12306,6 +12306,89 @@ class Phase1InvariantHardeningTests(unittest.TestCase):
                 self.assertTrue(captured_probes, "Expected fallback probe target")
                 self.assertEqual(captured_probes[0].get("spawn_token"), "tok-preserved-b1c")
 
+                # ── B1-R: PID field type corruption (`child_pgid: [12345]`) MUST fail closed across ALL 5 paths ──
+                pf_bad_type = root / "bad_type.pid.json"
+                pf_bad_type.write_text(
+                    json.dumps({"child_pid": 12345, "child_pgid": [12345], "wrapper_pid": 0, "spawn_token": "T"}),
+                    encoding="utf-8",
+                )
+                rd_b1r = root / "run_b1r"
+                rd_b1r.mkdir()
+                b1r_job = {
+                    "job_id": "job-b1r", "harness": "codex", "backend": "wrapper", "mode": "write",
+                    "workdir": str(repo), "status": "RUNNING", "pid": 0, "child_pgid": 0, "wrapper_pid": 0,
+                    "pid_file": str(pf_bad_type), "spawn_token": "T",
+                }
+                (rd_b1r / loopctl.MANIFEST_FILE).write_text(
+                    json.dumps({"run_id": "r-b1r", "phase": "CODEX_EXECUTING", "delivery_generation": 1, "jobs": [b1r_job]}),
+                    encoding="utf-8",
+                )
+                claim_b1r = loopctl._writer_claim_path(repo, repo)
+                claim_b1r.parent.mkdir(parents=True, exist_ok=True)
+                claim_b1r.write_text(
+                    json.dumps({
+                        "run_id": "r-b1r", "job_id": "job-b1r", "spawn_token": "T", "harness": "codex",
+                        "backend": "wrapper", "workdir": str(repo.resolve()), "state": "RUNNING",
+                        "pid": 0, "pgid": 0, "wrapper_pid": 0, "pid_file": str(pf_bad_type),
+                    }),
+                    encoding="utf-8",
+                )
+                with mock.patch.object(loopctl, "_pid_exists_syscall", return_value=True), \
+                     mock.patch.object(loopctl, "_pgid_exists_syscall", return_value=True), \
+                     mock.patch.object(loopctl, "_read_pid_command", return_value=(True, "sleep 999")), \
+                     mock.patch.object(loopctl, "_pid_has_job_env_marker", return_value=False), \
+                     mock.patch.object(loopctl, "_terminate_os_target") as mock_term_b1r:
+                    # 1) Rival acquire blocked, original claim preserved
+                    ok_acq_b1r, conf_b1r, _ = loopctl._acquire_workdir_writer_claim(
+                        repo, repo, run_id="r-b1r", job_id="rival-b1r", harness="claude", backend="wrapper", force=False,
+                    )
+                    self.assertFalse(ok_acq_b1r, f"Rival MUST NOT take claim with corrupt pid_file field! {conf_b1r}")
+                    self.assertTrue(any(c.get("liveness") == "UNKNOWN" for c in conf_b1r))
+                    self.assertEqual(json.loads(claim_b1r.read_text(encoding="utf-8")).get("job_id"), "job-b1r")
+
+                    # 2) Cancel fails closed: keeps RUNNING, keeps claim, 0 termination calls
+                    ok_can_b1r, err_can_b1r = loopctl._request_cancel_and_stop_job(repo, rd_b1r, "job-b1r")
+                    self.assertFalse(ok_can_b1r, "Cancel MUST fail closed on corrupt pid_file field!")
+                    self.assertTrue(err_can_b1r)
+                    self.assertEqual(mock_term_b1r.call_count, 0, "Corrupt pid_file MUST receive 0 termination calls!")
+                    self.assertEqual(loopctl.load_manifest(rd_b1r)["jobs"][0]["status"], "RUNNING")
+                    self.assertTrue(claim_b1r.exists(), "Failed cancel MUST keep writer claim!")
+
+                    # 3) Uncertain launch verification fails closed
+                    ok_unc_b1r, err_unc_b1r = loopctl._mark_slot_cancel_and_verify_uncertain_launch(
+                        repo, rd_b1r, repo, job_id="job-b1r", spawn_token="T", harness="codex", pid_file=pf_bad_type,
+                    )
+                    self.assertFalse(ok_unc_b1r, "Uncertain launch MUST fail closed on corrupt pid_file field!")
+                    self.assertTrue(err_unc_b1r)
+
+                    # 4) Signoff gate rejects COMPLETED job with corrupt pid_file field
+                    m_so_b1r = {
+                        "phase": "POST_VERIFIER", "delivery_generation": 1, "verdict": "PASS",
+                        "verdict_generation": 1, "verdict_head": "abc1234", "verdict_head_full": "abc1234" * 5 + "abcde",
+                        "verdict_event": "verifier_audit",
+                        "jobs": [{**b1r_job, "status": "COMPLETED", "delivery_synced": True, "delivery_commit_full": "abc1234" * 5 + "abcde"}],
+                    }
+                    ev_so_b1r = [{
+                        "event": "verifier_audit", "verdict": "PASS", "delivery_generation": 1,
+                        "git_head_full": "abc1234" * 5 + "abcde",
+                    }]
+                    with mock.patch.object(loopctl, "git_head_full", return_value="abc1234" * 5 + "abcde"), \
+                         mock.patch.object(loopctl, "git_status_short", return_value=[]):
+                        ok_so_b1r, blk_b1r, _ = loopctl._evaluate_signoff_gate(m_so_b1r, ev_so_b1r, repo=repo, skip_ux=True)
+                    self.assertFalse(ok_so_b1r, "Signoff gate MUST block COMPLETED job with corrupt pid_file!")
+                    self.assertTrue(blk_b1r)
+
+                    # 5) Runtime lease cleanup guard fails closed on corrupt pid_file
+                    self.assertTrue(
+                        loopctl._is_runtime_lease_active_global(
+                            root / "rt_b1r",
+                            {"state": "RELEASED", "worker_pid": 0, "worker_pgid": 0, "wrapper_pid": 0, "pid_file": str(pf_bad_type)},
+                            claude_all_checked=(True, [], ""),
+                        ),
+                        "Corrupt pid_file MUST prevent runtime dir cleanup!",
+                    )
+                claim_b1r.unlink(missing_ok=True)
+
                 # ── B2a: writer claim with invalid UTF-8 byte still blocks rival and resists non-owner release ──
                 claim_path = loopctl._writer_claim_path(repo, repo)
                 claim_path.parent.mkdir(parents=True, exist_ok=True)
@@ -12320,10 +12403,10 @@ class Phase1InvariantHardeningTests(unittest.TestCase):
                 )
                 self.assertFalse(ok_acq, "Rival MUST NOT overwrite live claim containing bad UTF-8 byte!")
                 self.assertTrue(any(c.get("liveness") == "ALIVE" for c in conflicts_a), f"conflicts={conflicts_a}")
-                loopctl._release_workdir_writer_claim(repo, repo, job_id="rival-job", spawn_token="tok-rival")
+                self.assertFalse(loopctl._release_workdir_writer_claim(repo, repo, job_id="rival-job", spawn_token="tok-rival"))
                 self.assertTrue(claim_path.exists(), "Non-owner MUST NOT unlink live claim with bad UTF-8 byte!")
 
-                # ── B2b: corrupt/unreadable writer claim blocks acquire, reports conflict, and resists release ──
+                # ── B2b: corrupt/unreadable writer claim blocks acquire, reports conflict, resists release, and reports claim_released=False ──
                 claim_path.write_bytes(b"{corrupt-claim")
                 ok_acq_c, conflicts_c, _ = loopctl._acquire_workdir_writer_claim(
                     repo, repo, run_id="r1", job_id="rival-job", harness="claude", backend="wrapper", force=False,
@@ -12334,8 +12417,25 @@ class Phase1InvariantHardeningTests(unittest.TestCase):
                     repo, {"jobs": []}, repo, claude_agents_checked=(True, [], "")
                 )
                 self.assertTrue(any(c.get("reason") == "unreadable_writer_claim" for c in confs_scan))
-                loopctl._release_workdir_writer_claim(repo, repo, job_id="owner-job", spawn_token="tok-own")
+                self.assertFalse(loopctl._release_workdir_writer_claim(repo, repo, job_id="owner-job", spawn_token="tok-own"))
                 self.assertTrue(claim_path.exists(), "Unreadable claim file MUST NEVER be unlinked by release!")
+
+                rd_b2 = root / "run_b2"
+                rd_b2.mkdir()
+                (rd_b2 / loopctl.MANIFEST_FILE).write_text(
+                    json.dumps({
+                        "run_id": "r-b2", "phase": "CODEX_EXECUTING", "delivery_generation": 1,
+                        "jobs": [{"job_id": "owner-job", "harness": "codex", "backend": "wrapper", "mode": "write", "workdir": str(repo), "status": "RUNNING"}],
+                    }),
+                    encoding="utf-8",
+                )
+                with mock.patch.object(loopctl, "_probe_job_liveness", return_value=("STOPPED", "")), \
+                     mock.patch.object(loopctl, "render_dialogue", return_value=None):
+                    term_res = loopctl._update_job_terminal_state(
+                        repo, rd_b2, "owner-job", reason="COMPLETED", sid="", log_path=None,
+                    )
+                self.assertFalse(term_res["claim_released"], "Unreadable claim MUST report claim_released=False!")
+                self.assertTrue(claim_path.exists(), "Unreadable claim MUST remain on disk after terminal update!")
 
                 # ── B2c: exit_file with invalid UTF-8 + group_stopped=false (and corrupt exit_file) -> UNKNOWN ──
                 ef_bad = root / "bad_utf8.exit.json"
