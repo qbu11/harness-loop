@@ -297,6 +297,12 @@ class TestHarnessRegistry(unittest.TestCase):
         self.assertTrue(d_data["ok"])
         self.assertEqual(d_data["to"], "ext-ok")
 
+    def test_load_runtime_state_malformed_types(self) -> None:
+        hr.state_path().parent.mkdir(parents=True, exist_ok=True)
+        hr.state_path().write_text(json.dumps({"failed": ["a"], "rounds": "bad"}), encoding="utf-8")
+        st = hr.load_runtime_state()
+        self.assertEqual(st, {"rounds": {}, "failed": {}})
+
 
 if __name__ == "__main__":
     unittest.main()

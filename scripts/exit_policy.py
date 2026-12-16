@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
 import subprocess
 import time
@@ -20,7 +21,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from _common import atomic_write_text, now_iso as utc_now_iso, run_git
+from _common import atomic_write_text, utc_now_iso
 
 CONTRACT_FILE = "contract.json"
 CONTRACT_HASH_FILE = "contract.sha256"
@@ -167,11 +168,23 @@ def compute_fingerprint(category: str, text: str, scope: str = "") -> str:
 
 def compute_worktree_diff_hash(repo: Path) -> str:
     """Return a deterministic SHA-256 hash of working-tree + staged diff (empty string if git unavailable)."""
-    rc_st, st_out, _ = run_git(repo, ["status", "--porcelain=v1"], timeout=10)
-    if rc_st != 0:
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+    try:
+        st_proc = subprocess.run(
+            ["git", "status", "--porcelain=v1"], cwd=str(repo), env=env,
+            capture_output=True, text=False, timeout=10, check=False,
+        )
+        if st_proc.returncode != 0:
+            return ""
+        diff_proc = subprocess.run(
+            ["git", "diff", "HEAD"], cwd=str(repo), env=env,
+            capture_output=True, text=False, timeout=15, check=False,
+        )
+        if diff_proc.returncode != 0:
+            return ""
+        return hashlib.sha256((st_proc.stdout or b"") + b"\n---\n" + (diff_proc.stdout or b"")).hexdigest()[:16]
+    except (OSError, subprocess.SubprocessError):
         return ""
-    _, diff_out, _ = run_git(repo, ["diff", "HEAD"], timeout=15)
-    return hashlib.sha256(((st_out or "") + "\n---\n" + (diff_out or "")).encode("utf-8")).hexdigest()[:16]
 
 
 def _record_cb_transition(cb: dict[str, Any], from_state: str, to_state: str, reason: str, now_s: str) -> None:

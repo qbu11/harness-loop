@@ -12213,6 +12213,169 @@ class Phase1InvariantHardeningTests(unittest.TestCase):
                 else:
                     os.environ["HARNESS_LOOP_WRITERS_DIR"] = old_wr
 
+    def test_r37_refactor_audit_invariants_b1_b2_n1_n8(self) -> None:
+        """Regression guard for B1 (pid_file single-read/fail-closed), B2 (tri-state claim/exit), N1 (lazy JSONL), N8 (fchmod+fsync)."""
+        import types
+        import _common
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            old_wr = os.environ.get("HARNESS_LOOP_WRITERS_DIR")
+            os.environ["HARNESS_LOOP_WRITERS_DIR"] = str(root / "writers")
+            try:
+                # ── B1a: pid_file with invalid UTF-8 byte in extra field + recycled PID -> RECYCLED, 0 signals ──
+                pf_bad_utf8 = root / "bad_utf8.pid.json"
+                raw_pf = (
+                    b'{"child_pid": 43210, "child_pgid": 43210, "wrapper_pid": 43209, '
+                    b'"child_lstart": "Mon Jan  1 00:00:01 2026", "wrapper_lstart": "Mon Jan  1 00:00:00 2026", '
+                    b'"spawn_token": "tok-b1", "note": "bad-\xff-byte"}'
+                )
+                pf_bad_utf8.write_bytes(raw_pf)
+                job_b1a = {
+                    "job_id": "job-b1a", "harness": "codex", "backend": "wrapper",
+                    "workdir": str(repo), "pid": 0, "child_pgid": 0, "wrapper_pid": 0,
+                    "pid_file": str(pf_bad_utf8),
+                }
+                with mock.patch.object(loopctl, "_pid_exists_syscall", return_value=True), \
+                     mock.patch.object(loopctl, "_pgid_exists_syscall", return_value=True), \
+                     mock.patch.object(loopctl, "_read_pid_lstart", return_value=(True, "Tue Dec 16 12:00:00 2026")), \
+                     mock.patch.object(loopctl, "_verify_pid_pgid_match", return_value=("MATCH", "")), \
+                     mock.patch.object(loopctl, "_terminate_os_target") as mock_term:
+                    pid_a, pgid_a, wpid_a, pf_st_a, pdata_a = loopctl._read_pid_file_snapshot(job_b1a)
+                    self.assertEqual((pid_a, pgid_a, wpid_a, pf_st_a), (43210, 43210, 43209, "OK"))
+                    ent_a = loopctl._verify_job_entities_identity(
+                        job_b1a, pid=pid_a, pgid=pgid_a, wrapper_pid=wpid_a, pid_file_snap=(pf_st_a, pdata_a)
+                    )
+                    self.assertEqual(ent_a["child"][0], "RECYCLED")
+                    self.assertEqual(ent_a["wrapper"][0], "RECYCLED")
+                    self.assertEqual(ent_a["pgid"][0], "RECYCLED")
+                    stop_ok_a, _, err_a = loopctl._stop_job_worker_checked(job_b1a, "codex", repo, "")
+                    self.assertTrue(stop_ok_a, f"Recycled PIDs should skip safely without error: {err_a}")
+                    self.assertEqual(mock_term.call_count, 0, "Recycled PID MUST receive 0 termination calls!")
+
+                # ── B1b: Corrupt/unreadable pid_file fails closed to UNKNOWN, 0 signals, stop_ok=False ──
+                pf_corrupt = root / "corrupt.pid.json"
+                pf_corrupt.write_bytes(b"{truncated")
+                job_b1b = {
+                    "job_id": "job-b1b", "harness": "codex", "backend": "wrapper",
+                    "workdir": str(repo), "pid": 43211, "child_pgid": 43211, "wrapper_pid": 0,
+                    "pid_file": str(pf_corrupt),
+                }
+                with mock.patch.object(loopctl, "_pid_exists_syscall", return_value=True), \
+                     mock.patch.object(loopctl, "_pgid_exists_syscall", return_value=True), \
+                     mock.patch.object(loopctl, "_read_pid_command", return_value=(True, "sleep 999")), \
+                     mock.patch.object(loopctl, "_verify_pid_pgid_match", return_value=("MATCH", "")), \
+                     mock.patch.object(loopctl, "_terminate_os_target") as mock_term_b:
+                    st_b, _ = loopctl._probe_job_liveness(job_b1b, repo=repo)
+                    self.assertEqual(st_b, "UNKNOWN")
+                    stop_ok_b, _, err_b = loopctl._stop_job_worker_checked(job_b1b, "codex", repo, "")
+                    self.assertFalse(stop_ok_b, "Unreadable pid_file MUST fail closed (stop_ok=False)!")
+                    self.assertTrue(err_b)
+                    self.assertEqual(mock_term_b.call_count, 0, "Unreadable pid_file MUST NOT kill unverified PID!")
+
+                # Even with pid=0/pgid=0, unreadable pid_file MUST return UNKNOWN and stop_ok=False
+                job_b1b_zero = {
+                    "job_id": "job-b1b0", "harness": "codex", "backend": "wrapper",
+                    "workdir": str(repo), "pid": 0, "child_pgid": 0, "wrapper_pid": 0,
+                    "pid_file": str(pf_corrupt),
+                }
+                st_b0, _ = loopctl._probe_job_liveness(job_b1b_zero, repo=repo)
+                self.assertEqual(st_b0, "UNKNOWN")
+                stop_ok_b0, _, err_b0 = loopctl._stop_job_worker_checked(job_b1b_zero, "codex", repo, "")
+                self.assertFalse(stop_ok_b0)
+                self.assertIn("unreadable pid_file", err_b0)
+
+                # ── B1c: uncertain launch fallback probe preserves spawn_token ──
+                rd_b1c = root / "run_b1c"
+                rd_b1c.mkdir()
+                (rd_b1c / loopctl.MANIFEST_FILE).write_text(json.dumps({"jobs": []}), encoding="utf-8")
+                captured_probes: list[dict[str, object]] = []
+                def _capture_stop(probe_job: dict[str, object], *_a: object, **_kw: object) -> tuple[bool, bool, str]:
+                    captured_probes.append(dict(probe_job))
+                    return True, False, ""
+                with mock.patch.object(loopctl, "_stop_job_worker_checked", side_effect=_capture_stop), \
+                     mock.patch.object(loopctl, "_probe_job_liveness", return_value=("STOPPED", "")):
+                    ok_b1c, err_b1c = loopctl._mark_slot_cancel_and_verify_uncertain_launch(
+                        repo, rd_b1c, repo, job_id="job-b1c", spawn_token="tok-preserved-b1c",
+                        harness="codex", pid_file=root / "absent.pid.json",
+                    )
+                self.assertTrue(ok_b1c, err_b1c)
+                self.assertTrue(captured_probes, "Expected fallback probe target")
+                self.assertEqual(captured_probes[0].get("spawn_token"), "tok-preserved-b1c")
+
+                # ── B2a: writer claim with invalid UTF-8 byte still blocks rival and resists non-owner release ──
+                claim_path = loopctl._writer_claim_path(repo, repo)
+                claim_path.parent.mkdir(parents=True, exist_ok=True)
+                claim_bytes = (
+                    f'{{"run_id":"r1","job_id":"owner-job","spawn_token":"tok-own","harness":"codex",'
+                    f'"backend":"wrapper","workdir":{json.dumps(str(repo.resolve()))},'
+                    f'"state":"STARTING","owner_pid":{os.getpid()},"session_name":"bad-'
+                ).encode("utf-8") + b'\xff-sess"}'
+                claim_path.write_bytes(claim_bytes)
+                ok_acq, conflicts_a, _ = loopctl._acquire_workdir_writer_claim(
+                    repo, repo, run_id="r1", job_id="rival-job", harness="claude", backend="wrapper", force=False,
+                )
+                self.assertFalse(ok_acq, "Rival MUST NOT overwrite live claim containing bad UTF-8 byte!")
+                self.assertTrue(any(c.get("liveness") == "ALIVE" for c in conflicts_a), f"conflicts={conflicts_a}")
+                loopctl._release_workdir_writer_claim(repo, repo, job_id="rival-job", spawn_token="tok-rival")
+                self.assertTrue(claim_path.exists(), "Non-owner MUST NOT unlink live claim with bad UTF-8 byte!")
+
+                # ── B2b: corrupt/unreadable writer claim blocks acquire, reports conflict, and resists release ──
+                claim_path.write_bytes(b"{corrupt-claim")
+                ok_acq_c, conflicts_c, _ = loopctl._acquire_workdir_writer_claim(
+                    repo, repo, run_id="r1", job_id="rival-job", harness="claude", backend="wrapper", force=False,
+                )
+                self.assertFalse(ok_acq_c)
+                self.assertTrue(any(c.get("reason") == "unreadable_writer_claim" for c in conflicts_c))
+                confs_scan = loopctl.find_active_write_conflicts(
+                    repo, {"jobs": []}, repo, claude_agents_checked=(True, [], "")
+                )
+                self.assertTrue(any(c.get("reason") == "unreadable_writer_claim" for c in confs_scan))
+                loopctl._release_workdir_writer_claim(repo, repo, job_id="owner-job", spawn_token="tok-own")
+                self.assertTrue(claim_path.exists(), "Unreadable claim file MUST NEVER be unlinked by release!")
+
+                # ── B2c: exit_file with invalid UTF-8 + group_stopped=false (and corrupt exit_file) -> UNKNOWN ──
+                ef_bad = root / "bad_utf8.exit.json"
+                ef_bad.write_bytes(b'{"exit_code": 0, "group_stopped": false, "msg": "bad-\xff"}')
+                st_ex1, _ = loopctl._probe_writer_claim_state({
+                    "job_id": "j-ex1", "harness": "codex", "backend": "wrapper",
+                    "workdir": str(repo), "status": "RUNNING", "exit_file": str(ef_bad),
+                })
+                self.assertEqual(st_ex1, "UNKNOWN", "exit_file with bad UTF-8 & group_stopped=false MUST be UNKNOWN!")
+                ef_corrupt = root / "corrupt.exit.json"
+                ef_corrupt.write_bytes(b"{corrupt")
+                st_ex2, _ = loopctl._probe_writer_claim_state({
+                    "job_id": "j-ex2", "harness": "codex", "backend": "wrapper",
+                    "workdir": str(repo), "status": "RUNNING", "exit_file": str(ef_corrupt),
+                })
+                self.assertEqual(st_ex2, "UNKNOWN", "Corrupt exit_file MUST be UNKNOWN!")
+
+                # ── N1: _iter_tail_json_records is a lazy generator (not a list) ──
+                it = loopctl._iter_tail_json_records(['{"a": 1}\n', 'not-json\n', '{"a": 2}\n'])
+                self.assertIsInstance(it, types.GeneratorType)
+                self.assertEqual(list(it), [{"a": 1}, {"a": 2}])
+
+                # ── N8 + N3: atomic_write_text uses fchmod before close and write_json_atomic fsyncs by default ──
+                sec_file = root / "secret.json"
+                fchmod_calls: list[int] = []
+                fsync_calls: list[int] = []
+                orig_fchmod = os.fchmod
+                orig_fsync = os.fsync
+                with mock.patch.object(_common.os, "fchmod", side_effect=lambda fd, m: (fchmod_calls.append(m), orig_fchmod(fd, m))), \
+                     mock.patch.object(_common.os, "fsync", side_effect=lambda fd: (fsync_calls.append(fd), orig_fsync(fd))):
+                    _common.write_json_atomic(sec_file, {"k": 1}, mode=0o600)
+                self.assertEqual(fchmod_calls, [0o600], "atomic_write_text MUST call os.fchmod on open fd!")
+                self.assertGreaterEqual(len(fsync_calls), 1, "write_json_atomic MUST fsync by default!")
+                self.assertEqual(sec_file.stat().st_mode & 0o777, 0o600)
+            finally:
+                if old_wr is None:
+                    os.environ.pop("HARNESS_LOOP_WRITERS_DIR", None)
+                else:
+                    os.environ["HARNESS_LOOP_WRITERS_DIR"] = old_wr
+
 
 if __name__ == "__main__":
     unittest.main()

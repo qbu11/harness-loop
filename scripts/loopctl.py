@@ -2021,16 +2021,12 @@ def _parse_iso_age_seconds(ts: str | None) -> float | None:
 
 
 def _iter_tail_json_records(
-    path: Path,
+    lines: list[str],
     *,
-    min_offset: int = 0,
-    max_offset: int | None = None,
     max_ts_incl: float = 0.0,
     max_ts_excl: float = 0.0,
-) -> tuple[list[dict[str, Any]], int]:
-    """Read tail JSONL dict records bounded by byte offset and upper ISO timestamp."""
-    lines, file_size = _read_tail_lines_with_size(path, min_offset=min_offset, max_offset=max_offset)
-    records: list[dict[str, Any]] = []
+) -> Iterator[dict[str, Any]]:
+    """Lazily yield tail JSONL dict records bounded by upper ISO timestamp."""
     check_ts = max_ts_incl > 0.0 or max_ts_excl > 0.0
     for raw in lines:
         raw = raw.strip()
@@ -2047,8 +2043,7 @@ def _iter_tail_json_records(
             ts_ep = parse_iso_epoch(str(ts))
             if ts_ep > 0.0 and ((max_ts_excl > 0.0 and ts_ep >= max_ts_excl) or (max_ts_incl > 0.0 and ts_ep > max_ts_incl)):
                 break
-        records.append(rec)
-    return records, file_size
+        yield rec
 
 
 def _finalize_recent_turns(turns: list[dict[str, Any]], tail_turns: int, include_full_text: bool) -> list[dict[str, Any]]:
@@ -2070,9 +2065,7 @@ def parse_cc_jsonl_tail(
     max_ts_excl: float = 0.0,
 ) -> dict[str, Any]:
     """Parse recent turns and latest assistant/user telemetry from a Claude JSONL log."""
-    records, file_size = _iter_tail_json_records(
-        path, min_offset=min_offset, max_offset=max_offset, max_ts_incl=max_ts_incl, max_ts_excl=max_ts_excl
-    )
+    lines, file_size = _read_tail_lines_with_size(path, min_offset=min_offset, max_offset=max_offset)
     turns: list[dict[str, Any]] = []
     last_record_type: str | None = None
     last_record_ts: str | None = None
@@ -2080,7 +2073,7 @@ def parse_cc_jsonl_tail(
     last_assistant_text_msg: dict[str, Any] | None = None
     has_stop_failure = False
 
-    for rec in records:
+    for rec in _iter_tail_json_records(lines, max_ts_incl=max_ts_incl, max_ts_excl=max_ts_excl):
         rtype, ts = rec.get("type"), rec.get("timestamp")
         if rtype:
             last_record_type = rtype
@@ -2254,9 +2247,7 @@ def parse_codex_rollout_tail(
 ) -> dict[str, Any]:
     """Parse session_meta, recent turns, and task_complete from a Codex rollout JSONL."""
     meta = read_codex_session_meta(path)
-    records, file_size = _iter_tail_json_records(
-        path, min_offset=min_offset, max_offset=max_offset, max_ts_incl=max_ts_incl, max_ts_excl=max_ts_excl
-    )
+    lines, file_size = _read_tail_lines_with_size(path, min_offset=min_offset, max_offset=max_offset)
     turns: list[dict[str, Any]] = []
     last_event_type: str | None = None
     last_event_ts: str | None = None
@@ -2264,7 +2255,7 @@ def parse_codex_rollout_tail(
     last_assistant_msg: dict[str, Any] | None = None
     has_aborted = False
 
-    for rec in records:
+    for rec in _iter_tail_json_records(lines, max_ts_incl=max_ts_incl, max_ts_excl=max_ts_excl):
         rtype, ts = rec.get("type"), rec.get("timestamp")
         pl = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
         ptype = pl.get("type")
@@ -2492,29 +2483,34 @@ def _probe_claude_bg_state(
     return "STOPPED", "", matches[0]
 
 
-def _read_pid_file_meta(job: dict[str, Any]) -> tuple[int, int, int]:
-    """Return (child_pid, child_pgid, wrapper_pid) combining job/claim fields and late pid_file."""
+def _load_pid_file_checked(job: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Tri-state reader for `job['pid_file']`: ('ABSENT', {}), ('OK', dict), or ('UNREADABLE', {})."""
+    pf_str = str(job.get("pid_file") or "").strip()
+    if not pf_str:
+        return "ABSENT", {}
+    return _common.read_json_dict_checked(Path(pf_str))
+
+
+def _read_pid_file_snapshot(job: dict[str, Any]) -> tuple[int, int, int, str, dict[str, Any]]:
+    """Single-read `(child_pid, child_pgid, wrapper_pid, pf_state, pdata)` combining job/claim fields and pid_file."""
     pid = int(job.get("pid") or 0)
     pgid = int(job.get("child_pgid") or job.get("pgid") or 0)
     wpid = int(job.get("wrapper_pid") or 0)
     pf_str = str(job.get("pid_file") or "").strip()
-    if pf_str:
-        pf_path = Path(pf_str)
-        if pf_path.exists():
-            try:
-                pdata = json.loads(pf_path.read_text(encoding="utf-8", errors="replace"))
-                if isinstance(pdata, dict):
-                    cp = int(pdata.get("child_pid") or 0)
-                    cg = int(pdata.get("child_pgid") or 0)
-                    wp = int(pdata.get("wrapper_pid") or 0)
-                    if cp > 0:
-                        pid = cp
-                    if cg > 0:
-                        pgid = cg
-                    if wp > 0:
-                        wpid = wp
-            except (OSError, json.JSONDecodeError, ValueError):
-                pass
+    pf_state, pdata = _load_pid_file_checked(job)
+    if pf_state == "OK":
+        try:
+            cp = int(pdata.get("child_pid") or 0)
+            cg = int(pdata.get("child_pgid") or 0)
+            wp = int(pdata.get("wrapper_pid") or 0)
+            if cp > 0:
+                pid = cp
+            if cg > 0:
+                pgid = cg
+            if wp > 0:
+                wpid = wp
+        except (TypeError, ValueError):
+            pass
     # Invariant (#4): baseline 92f44f0 `--no-tmux` jobs launched with `start_new_session=True` recorded ONLY
     # leader `pid` (no `child_pgid`/`pid_file`). If `pid` is a group leader OR already exited (leaving same-group
     # children alive under PGID `pid`), expose `pgid = pid` so both liveness probes and stop paths cover the group!
@@ -2528,6 +2524,12 @@ def _read_pid_file_meta(job: dict[str, Any]) -> tuple[int, int, int]:
                 pgid = pid
             except OSError:
                 pgid = pid
+    return pid, pgid, wpid, pf_state, pdata
+
+
+def _read_pid_file_meta(job: dict[str, Any]) -> tuple[int, int, int]:
+    """Return (child_pid, child_pgid, wrapper_pid) combining job/claim fields and late pid_file."""
+    pid, pgid, wpid, _, _ = _read_pid_file_snapshot(job)
     return pid, pgid, wpid
 
 
@@ -2672,7 +2674,12 @@ def _pid_has_job_env_marker(pid: int, *, spawn_token: str = "", rt_dir: str = ""
 
 
 def _verify_job_entities_identity(
-    job: dict[str, Any], *, pid: int, pgid: int, wrapper_pid: int
+    job: dict[str, Any],
+    *,
+    pid: int,
+    pgid: int,
+    wrapper_pid: int,
+    pid_file_snap: tuple[str, dict[str, Any]] | None = None,
 ) -> dict[str, tuple[str, str]]:
     """Independently verify OS identity for `wrapper`, `child`, and `pgid`.
 
@@ -2689,13 +2696,12 @@ def _verify_job_entities_identity(
     rec_wlstart = str(job.get("wrapper_lstart") or "").strip()
     rec_clstart = str(job.get("child_lstart") or "").strip()
     spawn_tok = str(job.get("spawn_token") or "").strip()
-    pf_str = str(job.get("pid_file") or "").strip()
-    if pf_str and (not rec_wlstart or not rec_clstart or not spawn_tok):
-        pdata = _common.read_json_dict(Path(pf_str))
-        if pdata:
-            rec_wlstart = rec_wlstart or str(pdata.get("wrapper_lstart") or "").strip()
-            rec_clstart = rec_clstart or str(pdata.get("child_lstart") or "").strip()
-            spawn_tok = spawn_tok or str(pdata.get("spawn_token") or "").strip()
+    pf_state, pdata = pid_file_snap if pid_file_snap is not None else _load_pid_file_checked(job)
+    pid_file_unreadable = pf_state == "UNREADABLE"
+    if pf_state == "OK":
+        rec_wlstart = rec_wlstart or str(pdata.get("wrapper_lstart") or "").strip()
+        rec_clstart = rec_clstart or str(pdata.get("child_lstart") or "").strip()
+        spawn_tok = spawn_tok or str(pdata.get("spawn_token") or "").strip()
 
     ex_rec = _is_job_exit_recorded(job)
     group_stopped = bool(
@@ -2748,6 +2754,14 @@ def _verify_job_entities_identity(
                 bound_res = _check_lstart_bounds(target_pid, label, check_fin=True)
                 if bound_res is not None:
                     return bound_res
+            if pid_file_unreadable:
+                has_env = bool(spawn_tok or rt_dir) and _pid_has_job_env_marker(target_pid, spawn_token=spawn_tok, rt_dir=rt_dir)
+                ok_c, cmd_s = _read_pid_command(target_pid)
+                if not ok_c and not has_env:
+                    return _absent_or_unknown(target_pid, f"cannot verify process ownership for completed job {job_id} {label}={target_pid}")
+                if has_env or (ok_c and _cmd_unique(cmd_s)):
+                    return "MATCH", ""
+                return "UNKNOWN", f"cannot positively verify ownership of unreadable-pidfile completed {label}={target_pid} without lstart"
             if is_wrapper or harness or rt_dir or wrapper_pid > 0 or fin_ep > 0 or start_ep > 0:
                 ok_c, cmd_s = _read_pid_command(target_pid)
                 if not ok_c or not cmd_s:
@@ -2756,7 +2770,7 @@ def _verify_job_entities_identity(
                 if not matches:
                     return "RECYCLED", f"completed job {job_id} {label}={target_pid} belongs to unrelated command: {cmd_s[:80]}"
             return "MATCH", ""
-        if start_ep > 0 or spawn_tok or rt_dir:
+        if start_ep > 0 or spawn_tok or rt_dir or pid_file_unreadable:
             if start_ep > 0:
                 bound_res = _check_lstart_bounds(target_pid, label, check_fin=False)
                 if bound_res is not None:
@@ -2767,7 +2781,7 @@ def _verify_job_entities_identity(
                 return _absent_or_unknown(target_pid, f"cannot verify active job {job_id} {label}={target_pid} command")
             if has_env or (ok_c and _cmd_unique(cmd_s)):
                 return "MATCH", ""
-            return "UNKNOWN", f"cannot positively verify ownership of legacy active {label}={target_pid} without lstart"
+            return "UNKNOWN", f"cannot positively verify ownership of {'unreadable-pidfile' if pid_file_unreadable else 'legacy'} active {label}={target_pid} without lstart"
         return "MATCH", ""
 
     wrapper_res = _verify_pid(wrapper_pid, rec_lstart=rec_wlstart, label="wrapper_pid", is_wrapper=True)
@@ -2822,7 +2836,7 @@ def _verify_job_entities_identity(
                         min_ep = min((e for e in (_parse_lstart_epoch(rec_wlstart), _parse_lstart_epoch(rec_clstart), start_ep) if e > 0), default=0.0)
                         if min_ep > 0 and eps and all(e > 0 and e < min_ep - 2.0 for e in eps):
                             pgid_res = ("RECYCLED", f"pgid={pgid} surviving members all started before job start")
-                        elif not (job_id or spawn_tok or rec_wlstart or rec_clstart or start_ep > 0 or rt_dir) or has_env or has_unique:
+                        elif (not pid_file_unreadable and not (job_id or spawn_tok or rec_wlstart or rec_clstart or start_ep > 0 or rt_dir)) or has_env or has_unique:
                             pgid_res = ("MATCH", "")
                         else:
                             pgid_res = ("UNKNOWN", f"cannot positively verify ownership of leaderless pgid={pgid} for job {job_id or '(unnamed)'}")
@@ -3296,9 +3310,9 @@ def _probe_job_liveness(
     if status == "STARTING" and launcher_pid > 0 and _pid_exists_syscall(launcher_pid) and is_pid_alive(launcher_pid):
         return "ALIVE", f"launcher pid={launcher_pid} still starting"
 
-    pid, pgid, wpid = _read_pid_file_meta(job)
+    pid, pgid, wpid, pf_state, pdata = _read_pid_file_snapshot(job)
     if pgid > 1 or pid > 0 or (wpid > 0 and wpid != os.getpid()):
-        ent = _verify_job_entities_identity(job, pid=pid, pgid=pgid, wrapper_pid=wpid)
+        ent = _verify_job_entities_identity(job, pid=pid, pgid=pgid, wrapper_pid=wpid, pid_file_snap=(pf_state, pdata))
         pg_st, pg_det = ent["pgid"]
         ch_st, ch_det = ent["child"]
         wr_st, wr_det = ent["wrapper"]
@@ -3315,6 +3329,8 @@ def _probe_job_liveness(
         for st_u, det_u in ((pg_st, pg_det), (ch_st, ch_det), (wr_st, wr_det)):
             if st_u == "UNKNOWN":
                 return "UNKNOWN", det_u
+    if pf_state == "UNREADABLE":
+        return "UNKNOWN", f"unreadable pid_file {job.get('pid_file')}"
 
     bg_id = _verified_claude_bg_id(job)
     sid = str(job.get("session_id") or "").strip()
@@ -3519,8 +3535,10 @@ def _writer_claim_path(repo: Path, workdir: Path) -> Path:
     return _writers_dir_for_workdir(repo, workdir) / f"{key}.json"
 
 
-def _read_claim_file(claim_path: Path) -> dict[str, Any] | None:
-    return _common.read_json_dict(claim_path) or None
+def _read_claim_file_checked(claim_path: Path) -> tuple[str, dict[str, Any] | None]:
+    """Tri-state writer-claim reader: ('ABSENT', None), ('OK', dict), or ('UNREADABLE', None)."""
+    st, data = _common.read_json_dict_checked(claim_path)
+    return (st, data) if st == "OK" else (st, None)
 
 
 def _claim_owned_by(claim: dict[str, Any] | None, job_id: str, spawn_token: str = "") -> bool:
@@ -3547,16 +3565,9 @@ def _probe_writer_claim_state(
     harness, backend = str(claim.get("harness") or ""), str(claim.get("backend") or "")
     workdir = Path(str(claim.get("workdir") or ".")).resolve()
 
-    pf_str = str(claim.get("pid_file") or "").strip()
-    if pf_str and Path(pf_str).exists():
-        try:
-            pdata = json.loads(Path(pf_str).read_text(encoding="utf-8", errors="replace"))
-            if not isinstance(pdata, dict):
-                return "UNKNOWN", f"invalid pid_file {pf_str}"
-        except (OSError, json.JSONDecodeError) as exc:
-            return "UNKNOWN", f"unreadable pid_file {pf_str}: {exc}"
-
-    pid, pgid, wpid = _read_pid_file_meta(claim)
+    pid, pgid, wpid, pf_state, _ = _read_pid_file_snapshot(claim)
+    if pf_state == "UNREADABLE":
+        return "UNKNOWN", f"unreadable pid_file {claim.get('pid_file')}"
     if pgid > 1 or pid > 0:
         st_p, det_p = _probe_process_group_state(pid, pgid)
         if st_p != "STOPPED":
@@ -3567,8 +3578,13 @@ def _probe_writer_claim_state(
             return st_w, f"wrapper {det_w}"
 
     ef = str(claim.get("exit_file") or "").strip()
-    ex_raw = _common.read_json_dict(Path(ef)) if ef else {}
-    exit_data = ex_raw if "exit_code" in ex_raw else None
+    exit_data: dict[str, Any] | None = None
+    if ef:
+        ef_state, ex_raw = _common.read_json_dict_checked(Path(ef))
+        if ef_state == "UNREADABLE":
+            return "UNKNOWN", f"unreadable exit_file {ef}"
+        if ef_state == "OK" and "exit_code" in ex_raw:
+            exit_data = ex_raw
     is_claude_bg = backend == "claude_bg" or (harness == "claude" and backend not in ("wrapper", "cmux"))
 
     def _probe_claude_bg_claim(*, starting: bool) -> tuple[str, str]:
@@ -3638,9 +3654,14 @@ def _acquire_workdir_writer_claim(
 
     for _attempt in range(5):
         with _writers_lock(repo, scope_dir):
-            existing_snap = _read_claim_file(claim_path)
+            snap_state, existing_snap = _read_claim_file_checked(claim_path)
 
         conflicts: list[dict[str, Any]] = []
+        if snap_state == "UNREADABLE":
+            conflicts.append({
+                "harness": "", "workdir": str(scope_dir), "reason": "unreadable_writer_claim",
+                "liveness": "UNKNOWN", "detail": f"unreadable writer claim file {claim_path}",
+            })
         if claude_agents_checked is not None:
             ok_q, agents, err_q = claude_agents_checked
             if ok_q:
@@ -3655,7 +3676,7 @@ def _acquire_workdir_writer_claim(
                     if str(existing_snap.get("job_id") or "") not in ignored:
                         conflicts.append({"harness": "claude", "workdir": str(scope_dir), "reason": "claude_agents_query_failed", "error": err_q})
 
-        snap_cas_key = _claim_cas_key(existing_snap)
+        snap_cas_key = (snap_state, _claim_cas_key(existing_snap))
         if existing_snap is not None:
             ex_jid, ex_tok = str(existing_snap.get("job_id") or ""), str(existing_snap.get("spawn_token") or "")
             if ex_jid not in ignored and not (handoff_token and ex_tok and ex_tok == handoff_token):
@@ -3677,7 +3698,8 @@ def _acquire_workdir_writer_claim(
             return False, conflicts, ""
 
         with _writers_lock(repo, scope_dir):
-            if not force and _claim_cas_key(_read_claim_file(claim_path)) != snap_cas_key:
+            cur_state, cur_existing = _read_claim_file_checked(claim_path)
+            if not force and (cur_state == "UNREADABLE" or (cur_state, _claim_cas_key(cur_existing)) != snap_cas_key):
                 continue
             payload = {
                 "run_id": run_id, "job_id": job_id, "harness": harness, "backend": backend,
@@ -3695,10 +3717,11 @@ def _acquire_workdir_writer_claim(
 
 
 def _read_writer_claim_snapshot(repo: Path, workdir: Path) -> dict[str, Any] | None:
-    """Read current writer claim JSON snapshot under lock, or None if absent."""
+    """Read current writer claim JSON snapshot under lock, or None if absent/unreadable."""
     scope_dir = workdir.resolve()
     with _writers_lock(repo, scope_dir):
-        return _read_claim_file(_writer_claim_path(repo, scope_dir))
+        _, snap = _read_claim_file_checked(_writer_claim_path(repo, scope_dir))
+        return snap
 
 
 def _writer_claim_matches(repo: Path, workdir: Path, *, job_id: str, spawn_token: str = "") -> bool:
@@ -3710,7 +3733,8 @@ def _read_head_if_claim_owned(repo: Path, workdir: Path, *, job_id: str, spawn_t
     """Atomically verify writer claim ownership AND read git HEAD while holding `_writers_lock`."""
     scope_dir = workdir.resolve()
     with _writers_lock(repo, scope_dir):
-        if not _claim_owned_by(_read_claim_file(_writer_claim_path(repo, scope_dir)), job_id, spawn_token):
+        st, snap = _read_claim_file_checked(_writer_claim_path(repo, scope_dir))
+        if st != "OK" or not _claim_owned_by(snap, job_id, spawn_token):
             return ""
         return git_head_full(scope_dir) if scope_dir.exists() else ""
 
@@ -3741,8 +3765,8 @@ def _update_workdir_writer_claim(
     scope_dir = workdir.resolve()
     claim_path = _writer_claim_path(repo, scope_dir)
     with _writers_lock(repo, scope_dir):
-        existing = _read_claim_file(claim_path)
-        if not _claim_owned_by(existing, job_id, spawn_token):
+        ex_state, existing = _read_claim_file_checked(claim_path)
+        if ex_state != "OK" or not _claim_owned_by(existing, job_id, spawn_token):
             return False
         assert existing is not None
         for k, v in (("job_id", new_job_id), ("spawn_token", new_spawn_token), ("harness", harness), ("backend", backend)):
@@ -3778,14 +3802,12 @@ def _update_workdir_writer_claim(
 
 
 def _release_workdir_writer_claim(repo: Path, workdir: Path, *, job_id: str, spawn_token: str = "") -> None:
-    """Release workdir writer claim only if owned by job_id (and optional spawn_token)."""
+    """Release workdir writer claim ONLY when readable and positively owned by (job_id, spawn_token)."""
     scope_dir = workdir.resolve()
     claim_path = _writer_claim_path(repo, scope_dir)
     with _writers_lock(repo, scope_dir):
-        if not claim_path.exists():
-            return
-        existing = _read_claim_file(claim_path)
-        if existing is None or _claim_owned_by(existing, job_id, spawn_token):
+        ex_state, existing = _read_claim_file_checked(claim_path)
+        if ex_state == "OK" and _claim_owned_by(existing, job_id, spawn_token):
             try:
                 claim_path.unlink(missing_ok=True)
             except OSError:
@@ -3818,8 +3840,14 @@ def find_active_write_conflicts(
                     "session_id": str(a.get("sessionId") or ""), "bg_id": str(a.get("id") or ""), "detail": a,
                 })
 
-    claim = _read_claim_file(_writer_claim_path(repo, scope_dir))
-    if claim is not None:
+    claim_path = _writer_claim_path(repo, scope_dir)
+    c_state, claim = _read_claim_file_checked(claim_path)
+    if c_state == "UNREADABLE":
+        conflicts.append({
+            "harness": "", "workdir": str(scope_dir), "reason": "unreadable_writer_claim",
+            "liveness": "UNKNOWN", "detail": f"unreadable writer claim file {claim_path}",
+        })
+    elif c_state == "OK" and claim is not None:
         cjid = str(claim.get("job_id") or "")
         if cjid not in ignored:
             liveness, detail = _probe_writer_claim_state(claim, claude_agents_checked=claude_agents_checked)
@@ -6761,6 +6789,7 @@ def _mark_slot_cancel_and_verify_uncertain_launch(
             "job_id": job_id, "harness": harness, "backend": "wrapper", "workdir": str(workdir),
             "pid": 0, "child_pgid": 0, "wrapper_pid": 0,
             "pid_file": str(pid_file) if pid_file else "", "tmux_window_id": "", "tmux_target": "",
+            "spawn_token": spawn_token,
         })
 
     for probe_meta_w in matched_targets:
@@ -10337,15 +10366,17 @@ def _stop_job_worker_checked(
                         + (f" ({pf.redact_secret_like_strings(err_extra)})" if err_extra else "")
                     )
 
-    pid, child_pgid, wrapper_pid = _read_pid_file_meta(job)
+    pid, child_pgid, wrapper_pid, pf_state, pdata = _read_pid_file_snapshot(job)
     self_pgid, self_pid = os.getpgrp(), os.getpid()
-    ent = _verify_job_entities_identity(job, pid=pid, pgid=child_pgid, wrapper_pid=wrapper_pid)
+    ent = _verify_job_entities_identity(job, pid=pid, pgid=child_pgid, wrapper_pid=wrapper_pid, pid_file_snap=(pf_state, pdata))
     pg_id_st, ch_id_st, wr_id_st = ent["pgid"][0], ent["child"][0], ent["wrapper"][0]
     seen_unk: set[str] = set()
     for st_u, det_u in (ent["pgid"], ent["child"], ent["wrapper"]):
         if st_u == "UNKNOWN" and det_u not in seen_unk:
             seen_unk.add(det_u)
             errors.append(det_u)
+    if pf_state == "UNREADABLE" and not seen_unk:
+        errors.append(f"unreadable pid_file {job.get('pid_file')}")
 
     eff_pgid = child_pgid if (pg_id_st == "MATCH" and child_pgid > 1 and child_pgid != self_pgid) else 0
     eff_pid = pid if (ch_id_st == "MATCH" and pid > 0 and pid != self_pid) else 0
@@ -10397,9 +10428,13 @@ def _stop_job_worker_checked(
                     0, cpg, kill_pgid=cpg, label=f"wrapper child group pgid={cpg}",
                     errors=errors, term_sec=1.5, kill_sec=0.2, poll_step=0.1, kill_step=0.0, record_kill_err=False,
                 )
-        late_pid, late_pgid, _ = _read_pid_file_meta(job)
-        if late_pgid > 1 and late_pgid not in (self_pgid, child_pgid):
-            late_ent = _verify_job_entities_identity(job, pid=late_pid, pgid=late_pgid, wrapper_pid=0)
+        late_pid, late_pgid, _, late_pf_state, late_pdata = _read_pid_file_snapshot(job)
+        if late_pf_state == "UNREADABLE":
+            errors.append(f"unreadable pid_file {job.get('pid_file')}")
+        elif late_pgid > 1 and late_pgid not in (self_pgid, child_pgid):
+            late_ent = _verify_job_entities_identity(
+                job, pid=late_pid, pgid=late_pgid, wrapper_pid=0, pid_file_snap=(late_pf_state, late_pdata)
+            )
             if late_ent["pgid"][0] == "UNKNOWN":
                 errors.append(late_ent["pgid"][1])
             elif late_ent["pgid"][0] == "MATCH":

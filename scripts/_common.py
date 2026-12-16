@@ -15,6 +15,10 @@ from typing import Any, Optional
 
 
 def now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -29,11 +33,13 @@ def atomic_write_text(
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            if mode is not None and hasattr(os, "fchmod"):
+                os.fchmod(fh.fileno(), mode)
             fh.write(text)
             fh.flush()
             if fsync:
                 os.fsync(fh.fileno())
-        if mode is not None:
+        if mode is not None and not hasattr(os, "fchmod"):
             os.chmod(tmp_name, mode)
         os.replace(tmp_name, path)
     except BaseException:
@@ -45,18 +51,28 @@ def atomic_write_text(
         raise
 
 
-def write_json_atomic(path: Path, data: Any, *, mode: Optional[int] = None) -> None:
-    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=mode)
+def write_json_atomic(path: Path, data: Any, *, mode: Optional[int] = None, fsync: bool = True) -> None:
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=mode, fsync=fsync)
+
+
+def read_json_dict_checked(path: Path) -> tuple[str, dict[str, Any]]:
+    """Tri-state JSON dict reader: ('ABSENT', {}), ('OK', dict), or ('UNREADABLE', {})."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return "ABSENT", {}
+    except OSError:
+        return "UNREADABLE", {}
+    try:
+        raw = json.loads(text)
+    except ValueError:
+        return "UNREADABLE", {}
+    return ("OK", raw) if isinstance(raw, dict) else ("UNREADABLE", {})
 
 
 def read_json_dict(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    status, data = read_json_dict_checked(path)
+    return data if status == "OK" else {}
 
 
 def parse_str_list(raw: Any, *, sep_re: str = r",") -> list[str]:
@@ -92,6 +108,8 @@ def run_git(
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )

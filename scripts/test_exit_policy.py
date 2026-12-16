@@ -343,6 +343,30 @@ class TestLoopctlExitPolicyCLI(unittest.TestCase):
             self.assertEqual(st["phase"], "ESCALATED")
             self.assertEqual(st["exit_policy"]["exit_reason_code"], "CAPABILITY_BOUNDARY")
 
+    def test_compute_worktree_diff_hash_binary_and_error_handling(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_git_repo(Path(td))
+            bin_file = repo / "non_utf8.txt"
+            bin_file.write_bytes(b"hello\n")
+            subprocess.run(["git", "add", "non_utf8.txt"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "add text file"], cwd=repo, check=True)
+            # Introduce non-UTF-8 bytes into tracked file diff (N2)
+            bin_file.write_bytes(b"hello\n\xff\xfe\xfd-invalid-utf8\n")
+            digest = ep.compute_worktree_diff_hash(repo)
+            self.assertEqual(len(digest), 16)
+            self.assertTrue(ep.utc_now_iso().endswith("Z"))
+
+            # When `git diff HEAD` times out, diff hash MUST return "" (not hash empty diff)
+            orig_run = ep.subprocess.run
+            def _timeout_on_diff(cmd, *args, **kwargs):
+                if isinstance(cmd, list) and "diff" in cmd:
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=15)
+                return orig_run(cmd, *args, **kwargs)
+            with mock.patch.object(ep.subprocess, "run", side_effect=_timeout_on_diff):
+                self.assertEqual(ep.compute_worktree_diff_hash(repo), "")
+
 
 if __name__ == "__main__":
     unittest.main()

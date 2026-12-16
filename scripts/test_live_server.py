@@ -136,6 +136,56 @@ class TestLiveServer(unittest.TestCase):
         self.assertFalse(degraded["ok"])
         self.assertFalse(degraded["channels"]["webhook"]["ok"])
 
+    def test_refactor_invariants_notify_empty_manifest_local_tz_lazy_html_sse_lock(self) -> None:
+        import datetime as _dt
+        from unittest import mock
+
+        # N4: _now_iso() returns local timezone offset (matching datetime.now().astimezone())
+        local_sample = _dt.datetime.now().astimezone().isoformat(timespec="seconds")
+        ts = ls_mod._now_iso()
+        self.assertEqual(ts[-6:], local_sample[-6:], f"_now_iso() must preserve local tz offset: {ts} vs {local_sample}")
+
+        # N6: Importing workbench_ui performs zero disk reads until HTML is requested
+        probe_script = (
+            "import sys; sys.path.insert(0, 'scripts'); "
+            "import workbench_ui; "
+            "assert workbench_ui._WORKBENCH_HTML_CACHE is None, 'HTML read eagerly at import!'; "
+            "assert len(workbench_ui.WORKBENCH_HTML) > 1000; "
+            "assert workbench_ui._WORKBENCH_HTML_CACHE is not None"
+        )
+        p = subprocess.run(
+            [sys.executable, "-B", "-c", probe_script],
+            cwd=str(Path(__file__).resolve().parent.parent),
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+
+        # N3 + N7: update_notify_config persists into empty `{}` manifest & catches OSError; _format_sse_frame avoids subscriber copy
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            run_dir = repo / ".agent-loop" / "runs" / "r-empty"
+            run_dir.mkdir(parents=True)
+            m_path = run_dir / "manifest.json"
+            m_path.write_text("{}\n", encoding="utf-8")
+            srv = ls_mod.LiveServer(repo, run_dir, port=0)
+            try:
+                srv.update_notify_config({"webhook_url": "https://example.invalid/hook", "enable_macos": True})
+                saved = json.loads(m_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["notify_config"]["webhook_url"], "https://example.invalid/hook")
+                self.assertTrue(saved["notify_config"]["enable_macos"])
+
+                with mock.patch.object(ls_mod, "write_json_atomic", side_effect=OSError("disk full")):
+                    cfg = srv.update_notify_config({"enable_macos": False})
+                    self.assertFalse(cfg["enable_macos"])
+
+                # N7: _format_sse_frame serializes outside _sse_lock without touching _sse_subscribers
+                seq_before = srv._sse_seq
+                frame = srv._format_sse_frame("heartbeat", {"ts": ts})
+                self.assertEqual(srv._sse_seq, seq_before + 1)
+                self.assertIn("event: heartbeat\n", frame)
+            finally:
+                srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

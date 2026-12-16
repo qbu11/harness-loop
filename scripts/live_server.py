@@ -34,7 +34,7 @@ try:
 except ImportError:  # Windows
     fcntl = None  # type: ignore[assignment]
 
-from _common import now_iso as _now_iso, parse_str_list, read_json_dict, write_json_atomic
+from _common import now_iso as _now_iso, parse_str_list, read_json_dict, read_json_dict_checked, write_json_atomic
 import coordinator_ops as cop_mod
 import harness_registry as hr_mod
 import scenes_handoff as sh_mod
@@ -786,10 +786,13 @@ class LiveServer:
 
         if self.has_active_run:
             m_path = self.run_dir / "manifest.json"
-            m = read_json_dict(m_path)
-            if m:
+            m_status, m = read_json_dict_checked(m_path)
+            if m_status == "OK":
                 m["notify_config"] = cfg
-                write_json_atomic(m_path, m)
+                try:
+                    write_json_atomic(m_path, m)
+                except OSError:
+                    pass
         else:
             write_json_atomic(self.repo / ".agent-loop" / "live" / LIVE_NOTIFY_FILE, cfg)
         return self.get_notify_config()
@@ -836,11 +839,20 @@ class LiveServer:
 
         threading.Thread(target=_send, daemon=True).start()
 
-    def _next_sse_frame(self, event_type: str, data: dict[str, Any]) -> tuple[str, list[queue.Queue[Optional[str]]]]:
+    def _format_sse_frame(self, event_type: str, data: dict[str, Any]) -> str:
+        payload = json.dumps(data, ensure_ascii=False)
         with self._sse_lock:
             self._sse_seq += 1
-            frame = f"id: {self._sse_seq}\nevent: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-            return frame, list(self._sse_subscribers)
+            seq = self._sse_seq
+        return f"id: {seq}\nevent: {event_type}\ndata: {payload}\n\n"
+
+    def _next_sse_frame(self, event_type: str, data: dict[str, Any]) -> tuple[str, list[queue.Queue[Optional[str]]]]:
+        payload = json.dumps(data, ensure_ascii=False)
+        with self._sse_lock:
+            self._sse_seq += 1
+            seq = self._sse_seq
+            subs = list(self._sse_subscribers)
+        return f"id: {seq}\nevent: {event_type}\ndata: {payload}\n\n", subs
 
     def _emit_sse(self, event_type: str, data: dict[str, Any]) -> None:
         if self._stop_event.is_set():
@@ -883,8 +895,8 @@ class LiveServer:
             if live_meta != old_meta:
                 self._unlink_owned_metadata(live_meta)
             m_path = self.run_dir / "manifest.json"
-            m = read_json_dict(m_path)
-            if m:
+            m_status, m = read_json_dict_checked(m_path)
+            if m_status == "OK":
                 if isinstance(m.get("notify_config"), dict):
                     with self._notify_lock:
                         self._notify_config = {**self._notify_config, **m["notify_config"]}
@@ -892,7 +904,10 @@ class LiveServer:
                     cfg = self.get_notify_config()
                     if cfg.get("webhook_url") or cfg.get("enable_macos"):
                         m["notify_config"] = cfg
-                        write_json_atomic(m_path, m)
+                        try:
+                            write_json_atomic(m_path, m)
+                        except OSError:
+                            pass
             if self.metadata_file is not None or self._thread is not None:
                 self.write_runtime_metadata()
             return True
@@ -1485,8 +1500,7 @@ class LiveServer:
                     parent._sse_subscribers.add(q)
                 try:
                     snap = collect_dashboard_state(parent.repo, parent.run_dir, parent.store, server=parent)
-                    init_frame, _ = parent._next_sse_frame("snapshot", snap)
-                    self.wfile.write(init_frame.encode("utf-8"))
+                    self.wfile.write(parent._format_sse_frame("snapshot", snap).encode("utf-8"))
                     self.wfile.flush()
                     while not parent._stop_event.is_set():
                         try:
@@ -1494,8 +1508,7 @@ class LiveServer:
                         except queue.Empty:
                             if parent._stop_event.is_set():
                                 break
-                            hb, _ = parent._next_sse_frame("heartbeat", {"ts": _now_iso()})
-                            self.wfile.write(hb.encode("utf-8"))
+                            self.wfile.write(parent._format_sse_frame("heartbeat", {"ts": _now_iso()}).encode("utf-8"))
                             self.wfile.flush()
                             continue
                         if item is None or parent._stop_event.is_set():

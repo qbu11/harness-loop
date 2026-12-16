@@ -226,7 +226,12 @@ def save_registry(reg: dict[str, Any]) -> None:
 
 def load_runtime_state() -> dict[str, Any]:
     raw = read_json_dict(state_path())
-    return {"rounds": dict(raw.get("rounds") or {}), "failed": dict(raw.get("failed") or {})}
+    rounds = raw.get("rounds")
+    failed = raw.get("failed")
+    return {
+        "rounds": dict(rounds) if isinstance(rounds, dict) else {},
+        "failed": dict(failed) if isinstance(failed, dict) else {},
+    }
 
 
 def save_runtime_state(state: dict[str, Any]) -> None:
