@@ -361,7 +361,24 @@ class TestLiveServer(unittest.TestCase):
                     reloaded_ad = ls_mod.HookStateStore(ad_dst, debounce_sec=0.0).snapshot()
                     self.assertIn("s-migrated", reloaded_ad["sessions"], "Migrated session MUST survive adopt_run_dir failure + retry!")
 
-                    # B3-R-2: Same-timestamp distinct job_id events (J1 -> J2) AND same-timestamp state progression (PreToolUse -> Stop) with healthy disk merge
+                    # adopt_run_dir failed initial write on HEALTHY target (OSError) -> later retry MUST preserve migrated sessions
+                    ad_src2 = repo / ".agent-loop" / "runs" / "r-ad-oserr-src"
+                    ad_dst2 = repo / ".agent-loop" / "runs" / "r-ad-oserr-dst"
+                    ad_src2.mkdir(parents=True)
+                    ad_dst2.mkdir(parents=True)
+                    (ad_dst2 / ls_mod.LIVE_HOOKS_FILE).write_text(
+                        json.dumps({"version": ls_mod.HOOK_STORE_VERSION, "updated_at": ts, "sessions": {}, "recent_events": []}),
+                        encoding="utf-8",
+                    )
+                    hs_ad2 = ls_mod.HookStateStore(ad_src2, debounce_sec=0.0)
+                    hs_ad2.ingest({"harness": "claude", "session_id": "s-oserr", "event_type": "PreToolUse"})
+                    with mock.patch.object(ls_mod, "write_json_atomic", side_effect=OSError("disk full")):
+                        hs_ad2.adopt_run_dir(ad_dst2)
+                    hs_ad2.flush()
+                    reloaded_ad2 = ls_mod.HookStateStore(ad_dst2, debounce_sec=0.0).snapshot()
+                    self.assertIn("s-oserr", reloaded_ad2["sessions"], "Migrated session MUST survive healthy-target OSError + retry!")
+
+                    # B3-R-2: Same-timestamp distinct job_id events (J1 -> J2), progression (PreToolUse -> Stop), AND history prefix overlap!
                     b3r2_dir = repo / ".agent-loop" / "runs" / "r-b3r2-same-ts"
                     b3r2_dir.mkdir(parents=True)
                     fixed_ep = time.time()
@@ -383,6 +400,28 @@ class TestLiveServer(unittest.TestCase):
                     jids_seen = [e.get("job_id") for e in reloaded_same["recent_events"] if e.get("session_id") == "s-same"]
                     self.assertEqual(jids_seen, ["J1", "J2"], f"Same-timestamp events with distinct job_ids MUST NOT be deduplicated! got={jids_seen}")
                     self.assertEqual(reloaded_same["sessions"]["s-prog"]["status"], "idle", "Same-timestamp PreToolUse -> Stop MUST stay idle after flush!")
+
+                    # B3-R-2 prefix overlap: target has [PreToolUse@t, Stop@t], source has ONLY [PreToolUse@t] -> MUST stay idle (NOT regress to running)!
+                    ov_src = repo / ".agent-loop" / "runs" / "r-ov-src"
+                    ov_dst = repo / ".agent-loop" / "runs" / "r-ov-dst"
+                    ov_src.mkdir(parents=True)
+                    ov_dst.mkdir(parents=True)
+                    ev_pre = {"harness": "claude", "session_id": "s-ov", "job_id": "J1", "event_type": "PreToolUse", "tool_name": "", "status": "running", "message": "", "received_at": ts, "received_epoch": fixed_ep}
+                    ev_stop = {"harness": "claude", "session_id": "s-ov", "job_id": "J2", "event_type": "Stop", "tool_name": "", "status": "idle", "message": "", "received_at": ts, "received_epoch": fixed_ep}
+                    (ov_dst / ls_mod.LIVE_HOOKS_FILE).write_text(
+                        json.dumps({"version": ls_mod.HOOK_STORE_VERSION, "updated_at": ts, "sessions": {"s-ov": ev_stop}, "recent_events": [ev_pre, ev_stop]}),
+                        encoding="utf-8",
+                    )
+                    (ov_src / ls_mod.LIVE_HOOKS_FILE).write_text(
+                        json.dumps({"version": ls_mod.HOOK_STORE_VERSION, "updated_at": ts, "sessions": {"s-ov": ev_pre}, "recent_events": [ev_pre]}),
+                        encoding="utf-8",
+                    )
+                    hs_ov = ls_mod.HookStateStore(ov_src, debounce_sec=0.0)
+                    hs_ov.adopt_run_dir(ov_dst)
+                    reloaded_ov = ls_mod.HookStateStore(ov_dst, debounce_sec=0.0).snapshot()
+                    self.assertEqual(reloaded_ov["sessions"]["s-ov"]["status"], "idle", "Overlapping prefix PreToolUse@t MUST NOT regress disk Stop@t!")
+                    self.assertEqual(reloaded_ov["sessions"]["s-ov"]["job_id"], "J2", "Overlapping prefix J1@t MUST NOT regress disk J2@t!")
+                    self.assertEqual([e["event_type"] for e in reloaded_ov["recent_events"]], ["PreToolUse", "Stop"])
 
                     # N1: Per-request persist_error isolation — healthy call returns "" even if a later call hits corruption
                     _, err_ok1 = hs_cap.ingest_with_status({"harness": "codex", "session_id": "s-iso", "event_type": "Stop"})

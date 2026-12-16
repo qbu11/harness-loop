@@ -302,26 +302,13 @@ class HookStateStore:
         pending_events: list[dict[str, Any]],
         pending_sessions: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
-        merged_sessions: dict[str, Any] = dict(disk_state.get("sessions") or {})
-        for sid, entry in (pending_sessions or {}).items():
-            if not isinstance(entry, dict):
-                continue
-            cur = merged_sessions.get(sid)
-            if not isinstance(cur, dict) or self._event_epoch(entry) >= self._event_epoch(cur):
-                merged_sessions[sid] = entry
-        for ev in pending_events:
-            if not isinstance(ev, dict):
-                continue
-            sid = str(ev.get("session_id") or "").strip()
-            if sid:
-                cur = merged_sessions.get(sid)
-                if not isinstance(cur, dict) or self._event_epoch(ev) >= self._event_epoch(cur):
-                    merged_sessions[sid] = ev
         disk_events = [ev for ev in (disk_state.get("recent_events") or []) if isinstance(ev, dict)]
+        disk_keys = {self._event_dedup_key(ev) for ev in disk_events}
         disk_counts: Counter[tuple[Any, ...]] = Counter(self._event_dedup_key(ev) for ev in disk_events)
         indexed: list[tuple[float, int, int, dict[str, Any]]] = [
             (self._event_epoch(ev), 0, idx, ev) for idx, ev in enumerate(disk_events)
         ]
+        new_pending_events: list[dict[str, Any]] = []
         for idx, ev in enumerate(pending_events):
             if not isinstance(ev, dict):
                 continue
@@ -329,9 +316,28 @@ class HookStateStore:
             if disk_counts[key] > 0:
                 disk_counts[key] -= 1
                 continue
+            new_pending_events.append(ev)
             indexed.append((self._event_epoch(ev), 1, idx, ev))
         indexed.sort(key=lambda t: (t[0], t[1], t[2]))
         merged_events = [t[3] for t in indexed][-MAX_RECENT_EVENTS:]
+
+        merged_sessions: dict[str, Any] = dict(disk_state.get("sessions") or {})
+        for sid, entry in (pending_sessions or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            cur = merged_sessions.get(sid)
+            if self._event_dedup_key(entry) in disk_keys:
+                if not isinstance(cur, dict) or self._event_epoch(entry) > self._event_epoch(cur):
+                    merged_sessions[sid] = entry
+                continue
+            if not isinstance(cur, dict) or self._event_epoch(entry) >= self._event_epoch(cur):
+                merged_sessions[sid] = entry
+        for ev in new_pending_events:
+            sid = str(ev.get("session_id") or "").strip()
+            if sid:
+                cur = merged_sessions.get(sid)
+                if not isinstance(cur, dict) or self._event_epoch(ev) >= self._event_epoch(cur):
+                    merged_sessions[sid] = ev
         return {
             "version": HOOK_STORE_VERSION, "updated_at": _now_iso(),
             "sessions": merged_sessions, "recent_events": merged_events,

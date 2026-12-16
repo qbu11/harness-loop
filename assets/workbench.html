@@ -1518,6 +1518,7 @@ window.__HL_TOKEN__ = __HL_UI_TOKEN__;
 
   function applyState(data) {
     if (!data || typeof data !== "object") return;
+    state.pendingLearningsRefresh = false;
     state.data = Object.assign({}, state.data, data);
     renderAll();
   }
@@ -2249,11 +2250,12 @@ window.__HL_TOKEN__ = __HL_UI_TOKEN__;
         const p = JSON.parse(ev.data);
         appendSseDrawer("board_event", p);
         if (p.board) {
+          if (p.action === "retro_completed") state.pendingLearningsRefresh = true;
           state.refreshSeq += 1;
           state.data.board = p.board;
           renderFindings();
           renderBoard();
-          if (p.action === "retro_completed") scheduleRefresh();
+          if (state.pendingLearningsRefresh) scheduleRefresh();
         } else {
           scheduleRefresh();
         }
