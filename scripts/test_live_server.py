@@ -307,6 +307,83 @@ class TestLiveServer(unittest.TestCase):
                     self.assertTrue(any(e.get("message") == "disk-newer-idle" for e in reloaded_cap["recent_events"]), "Newer disk event MUST NOT be truncated out by 200 older backlog events!")
                     self.assertTrue(any(e.get("message") == "post-repair" for e in reloaded_cap["recent_events"]))
 
+                    # B3-R-1: Cross-session capacity boundary (healthy file + 201 events in 250ms debounce, 200-event corruption backlog, & adopt retry)
+                    b3r1_dir = repo / ".agent-loop" / "runs" / "r-b3r1-debounce"
+                    b3r1_dir.mkdir(parents=True)
+                    (b3r1_dir / ls_mod.LIVE_HOOKS_FILE).write_text(
+                        json.dumps({"version": ls_mod.HOOK_STORE_VERSION, "updated_at": ts, "sessions": {}, "recent_events": []}),
+                        encoding="utf-8",
+                    )
+                    hs_deb = ls_mod.HookStateStore(b3r1_dir, debounce_sec=0.25)
+                    hs_deb.ingest({"harness": "claude", "session_id": "s-A", "event_type": "PreToolUse", "message": "first"})
+                    for idx in range(ls_mod.MAX_RECENT_EVENTS):
+                        hs_deb.ingest({"harness": "codex", "session_id": "s-B", "event_type": "PreToolUse", "message": f"b-{idx}"})
+                    hs_deb.flush()
+                    reloaded_deb = ls_mod.HookStateStore(b3r1_dir, debounce_sec=0.0).snapshot()
+                    self.assertIn("s-A", reloaded_deb["sessions"], "Session A MUST NOT be dropped when 200+ events for Session B arrive before flush!")
+                    self.assertIn("s-B", reloaded_deb["sessions"])
+
+                    # 200-event corruption backlog across two sessions -> repair + ingest MUST preserve first session!
+                    b3r1_c_dir = repo / ".agent-loop" / "runs" / "r-b3r1-corrupt200"
+                    b3r1_c_dir.mkdir(parents=True)
+                    b3r1_c_path = b3r1_c_dir / ls_mod.LIVE_HOOKS_FILE
+                    b3r1_c_path.write_bytes(b'{"version": 2, "bad-\xff": 1}\n')
+                    hs_c200 = ls_mod.HookStateStore(b3r1_c_dir, debounce_sec=0.0)
+                    hs_c200.ingest({"harness": "claude", "session_id": "s-first", "event_type": "PreToolUse"})
+                    for idx in range(ls_mod.MAX_RECENT_EVENTS):
+                        hs_c200.ingest({"harness": "codex", "session_id": "s-flood", "event_type": "PreToolUse", "message": f"f-{idx}"})
+                    b3r1_c_path.write_text(
+                        json.dumps({"version": ls_mod.HOOK_STORE_VERSION, "updated_at": ts, "sessions": {}, "recent_events": []}),
+                        encoding="utf-8",
+                    )
+                    hs_c200.ingest({"harness": "codex", "session_id": "s-after-fix", "event_type": "Stop"})
+                    hs_c200.flush()
+                    reloaded_c200 = ls_mod.HookStateStore(b3r1_c_dir, debounce_sec=0.0).snapshot()
+                    self.assertIn("s-first", reloaded_c200["sessions"], "First session MUST survive 200-event corruption backlog + recovery!")
+                    self.assertIn("s-flood", reloaded_c200["sessions"])
+                    self.assertIn("s-after-fix", reloaded_c200["sessions"])
+
+                    # adopt_run_dir failed initial write -> later retry MUST preserve migrated sessions
+                    ad_src = repo / ".agent-loop" / "runs" / "r-ad-src"
+                    ad_dst = repo / ".agent-loop" / "runs" / "r-ad-dst"
+                    ad_src.mkdir(parents=True)
+                    ad_dst.mkdir(parents=True)
+                    hs_ad = ls_mod.HookStateStore(ad_src, debounce_sec=0.0)
+                    hs_ad.ingest({"harness": "claude", "session_id": "s-migrated", "event_type": "PreToolUse"})
+                    (ad_dst / ls_mod.LIVE_HOOKS_FILE).write_bytes(b'{"version": 2, "bad-\xff": 1}\n')
+                    hs_ad.adopt_run_dir(ad_dst)
+                    # Repair destination file to healthy v2 JSON and retry flush
+                    (ad_dst / ls_mod.LIVE_HOOKS_FILE).write_text(
+                        json.dumps({"version": ls_mod.HOOK_STORE_VERSION, "updated_at": ts, "sessions": {}, "recent_events": []}),
+                        encoding="utf-8",
+                    )
+                    hs_ad.flush()
+                    reloaded_ad = ls_mod.HookStateStore(ad_dst, debounce_sec=0.0).snapshot()
+                    self.assertIn("s-migrated", reloaded_ad["sessions"], "Migrated session MUST survive adopt_run_dir failure + retry!")
+
+                    # B3-R-2: Same-timestamp distinct job_id events (J1 -> J2) AND same-timestamp state progression (PreToolUse -> Stop) with healthy disk merge
+                    b3r2_dir = repo / ".agent-loop" / "runs" / "r-b3r2-same-ts"
+                    b3r2_dir.mkdir(parents=True)
+                    fixed_ep = time.time()
+                    (b3r2_dir / ls_mod.LIVE_HOOKS_FILE).write_text(
+                        json.dumps({
+                            "version": ls_mod.HOOK_STORE_VERSION, "updated_at": ts,
+                            "sessions": {"s-prog": {"harness": "claude", "session_id": "s-prog", "job_id": "J3", "event_type": "PreToolUse", "status": "running", "received_epoch": fixed_ep, "received_at": ts}},
+                            "recent_events": [{"harness": "claude", "session_id": "s-prog", "job_id": "J3", "event_type": "PreToolUse", "status": "running", "received_epoch": fixed_ep, "received_at": ts}],
+                        }),
+                        encoding="utf-8",
+                    )
+                    hs_same = ls_mod.HookStateStore(b3r2_dir, debounce_sec=0.25)
+                    with mock.patch.object(ls_mod.time, "time", return_value=fixed_ep):
+                        hs_same.ingest({"harness": "claude", "session_id": "s-same", "job_id": "J1", "event_type": "PreToolUse", "message": "m"})
+                        hs_same.ingest({"harness": "claude", "session_id": "s-same", "job_id": "J2", "event_type": "PreToolUse", "message": "m"})
+                        hs_same.ingest({"harness": "claude", "session_id": "s-prog", "job_id": "J3", "event_type": "Stop"})
+                    hs_same.flush()
+                    reloaded_same = ls_mod.HookStateStore(b3r2_dir, debounce_sec=0.0).snapshot()
+                    jids_seen = [e.get("job_id") for e in reloaded_same["recent_events"] if e.get("session_id") == "s-same"]
+                    self.assertEqual(jids_seen, ["J1", "J2"], f"Same-timestamp events with distinct job_ids MUST NOT be deduplicated! got={jids_seen}")
+                    self.assertEqual(reloaded_same["sessions"]["s-prog"]["status"], "idle", "Same-timestamp PreToolUse -> Stop MUST stay idle after flush!")
+
                     # N1: Per-request persist_error isolation — healthy call returns "" even if a later call hits corruption
                     _, err_ok1 = hs_cap.ingest_with_status({"harness": "codex", "session_id": "s-iso", "event_type": "Stop"})
                     self.assertEqual(err_ok1, "")

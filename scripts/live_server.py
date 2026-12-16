@@ -26,6 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
@@ -249,6 +250,7 @@ class HookStateStore:
         self._timer: Optional[threading.Timer] = None
         self._persist_error: str = ""
         self._pending_events: list[dict[str, Any]] = []
+        self._pending_sessions: dict[str, dict[str, Any]] = {}
         self._state = self._hydrate()
 
     @property
@@ -273,6 +275,7 @@ class HookStateStore:
         return (
             HookStateStore._event_epoch(ev),
             str(ev.get("session_id") or ""),
+            str(ev.get("job_id") or ""),
             str(ev.get("harness") or ""),
             str(ev.get("event_type") or ""),
             str(ev.get("status") or ""),
@@ -297,14 +300,14 @@ class HookStateStore:
         self,
         disk_state: dict[str, Any],
         pending_events: list[dict[str, Any]],
-        mem_sessions: Optional[dict[str, Any]] = None,
+        pending_sessions: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         merged_sessions: dict[str, Any] = dict(disk_state.get("sessions") or {})
-        for sid, entry in (mem_sessions or {}).items():
+        for sid, entry in (pending_sessions or {}).items():
             if not isinstance(entry, dict):
                 continue
             cur = merged_sessions.get(sid)
-            if not isinstance(cur, dict) or self._event_epoch(entry) > self._event_epoch(cur):
+            if not isinstance(cur, dict) or self._event_epoch(entry) >= self._event_epoch(cur):
                 merged_sessions[sid] = entry
         for ev in pending_events:
             if not isinstance(ev, dict):
@@ -312,20 +315,23 @@ class HookStateStore:
             sid = str(ev.get("session_id") or "").strip()
             if sid:
                 cur = merged_sessions.get(sid)
-                if not isinstance(cur, dict) or self._event_epoch(ev) > self._event_epoch(cur):
+                if not isinstance(cur, dict) or self._event_epoch(ev) >= self._event_epoch(cur):
                     merged_sessions[sid] = ev
-        indexed: list[tuple[float, int, dict[str, Any]]] = []
-        seen: set[tuple[Any, ...]] = set()
-        for seq_idx, ev in enumerate(list(disk_state.get("recent_events") or []) + list(pending_events)):
+        disk_events = [ev for ev in (disk_state.get("recent_events") or []) if isinstance(ev, dict)]
+        disk_counts: Counter[tuple[Any, ...]] = Counter(self._event_dedup_key(ev) for ev in disk_events)
+        indexed: list[tuple[float, int, int, dict[str, Any]]] = [
+            (self._event_epoch(ev), 0, idx, ev) for idx, ev in enumerate(disk_events)
+        ]
+        for idx, ev in enumerate(pending_events):
             if not isinstance(ev, dict):
                 continue
             key = self._event_dedup_key(ev)
-            if key in seen:
+            if disk_counts[key] > 0:
+                disk_counts[key] -= 1
                 continue
-            seen.add(key)
-            indexed.append((self._event_epoch(ev), seq_idx, ev))
-        indexed.sort(key=lambda t: (t[0], t[1]))
-        merged_events = [t[2] for t in indexed][-MAX_RECENT_EVENTS:]
+            indexed.append((self._event_epoch(ev), 1, idx, ev))
+        indexed.sort(key=lambda t: (t[0], t[1], t[2]))
+        merged_events = [t[3] for t in indexed][-MAX_RECENT_EVENTS:]
         return {
             "version": HOOK_STORE_VERSION, "updated_at": _now_iso(),
             "sessions": merged_sessions, "recent_events": merged_events,
@@ -348,12 +354,17 @@ class HookStateStore:
         with self._lock:
             self._cancel_timer_locked()
             old_sessions = dict(self._state.get("sessions") or {})
+            for sid, entry in self._pending_sessions.items():
+                cur = old_sessions.get(sid)
+                if not isinstance(cur, dict) or self._event_epoch(entry) >= self._event_epoch(cur):
+                    old_sessions[sid] = entry
             old_events = list(self._state.get("recent_events") or [])
             self.run_dir = new_run_dir
             self.store_path = new_run_dir / LIVE_HOOKS_FILE
             hydrated = self._hydrate()
-            self._state = self._merge_states(hydrated, old_events, mem_sessions=old_sessions)
-            self._pending_events = list(old_events) if self._persist_error else []
+            self._pending_sessions = dict(old_sessions)
+            self._pending_events = list(old_events)[-MAX_RECENT_EVENTS:]
+            self._state = self._merge_states(hydrated, self._pending_events, pending_sessions=self._pending_sessions)
             if self._state["recent_events"] or self._state["sessions"]:
                 self._flush_now_locked()
 
@@ -375,12 +386,17 @@ class HookStateStore:
                 self._persist_error = f"Corrupted/unreadable hooks file: {self.store_path} (refusing to overwrite)"
             else:
                 if disk_st == "OK" and self._persist_error:
-                    self._state = self._merge_states(self._hydrate_from_raw(disk_raw), self._pending_events)
+                    self._state = self._merge_states(
+                        self._hydrate_from_raw(disk_raw), self._pending_events, pending_sessions=self._pending_sessions
+                    )
                 self._persist_error = ""
             prev = self._state["sessions"].get(session_id) or {}
             entry["state_started_at"] = (prev.get("state_started_at") if prev.get("status") == status else now_iso) or now_iso
             if not isinstance(prev, dict) or self._event_epoch(entry) >= self._event_epoch(prev):
                 self._state["sessions"][session_id] = entry
+            prev_pend = self._pending_sessions.get(session_id)
+            if not isinstance(prev_pend, dict) or self._event_epoch(entry) >= self._event_epoch(prev_pend):
+                self._pending_sessions[session_id] = entry
             self._state["recent_events"] = (self._state["recent_events"] + [entry])[-MAX_RECENT_EVENTS:]
             self._pending_events = (self._pending_events + [entry])[-MAX_RECENT_EVENTS:]
             self._state["updated_at"] = now_iso
@@ -406,8 +422,10 @@ class HookStateStore:
         if disk_st == "UNREADABLE":
             self._persist_error = f"Corrupted/unreadable hooks file: {self.store_path} (refusing to overwrite)"
             return False
-        if disk_st == "OK" and (self._persist_error or self._pending_events):
-            self._state = self._merge_states(self._hydrate_from_raw(disk_raw), self._pending_events)
+        if disk_st == "OK" and (self._persist_error or self._pending_events or self._pending_sessions):
+            self._state = self._merge_states(
+                self._hydrate_from_raw(disk_raw), self._pending_events, pending_sessions=self._pending_sessions
+            )
         try:
             write_json_atomic(self.store_path, self._state)
         except OSError as exc:
@@ -415,6 +433,7 @@ class HookStateStore:
             return False
         self._persist_error = ""
         self._pending_events = []
+        self._pending_sessions = {}
         return True
 
     def flush(self) -> None:
@@ -1421,9 +1440,17 @@ class LiveServer:
                         {"phase": m.get("phase", ""), "round": m.get("round", 0)},
                     )
                 if _changed(self.run_dir / wb.BOARD_FILENAME):
-                    self._emit_sse("board_event", {"ts": _now_iso(), "action": "board_updated", "board": wb.list_board(self.run_dir)})
+                    try:
+                        b_snap = wb.list_board(self.run_dir)
+                    except wb.BoardError as exc:
+                        b_snap = {"ok": False, "error": str(exc), "tasks": [], "by_column": {}, "findings": [], "decisions": []}
+                    self._emit_sse("board_event", {"ts": _now_iso(), "action": "board_updated", "board": b_snap})
                 if _changed(self.repo / ".agent-loop" / cop_mod.SLOTS_FILENAME):
-                    self._emit_coord("slots_updated", cop_mod.slot_status(self.repo, reclaim=False))
+                    try:
+                        s_snap = cop_mod.slot_status(self.repo, reclaim=False)
+                    except cop_mod.CoordinatorOpsError as exc:
+                        s_snap = {"ok": False, "error": str(exc), "state": {"capacity": 1, "holders": [], "queue": []}}
+                    self._emit_coord("slots_updated", s_snap)
 
                 for j in (self._load_manifest_safe().get("jobs") or []):
                     if not isinstance(j, dict):

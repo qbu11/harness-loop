@@ -2253,6 +2253,7 @@ window.__HL_TOKEN__ = __HL_UI_TOKEN__;
           state.data.board = p.board;
           renderFindings();
           renderBoard();
+          if (p.action === "retro_completed") scheduleRefresh();
         } else {
           scheduleRefresh();
         }
