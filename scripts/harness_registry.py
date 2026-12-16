@@ -21,12 +21,13 @@ import shlex
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional, TextIO
+from typing import Any, Callable, Iterator, NoReturn, Optional, TextIO
+
+from _common import atomic_write_text, read_json_dict
 
 try:
     import fcntl
@@ -51,18 +52,11 @@ AGENT_REQUIRED_KEYS: frozenset[str] = frozenset({"id", "short", "name", "kind", 
 AGENT_ALLOWED_KEYS: frozenset[str] = AGENT_REQUIRED_KEYS | frozenset({"paths", "args", "login", "tested"})
 
 HOST_SESSION_VARS: tuple[str, ...] = (
-    "ANTIGRAVITY_AGENT",
-    "ANTIGRAVITY_CONVERSATION_ID",
-    "CLAUDECODE",
-    "CLAUDE_CODE_ENTRYPOINT",
-    "CODEX_THREAD_ID",
-    "CODEX_CI",
-    "CODEX_SANDBOX",
+    "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT", "CODEX_THREAD_ID", "CODEX_CI", "CODEX_SANDBOX",
 )
-
 AUTH_ERROR_RE = re.compile(
-    r"login|sign.?in|登录|authenticat|unauthori[sz]ed|api.?key|not logged in|token expired",
-    re.I,
+    r"login|sign.?in|登录|authenticat|unauthori[sz]ed|api.?key|not logged in|token expired", re.I
 )
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 CMD_SPECIAL_RE = re.compile(r"[\r\n&|<>^%]")
@@ -71,17 +65,28 @@ DEFAULT_TIMEOUT_MINUTES = 60.0
 DEFAULT_RETRY_COOLDOWN_SEC = 300.0
 DEFAULT_HEARTBEAT_SEC = 60.0
 MAX_CLI_PROMPT_BYTES = 20000 if os.name == "nt" else 100000
-
 PROBE_PROMPT = (
     "Create a file named probe.txt in the current directory with exact content 'ok', "
     "then reply with only: OK"
 )
 
-# ACP tool kinds that mutate workspace or execute arbitrary commands.
-_MUTATING_TOOL_KINDS = frozenset(
-    {"edit", "write", "delete", "remove", "move", "rename", "patch", "apply_patch", "create"}
-)
+_MUTATING_TOOL_KINDS = frozenset({"edit", "write", "delete", "remove", "move", "rename", "patch", "apply_patch", "create"})
 _EXEC_TOOL_KINDS = frozenset({"execute", "bash", "shell", "command", "terminal", "run"})
+_READONLY_BLOCKED_CMD_RE = re.compile(
+    r"(?:"
+    r"(?:^|[;&|]\s*)(?:/(?:usr/)?bin/)?(?:rm|mv|cp|touch|mkdir|rmdir|chmod|chown|truncate|dd|install|ln)\b"
+    r"|\bgit\s+(?:add|commit|push|reset|checkout|switch|clean|apply|am|rebase|merge|cherry-pick|revert|stash|rm|mv|tag|branch\s+-[dDmMf]|config\s+(?!--(?:get|list)))"
+    r"|\bsed\s+(?:-[A-Za-z]*i|--in-place)\b"
+    r"|\bperl\s+-[A-Za-z]*i\b"
+    r"|\btee\b"
+    r"|(?:^|[^0-9&])>{1,2}\s*(?!/dev/null\b)"
+    r"|(?:^|\s)(?:--update-snapshots|-u|--snapshot-update|--fix|--write)(?=\s|$)"
+    r"|\b(?:pip3?|uv|npm|pnpm|yarn|brew)\s+(?:install|uninstall|add|remove|upgrade|update)\b"
+    r"|\bcargo\s+fmt\b(?!.*--check)"
+    r")",
+    re.I,
+)
+_ACP_OPTION_KEYS = {"mode": ("mode",), "model": ("model",), "effort": ("thought_level", "effort", "reasoning_effort")}
 
 
 class RegistryError(Exception):
@@ -134,30 +139,27 @@ def registry_lock() -> Iterator[None]:
             if fcntl is not None:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
             elif msvcrt is not None:
-                try:
+                with contextlib.suppress(OSError):
                     lock_file.seek(0)
                     msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass
 
 
 def write_json_atomic(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".hl-reg-", suffix=".json", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_name, str(path))
-    except BaseException:
-        if os.path.exists(tmp_name):
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-        raise
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", fsync=True)
+
+
+def _require(cond: bool, message: str, code: int = 1) -> None:
+    if not cond:
+        raise RegistryError(message, code)
+
+
+def _check_cancelled(cancel_event: Optional[threading.Event]) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise RegistryError("Cancelled by user", 2)
+
+
+def _is_nonempty_str_list(val: Any, *, require_items: bool = False) -> bool:
+    return isinstance(val, list) and (bool(val) or not require_items) and all(isinstance(x, str) and x for x in val)
 
 
 def load_agents_catalog(path: Optional[Path] = None) -> list[dict[str, Any]]:
@@ -166,54 +168,45 @@ def load_agents_catalog(path: Optional[Path] = None) -> list[dict[str, Any]]:
         raw = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise RegistryError(f"Failed to load agents catalog ({target}): {exc}", 1)
-    if not isinstance(raw, list):
-        raise RegistryError("agents.json root must be a JSON array", 1)
+    _require(isinstance(raw, list), "agents.json root must be a JSON array")
     specs: list[dict[str, Any]] = []
     seen: set[str] = set()
     for idx, item in enumerate(raw):
         spec = validate_agent_spec(item, idx)
-        if spec["id"] in seen:
-            raise RegistryError(f"Duplicate agent id in agents.json: {spec['id']}", 1)
+        _require(spec["id"] not in seen, f"Duplicate agent id in agents.json: {spec['id']}")
         seen.add(spec["id"])
         specs.append(spec)
     return specs
 
 
 def validate_agent_spec(spec: Any, index: int = 0) -> dict[str, Any]:
-    if not isinstance(spec, dict):
-        raise RegistryError(f"agents.json item #{index + 1} must be an object", 1)
+    _require(isinstance(spec, dict), f"agents.json item #{index + 1} must be an object")
     missing = AGENT_REQUIRED_KEYS - set(spec)
-    if missing:
-        raise RegistryError(f"agents.json item #{index + 1} missing required keys: {', '.join(sorted(missing))}", 1)
+    _require(not missing, f"agents.json item #{index + 1} missing required keys: {', '.join(sorted(missing))}")
     unknown = set(spec) - AGENT_ALLOWED_KEYS
-    if unknown:
-        raise RegistryError(f"agents.json item {spec.get('id')} has unknown keys: {', '.join(sorted(unknown))}", 1)
-    if not isinstance(spec["id"], str) or not AGENT_ID_RE.fullmatch(spec["id"]):
-        raise RegistryError(f"Invalid agent id: {spec.get('id')!r}", 1)
-    if spec["kind"] not in VALID_KINDS:
-        raise RegistryError(f"Invalid kind for {spec['id']}: {spec['kind']!r}", 1)
+    _require(not unknown, f"agents.json item {spec.get('id')} has unknown keys: {', '.join(sorted(unknown))}")
+    _require(isinstance(spec["id"], str) and bool(AGENT_ID_RE.fullmatch(spec["id"])), f"Invalid agent id: {spec.get('id')!r}")
+    _require(spec["kind"] in VALID_KINDS, f"Invalid kind for {spec['id']}: {spec['kind']!r}")
     for key in ("short", "name"):
-        if not isinstance(spec[key], str) or not spec[key].strip():
-            raise RegistryError(f"Agent {spec['id']} field {key} must be non-empty string", 1)
-    if not isinstance(spec["find"], list) or not spec["find"] or not all(isinstance(x, str) and x for x in spec["find"]):
-        raise RegistryError(f"Agent {spec['id']} field find must be non-empty list[str]", 1)
+        _require(isinstance(spec[key], str) and bool(spec[key].strip()), f"Agent {spec['id']} field {key} must be non-empty string")
+    _require(_is_nonempty_str_list(spec["find"], require_items=True), f"Agent {spec['id']} field find must be non-empty list[str]")
     for key in ("paths", "args", "login"):
-        if key in spec and (not isinstance(spec[key], list) or not all(isinstance(x, str) and x for x in spec[key])):
-            raise RegistryError(f"Agent {spec['id']} field {key} must be list[str]", 1)
+        _require(key not in spec or _is_nonempty_str_list(spec[key]), f"Agent {spec['id']} field {key} must be list[str]")
     return dict(spec)
 
 
 def validate_registry(raw: Any) -> dict[str, Any]:
-    if not isinstance(raw, dict):
-        raise RegistryError("Registry config must be a JSON object", 1)
-    members = raw.get("members")
-    tested = raw.get("tested")
-    scenes = raw.get("scenes")
-    if not isinstance(members, dict) or not isinstance(tested, dict) or not isinstance(scenes, dict):
-        raise RegistryError("Registry config missing members / tested / scenes sections", 1)
+    _require(isinstance(raw, dict), "Registry config must be a JSON object")
+    members, tested, scenes = raw.get("members"), raw.get("tested"), raw.get("scenes")
+    _require(
+        isinstance(members, dict) and isinstance(tested, dict) and isinstance(scenes, dict),
+        "Registry config missing members / tested / scenes sections",
+    )
     for name, m in members.items():
-        if not isinstance(m, dict) or m.get("kind") not in VALID_KINDS or not isinstance(m.get("cmd"), list) or not m["cmd"]:
-            raise RegistryError(f"Invalid member entry {name!r} in registry", 1)
+        _require(
+            isinstance(m, dict) and m.get("kind") in VALID_KINDS and isinstance(m.get("cmd"), list) and bool(m["cmd"]),
+            f"Invalid member entry {name!r} in registry",
+        )
     return {"members": members, "tested": tested, "scenes": scenes}
 
 
@@ -224,9 +217,7 @@ def load_registry(auto_scan: bool = False) -> dict[str, Any]:
             return validate_registry(json.loads(path.read_text(encoding="utf-8")))
         except ValueError as exc:
             raise RegistryError(f"Corrupted registry file ({path}): {exc}", 1)
-    if auto_scan:
-        return scan_local_harnesses()["registry"]
-    return {"members": {}, "tested": {}, "scenes": {}}
+    return scan_local_harnesses()["registry"] if auto_scan else {"members": {}, "tested": {}, "scenes": {}}
 
 
 def save_registry(reg: dict[str, Any]) -> None:
@@ -234,18 +225,8 @@ def save_registry(reg: dict[str, Any]) -> None:
 
 
 def load_runtime_state() -> dict[str, Any]:
-    path = state_path()
-    if path.exists():
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                return {
-                    "rounds": dict(raw.get("rounds") or {}),
-                    "failed": dict(raw.get("failed") or {}),
-                }
-        except (OSError, ValueError):
-            pass
-    return {"rounds": {}, "failed": {}}
+    raw = read_json_dict(state_path())
+    return {"rounds": dict(raw.get("rounds") or {}), "failed": dict(raw.get("failed") or {})}
 
 
 def save_runtime_state(state: dict[str, Any]) -> None:
@@ -255,10 +236,8 @@ def save_runtime_state(state: dict[str, Any]) -> None:
 def retry_cooldown_seconds() -> float:
     raw = os.environ.get("HARNESS_LOOP_RETRY_COOLDOWN")
     if raw is not None:
-        try:
+        with contextlib.suppress(ValueError):
             return max(0.0, float(raw))
-        except ValueError:
-            pass
     return DEFAULT_RETRY_COOLDOWN_SEC
 
 
@@ -279,23 +258,17 @@ def note_member_success(name: str, session_key: str = "", round_no: int = 0) -> 
 
 
 def check_member_cooldown(name: str, force: bool = False) -> Optional[dict[str, Any]]:
-    if force:
-        return None
-    cooldown = retry_cooldown_seconds()
+    cooldown = 0.0 if force else retry_cooldown_seconds()
     if cooldown <= 0:
         return None
-    st = load_runtime_state()
-    rec = st["failed"].get(name)
+    rec = load_runtime_state()["failed"].get(name)
     if not isinstance(rec, dict):
         return None
     elapsed = time.time() - float(rec.get("at", 0.0))
     if 0.0 <= elapsed < cooldown:
         return {
-            "member": name,
-            "elapsed_sec": int(elapsed),
-            "cooldown_sec": int(cooldown),
-            "remaining_sec": max(1, int(cooldown - elapsed)),
-            "why": str(rec.get("why") or "recent failure"),
+            "member": name, "elapsed_sec": int(elapsed), "cooldown_sec": int(cooldown),
+            "remaining_sec": max(1, int(cooldown - elapsed)), "why": str(rec.get("why") or "recent failure"),
         }
     return None
 
@@ -303,20 +276,15 @@ def check_member_cooldown(name: str, force: bool = False) -> Optional[dict[str, 
 def detect_host_member(reg: dict[str, Any], explicit: Optional[str] = None) -> Optional[str]:
     if explicit is not None:
         cleaned = explicit.strip()
-        if cleaned in ("", "none"):
-            return None
-        return "agy" if cleaned == "antigravity" else cleaned
-    candidates: list[str] = []
-    if os.environ.get("ANTIGRAVITY_AGENT") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
-        candidates.extend(["agy", "antigravity"])
-    if os.environ.get("CLAUDECODE") or os.environ.get("CLAUDE_CODE_ENTRYPOINT"):
-        candidates.append("claude")
-    if os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_CI") or os.environ.get("CODEX_SANDBOX"):
-        candidates.append("codex")
-    for cand in candidates:
-        if cand in reg.get("members", {}):
-            return cand
-    return candidates[0] if candidates else None
+        return None if cleaned in ("", "none") else ("agy" if cleaned == "antigravity" else cleaned)
+    rules = (
+        (("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID"), ("agy", "antigravity")),
+        (("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"), ("claude",)),
+        (("CODEX_THREAD_ID", "CODEX_CI", "CODEX_SANDBOX"), ("codex",)),
+    )
+    candidates = [n for envs, names in rules if any(os.environ.get(v) for v in envs) for n in names]
+    members = reg.get("members", {})
+    return next((c for c in candidates if c in members), candidates[0] if candidates else None)
 
 
 # ---------- Binary Resolution & Scanning ----------
@@ -343,6 +311,29 @@ def resolve_member_executable(member: dict[str, Any]) -> str:
     return resolve_newest_path(cmd0) or shutil.which(cmd0) or cmd0
 
 
+def _find_agent_command(agent: dict[str, Any]) -> Optional[str]:
+    return next((p for p in map(shutil.which, agent["find"]) if p), None) or next(
+        (pat for pat in agent.get("paths", []) if resolve_newest_path(pat)), None
+    )
+
+
+def _scan_unregistered_acp_bins(catalog: list[dict[str, Any]]) -> list[str]:
+    programs: set[str] = set()
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        if folder and os.path.isdir(folder):
+            with contextlib.suppress(OSError):
+                for item in os.listdir(folder):
+                    if os.name == "nt":
+                        stem, ext = os.path.splitext(item)
+                        if ext.lower() in (".exe", ".cmd", ".bat", ".ps1", ".com"):
+                            programs.add(stem.lower())
+                    else:
+                        programs.add(item)
+    known = {n for a in catalog for n in a["find"]} | {a["id"] for a in catalog}
+    known_aliases = known | {f"{n}-acp" for n in known} | {f"acp-{n}" for n in known}
+    return sorted(n for n in programs - known_aliases if n.endswith("-acp") or n.startswith("acp-"))
+
+
 def scan_local_harnesses(catalog_path: Optional[Path] = None) -> dict[str, Any]:
     """Scan local PATH and known app locations for all 15+ built-in CLI/ACP agents."""
     catalog = load_agents_catalog(catalog_path)
@@ -351,109 +342,55 @@ def scan_local_harnesses(catalog_path: Optional[Path] = None) -> dict[str, Any]:
     with registry_lock():
         reg = load_registry(auto_scan=False)
         for agent in catalog:
-            found_bin = next((p for p in map(shutil.which, agent["find"]) if p), None)
-            saved_cmd = found_bin
-            for pattern in agent.get("paths", []):
-                if not found_bin:
-                    matched = resolve_newest_path(pattern)
-                    if matched:
-                        found_bin = matched
-                        saved_cmd = pattern
-            if not (found_bin and saved_cmd):
+            saved_cmd = _find_agent_command(agent)
+            if not saved_cmd:
                 continue
-            aid = agent["id"]
+            aid, full_cmd = agent["id"], [saved_cmd] + list(agent.get("args", []))
             if aid not in reg["members"]:
-                entry: dict[str, Any] = {
-                    "kind": agent["kind"],
-                    "cmd": [saved_cmd] + list(agent.get("args", [])),
-                    "label": agent["name"],
-                    "short": agent["short"],
-                }
+                entry: dict[str, Any] = {"kind": agent["kind"], "cmd": full_cmd, "label": agent["name"], "short": agent["short"]}
                 if agent.get("login"):
                     entry["login"] = list(agent["login"])
                 reg["members"][aid] = entry
                 discovered.append(aid)
-            else:
-                existing = reg["members"][aid]
-                old_bin = existing["cmd"][0]
-                if not (shutil.which(old_bin) or resolve_newest_path(old_bin)):
-                    existing["cmd"] = [saved_cmd] + list(agent.get("args", []))
-                    repaired.append(aid)
+            elif not (shutil.which(reg["members"][aid]["cmd"][0]) or resolve_newest_path(reg["members"][aid]["cmd"][0])):
+                reg["members"][aid]["cmd"] = full_cmd
+                repaired.append(aid)
         save_registry(reg)
-
-    # Also detect unregistered *-acp / acp-* executables on PATH
-    programs: set[str] = set()
-    for folder in os.environ.get("PATH", "").split(os.pathsep):
-        if not folder or not os.path.isdir(folder):
-            continue
-        try:
-            for item in os.listdir(folder):
-                if os.name == "nt":
-                    stem, ext = os.path.splitext(item)
-                    if ext.lower() in (".exe", ".cmd", ".bat", ".ps1", ".com"):
-                        programs.add(stem.lower())
-                else:
-                    programs.add(item)
-        except OSError:
-            continue
-    known_names = {n for a in catalog for n in a["find"]} | {a["id"] for a in catalog}
-    known_aliases = known_names | {f"{n}-acp" for n in known_names} | {f"acp-{n}" for n in known_names}
-    unregistered_acp = sorted(
-        n for n in programs - known_aliases if n.endswith("-acp") or n.startswith("acp-")
-    )
-
-    me = detect_host_member(reg)
     return {
-        "ok": True,
-        "config_path": str(config_path()),
-        "me": me,
-        "discovered": discovered,
-        "repaired": repaired,
-        "members": reg["members"],
-        "unregistered_acp_candidates": unregistered_acp,
-        "registry": reg,
+        "ok": True, "config_path": str(config_path()), "me": detect_host_member(reg),
+        "discovered": discovered, "repaired": repaired, "members": reg["members"],
+        "unregistered_acp_candidates": _scan_unregistered_acp_bins(catalog), "registry": reg,
     }
 
 
+def _env_file_perm_warning(ep: Path, msg: str) -> Optional[str]:
+    if os.name == "posix":
+        with contextlib.suppress(OSError):
+            if ep.stat().st_mode & 0o077:
+                return msg
+    return None
+
+
 def add_member(
-    name: str,
-    kind: str,
-    cmd: list[str],
-    *,
-    model: str = "",
-    effort: str = "",
-    env_file: str = "",
-    short: str = "",
-    label: str = "",
+    name: str, kind: str, cmd: list[str], *,
+    model: str = "", effort: str = "", env_file: str = "", short: str = "", label: str = "",
 ) -> dict[str, Any]:
-    if not MEMBER_NAME_RE.fullmatch(name) or name in ("default", "none"):
-        raise RegistryError(f"Invalid member name: {name!r}", 1)
-    if kind not in VALID_KINDS:
-        raise RegistryError(f"Invalid kind {kind!r}; valid: {', '.join(VALID_KINDS)}", 1)
-    if not cmd or not cmd[0].strip():
-        raise RegistryError("Command must not be empty", 1)
-    if effort and effort not in VALID_EFFORTS:
-        raise RegistryError(f"Invalid effort {effort!r}; valid: {', '.join(e for e in VALID_EFFORTS if e)}", 1)
+    _require(bool(MEMBER_NAME_RE.fullmatch(name)) and name not in ("default", "none"), f"Invalid member name: {name!r}")
+    _require(kind in VALID_KINDS, f"Invalid kind {kind!r}; valid: {', '.join(VALID_KINDS)}")
+    _require(bool(cmd and cmd[0].strip()), "Command must not be empty")
+    _require(not effort or effort in VALID_EFFORTS, f"Invalid effort {effort!r}; valid: {', '.join(e for e in VALID_EFFORTS if e)}")
     warnings: list[str] = []
     if env_file:
         ep = Path(env_file).expanduser()
         if not ep.is_file():
             warnings.append(f"env_file does not exist yet: {ep}")
-        elif os.name == "posix" and (ep.stat().st_mode & 0o077):
-            warnings.append(f"env_file {ep} has broad permissions; run chmod 600")
-    resolved0 = shutil.which(cmd[0]) or os.path.expanduser(cmd[0])
+        elif warn := _env_file_perm_warning(ep, f"env_file {ep} has broad permissions; run chmod 600"):
+            warnings.append(warn)
     entry: dict[str, Any] = {
-        "kind": kind,
-        "cmd": [resolved0] + list(cmd[1:]),
-        "short": short or name,
-        "label": label or name,
+        "kind": kind, "cmd": [shutil.which(cmd[0]) or os.path.expanduser(cmd[0])] + list(cmd[1:]),
+        "short": short or name, "label": label or name,
+        **{k: v for k, v in (("model", model), ("effort", effort), ("env_file", env_file)) if v},
     }
-    if model:
-        entry["model"] = model
-    if effort:
-        entry["effort"] = effort
-    if env_file:
-        entry["env_file"] = env_file
     with registry_lock():
         reg = load_registry(auto_scan=False)
         reg["members"][name] = entry
@@ -486,55 +423,55 @@ def reset_registry() -> dict[str, Any]:
 
 
 def build_member_env(
-    member: dict[str, Any],
-    *,
-    base_env: Optional[dict[str, str]] = None,
-    increment_depth: bool = True,
+    member: dict[str, Any], *, base_env: Optional[dict[str, str]] = None, increment_depth: bool = True
 ) -> tuple[dict[str, str], list[str]]:
     """Strip host session vars, increment loop depth, and load optional --env-file."""
     env = dict(os.environ if base_env is None else base_env)
     warnings: list[str] = []
     for var in HOST_SESSION_VARS:
         env.pop(var, None)
-
     if increment_depth:
-        raw_depth = env.get("HARNESS_LOOP_DEPTH") or env.get("AGY_LOOP_DEPTH") or "0"
         try:
-            next_depth = int(raw_depth) + 1
+            next_depth = int(env.get("HARNESS_LOOP_DEPTH") or env.get("AGY_LOOP_DEPTH") or "0") + 1
         except ValueError:
             next_depth = 1
-        env["HARNESS_LOOP_DEPTH"] = str(next_depth)
-        env["AGY_LOOP_DEPTH"] = str(next_depth)
-
+        env["HARNESS_LOOP_DEPTH"] = env["AGY_LOOP_DEPTH"] = str(next_depth)
     if os.name == "nt":
         env.setdefault("PYTHONUTF8", "1")
         env.setdefault("PYTHONIOENCODING", "utf-8")
-
-    env_file = (member.get("env_file") or "").strip()
-    if env_file:
+    if env_file := (member.get("env_file") or "").strip():
         ep = Path(env_file).expanduser()
-        if not ep.is_file():
-            raise RegistryError(f"env_file not found: {ep}", 1)
-        if os.name == "posix":
-            try:
-                if ep.stat().st_mode & 0o077:
-                    warnings.append(f"env_file {ep} is group/world readable; recommend chmod 600")
-            except OSError:
-                pass
+        _require(ep.is_file(), f"env_file not found: {ep}")
+        if warn := _env_file_perm_warning(ep, f"env_file {ep} is group/world readable; recommend chmod 600"):
+            warnings.append(warn)
         for raw_line in ep.read_text(encoding="utf-8").splitlines():
-            stripped = raw_line.strip()
-            if not stripped or stripped.startswith("#"):
+            s = raw_line.strip()
+            if not s or s.startswith("#"):
                 continue
-            if stripped.startswith("export "):
-                stripped = stripped[len("export "):].strip()
-            key, eq, val = stripped.partition("=")
-            key = key.strip()
-            val = val.strip()
+            s = s[7:].strip() if s.startswith("export ") else s
+            key, eq, val = s.partition("=")
+            key, val = key.strip(), val.strip()
             if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
                 val = val[1:-1]
             if eq and key and not key.startswith("#"):
                 env[key] = val
     return env, warnings
+
+
+def _prepare_env_and_log(member: dict[str, Any], log: TextIO) -> tuple[dict[str, str], list[str]]:
+    env, warnings = build_member_env(member)
+    if warnings:
+        for w in warnings:
+            log.write(f"[warn] {w}\n")
+        log.flush()
+    return env, warnings
+
+
+def _close_quietly(*handles: Any) -> None:
+    for h in handles:
+        if h is not None:
+            with contextlib.suppress(OSError, ValueError):
+                h.close()
 
 
 def _strip_ansi(text: str) -> str:
@@ -549,16 +486,15 @@ def _normalize_launch_cmd(args: list[str]) -> list[str]:
     if os.name != "nt" or not args:
         return args
     prog = args[0]
-    resolved = shutil.which(prog) if not os.path.isfile(prog) else prog
-    target = resolved or prog
+    target = (prog if os.path.isfile(prog) else shutil.which(prog)) or prog
     low = target.lower()
     if low.endswith((".cjs", ".mjs", ".js")):
         return [shutil.which("node") or "node", target, *args[1:]]
     if low.endswith(".ps1"):
         sibling = target[:-4] + ".cmd"
-        if os.path.isfile(sibling):
-            return [sibling, *args[1:]]
-        return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", target, *args[1:]]
+        return [sibling, *args[1:]] if os.path.isfile(sibling) else [
+            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", target, *args[1:]
+        ]
     return [target, *args[1:]]
 
 
@@ -567,52 +503,27 @@ def _terminate_process(proc: subprocess.Popen[str]) -> None:
         return
     if os.name == "nt":
         try:
-            subprocess.run(
-                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-            )
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
         except OSError:
-            try:
+            with contextlib.suppress(OSError):
                 proc.kill()
-            except OSError:
-                pass
-        try:
+        with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(3)
-        except subprocess.TimeoutExpired:
-            pass
         return
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except OSError:
+    for sig, fallback, wait_sec in ((signal.SIGTERM, proc.terminate, 3), (signal.SIGKILL, proc.kill, 2)):
         try:
-            proc.terminate()
+            os.killpg(proc.pid, sig)
         except OSError:
-            pass
-    try:
-        proc.wait(3)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except OSError:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-    try:
-        proc.wait(2)
-    except subprocess.TimeoutExpired:
-        pass
+            with contextlib.suppress(OSError):
+                fallback()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(wait_sec)
+            return
 
 
 def _log_slice(log: TextIO, start: int, max_chars: Optional[int] = None) -> str:
-    try:
+    with contextlib.suppress(OSError):
         log.flush()
-    except OSError:
-        pass
     name = getattr(log, "name", None)
     if isinstance(name, str) and os.path.exists(name):
         with open(name, encoding="utf-8", errors="replace") as f:
@@ -636,72 +547,78 @@ def _extract_json_object(text: str) -> dict[str, Any]:
     cleaned = (text or "").strip()
     if not cleaned:
         return {}
-    try:
+    with contextlib.suppress(ValueError):
         parsed = json.loads(cleaned)
         if isinstance(parsed, dict):
             return parsed
-    except ValueError:
-        pass
     decoder = json.JSONDecoder()
     pos = len(cleaned)
-    while True:
-        idx = cleaned.rfind("{", 0, pos)
-        if idx == -1:
-            return {}
-        try:
+    while (idx := cleaned.rfind("{", 0, pos)) != -1:
+        with contextlib.suppress(ValueError):
             obj, _ = decoder.raw_decode(cleaned, idx)
             if isinstance(obj, dict):
                 return obj
-        except ValueError:
-            pass
         pos = idx
+    return {}
 
 
 def _prepare_cli_prompt(prompt: str, cmd: Optional[list[str]] = None) -> tuple[str, Optional[str]]:
-    needs_file = len(prompt.encode("utf-8")) > MAX_CLI_PROMPT_BYTES
-    if not needs_file and os.name == "nt" and cmd:
-        target = _normalize_launch_cmd(cmd)[0].lower()
-        if target.endswith((".cmd", ".bat")) and CMD_SPECIAL_RE.search(prompt):
-            needs_file = True
+    needs_file = len(prompt.encode("utf-8")) > MAX_CLI_PROMPT_BYTES or (
+        os.name == "nt" and bool(cmd)
+        and _normalize_launch_cmd(cmd or [])[0].lower().endswith((".cmd", ".bat"))
+        and bool(CMD_SPECIAL_RE.search(prompt))
+    )
     if not needs_file:
         return prompt, None
     fd, path = tempfile.mkstemp(prefix="hl-prompt-", suffix=".txt")
     os.close(fd)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(prompt)
-    return (
-        f"The complete prompt is saved at {path}. Read that file first and follow every instruction exactly.",
-        path,
+    Path(path).write_text(prompt, encoding="utf-8")
+    return (f"The complete prompt is saved at {path}. Read that file first and follow every instruction exactly.", path)
+
+
+@contextlib.contextmanager
+def _cli_prompt_arg(prompt: Optional[str], cmd: Optional[list[str]] = None) -> Iterator[str]:
+    cli_prompt, temp_prompt = _prepare_cli_prompt(prompt or "", cmd)
+    try:
+        yield cli_prompt
+    finally:
+        if temp_prompt and os.path.exists(temp_prompt):
+            os.unlink(temp_prompt)
+
+
+def _drain_pipe(stream: TextIO, chunks: list[str]) -> None:
+    with contextlib.suppress(OSError, ValueError):
+        while chunk := stream.read(4096):
+            chunks.append(chunk)
+
+
+def _feed_stdin(stream: TextIO, data: str) -> None:
+    with contextlib.suppress(OSError, ValueError):
+        if data:
+            stream.write(data)
+        stream.flush()
+    _close_quietly(stream)
+
+
+def _spawn_text_proc(
+    args: list[str], *, cwd: str, env: dict[str, str], stdin_pipe: bool, stderr: TextIO
+) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        _normalize_launch_cmd(args), cwd=cwd, env=env,
+        stdin=subprocess.PIPE if stdin_pipe else subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=stderr,
+        text=True, encoding="utf-8", errors="replace", start_new_session=(os.name == "posix"),
     )
 
 
 def _run_subprocess(
-    args: list[str],
-    *,
-    cwd: str,
-    env: dict[str, str],
-    stdin_data: Optional[str],
-    stderr: TextIO,
-    timeout: float,
-    on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
+    args: list[str], *, cwd: str, env: dict[str, str], stdin_data: Optional[str], stderr: TextIO,
+    timeout: float, on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> tuple[int, str]:
-    if cancel_event is not None and cancel_event.is_set():
-        raise RegistryError("Cancelled by user", 2)
-    launch = _normalize_launch_cmd(args)
+    _check_cancelled(cancel_event)
     try:
-        proc = subprocess.Popen(
-            launch,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=stderr,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            start_new_session=(os.name == "posix"),
-        )
+        proc = _spawn_text_proc(args, cwd=cwd, env=env, stdin_pipe=(stdin_data is not None), stderr=stderr)
     except OSError as err:
         if err.errno == errno.E2BIG or getattr(err, "winerror", None) == 206:
             raise RegistryError("Prompt exceeds OS command-line length limit", 1)
@@ -712,56 +629,23 @@ def _run_subprocess(
         if cancel_event is None:
             stdout, _ = proc.communicate(stdin_data, timeout=timeout)
             return proc.returncode, stdout or ""
-
+        assert proc.stdout is not None
         stdout_chunks: list[str] = []
-
-        def _read_stdout() -> None:
-            assert proc.stdout is not None
-            try:
-                while True:
-                    chunk = proc.stdout.read(4096)
-                    if not chunk:
-                        break
-                    stdout_chunks.append(chunk)
-            except (OSError, ValueError):
-                pass
-
-        reader = threading.Thread(target=_read_stdout, daemon=True)
+        reader = threading.Thread(target=_drain_pipe, args=(proc.stdout, stdout_chunks), daemon=True)
         reader.start()
-
-        writer: Optional[threading.Thread] = None
+        writer = None
         if stdin_data is not None:
-            def _write_stdin() -> None:
-                assert proc.stdin is not None
-                try:
-                    if stdin_data:
-                        proc.stdin.write(stdin_data)
-                    proc.stdin.flush()
-                except (OSError, ValueError):
-                    pass
-                finally:
-                    try:
-                        proc.stdin.close()
-                    except (OSError, ValueError):
-                        pass
-
-            writer = threading.Thread(target=_write_stdin, daemon=True)
+            assert proc.stdin is not None
+            writer = threading.Thread(target=_feed_stdin, args=(proc.stdin, stdin_data), daemon=True)
             writer.start()
-
         deadline_at = time.monotonic() + max(0.0, timeout)
         while True:
-            if cancel_event.is_set():
-                _terminate_process(proc)
-                raise RegistryError("Cancelled by user", 2)
-            remaining = deadline_at - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(launch, timeout)
-            try:
+            _check_cancelled(cancel_event)
+            if (remaining := deadline_at - time.monotonic()) <= 0:
+                raise subprocess.TimeoutExpired(args, timeout)
+            with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=min(0.2, remaining))
                 break
-            except subprocess.TimeoutExpired:
-                continue
-
         if writer is not None:
             writer.join(timeout=1.0)
         reader.join(timeout=2.0)
@@ -770,28 +654,53 @@ def _run_subprocess(
         _terminate_process(proc)
         raise
     finally:
-        for pipe in (proc.stdin, proc.stdout):
-            if pipe is not None:
-                try:
-                    pipe.close()
-                except (OSError, ValueError):
-                    pass
+        _close_quietly(proc.stdin, proc.stdout)
+
+
+def _extend_flags(args: list[str], *pairs: tuple[str, Any]) -> None:
+    for flag, val in pairs:
+        if val:
+            args.extend((flag, str(val)))
+
+
+def _invoke_json_cli(
+    member: dict[str, Any], args: list[str], *, folder: str, stdin_data: Optional[str], log: TextIO,
+    timeout: float, env: Optional[dict[str, str]] = None, warnings: Optional[list[str]] = None,
+    on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> tuple[dict[str, Any], str, str, list[str]]:
+    if env is None or warnings is None:
+        env, warnings = _prepare_env_and_log(member, log)
+    start = log.tell()
+    _, stdout = _run_subprocess(
+        args, cwd=folder, env=env, stdin_data=stdin_data, stderr=log, timeout=timeout,
+        on_process=on_process, cancel_event=cancel_event,
+    )
+    log_tail = _log_tail(log, start)
+    tail = _strip_ansi(stdout).strip()[-400:] or log_tail
+    return _extract_json_object(stdout), tail, log_tail, warnings
+
+
+def _raise_cli_error(prefix: str, tail: str, *, check_auth: bool = False) -> NoReturn:
+    msg_prefix = "Authentication required: " if (check_auth and AUTH_ERROR_RE.search(tail)) else prefix
+    raise RegistryError(msg_prefix + (tail or "check log"), 2)
+
+
+def _result_dict(answer: str, session: str, warnings: list[str], problems: Optional[list[str]] = None, **extra: Any) -> dict[str, Any]:
+    return {"answer": answer, "session": session, "problems": [] if problems is None else problems, "warnings": warnings, **extra}
 
 
 def _format_acp_error(error: Any) -> str:
     if not isinstance(error, dict):
         return str(error)
-    parts: list[str] = []
     msg = str(error.get("message") or "").strip()
-    if msg:
-        parts.append(msg)
+    parts = [msg] if msg else []
     data = error.get("data")
-    if isinstance(data, str) and data.strip() and data.strip() not in msg:
-        parts.append(data.strip())
-    elif isinstance(data, dict):
-        details = data.get("details") or data.get("detail") or data.get("reason")
-        if isinstance(details, str) and details.strip() and details.strip() not in msg:
-            parts.append(details.strip())
+    detail = data if isinstance(data, str) else (
+        (data.get("details") or data.get("detail") or data.get("reason")) if isinstance(data, dict) else None
+    )
+    if isinstance(detail, str) and detail.strip() and detail.strip() not in msg:
+        parts.append(detail.strip())
     return "; ".join(parts) if parts else json.dumps(error, ensure_ascii=False)
 
 
@@ -799,50 +708,30 @@ def _format_acp_error(error: Any) -> str:
 
 
 def call_codex(
-    member: dict[str, Any],
-    model: str,
-    effort: str,
-    folder: str,
-    prompt: Optional[str],
-    write: bool,
-    exec_allowed: bool,
-    resume: Optional[str],
-    log: TextIO,
-    deadline: float,
-    *,
-    on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
+    member: dict[str, Any], model: str, effort: str, folder: str, prompt: Optional[str],
+    write: bool, exec_allowed: bool, resume: Optional[str], log: TextIO, deadline: float,
+    *, on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
-    sandbox = "workspace-write" if write else "read-only"
+    del exec_allowed
     fd, out = tempfile.mkstemp(prefix="hl-codex-answer.", suffix=".md")
     os.close(fd)
-    env, env_warnings = build_member_env(member)
-    for w in env_warnings:
-        log.write(f"[warn] {w}\n")
-    if env_warnings:
-        log.flush()
+    env, env_warnings = _prepare_env_and_log(member, log)
     try:
         args = (
-            list(member["cmd"])
-            + ["exec"]
-            + (["resume"] if resume else [])
-            + ["--skip-git-repo-check", "-c", f"sandbox_mode={json.dumps(sandbox)}"]
+            list(member["cmd"]) + ["exec"] + (["resume"] if resume else [])
+            + ["--skip-git-repo-check", "-c", f"sandbox_mode={json.dumps('workspace-write' if write else 'read-only')}"]
         )
-        if model:
-            args += ["-c", f"model={json.dumps(model)}"]
-        if effort:
-            args += ["-c", f"model_reasoning_effort={json.dumps(effort)}"]
+        _extend_flags(
+            args,
+            ("-c", f"model={json.dumps(model)}" if model else ""),
+            ("-c", f"model_reasoning_effort={json.dumps(effort)}" if effort else ""),
+        )
         args += ["-o", out] + ([resume] if resume else []) + ["-"]
         start = log.tell()
         rc, stdout = _run_subprocess(
-            args,
-            cwd=folder,
-            env=env,
-            stdin_data=prompt or "",
-            stderr=log,
-            timeout=max(1.0, deadline - time.time()),
-            on_process=on_process,
-            cancel_event=cancel_event,
+            args, cwd=folder, env=env, stdin_data=prompt or "", stderr=log,
+            timeout=max(1.0, deadline - time.time()), on_process=on_process, cancel_event=cancel_event,
         )
         header = _strip_ansi(_log_slice(log, start, 65536))
         file_answer = Path(out).read_text(encoding="utf-8", errors="replace") if os.path.exists(out) else ""
@@ -851,287 +740,115 @@ def call_codex(
         if os.path.exists(out):
             os.unlink(out)
     if (rc != 0 and not file_answer.strip()) or not answer.strip():
-        tail = _log_tail(log, start) or _strip_ansi(stdout).strip()[-400:]
-        needs_login = bool(AUTH_ERROR_RE.search(tail))
-        prefix = "Authentication required: " if needs_login else f"Codex failed (exit {rc}): "
-        raise RegistryError(prefix + (tail or "check log"), 2)
+        _raise_cli_error(f"Codex failed (exit {rc}): ", _log_tail(log, start) or _strip_ansi(stdout).strip()[-400:], check_auth=True)
     found = re.search(r"^session id: (\S+)", header, re.M)
-    return {
-        "answer": answer.strip(),
-        "session": resume or (found.group(1) if found else ""),
-        "problems": [],
-        "warnings": env_warnings,
-    }
+    return _result_dict(answer.strip(), resume or (found.group(1) if found else ""), env_warnings)
 
 
 def call_claude(
-    member: dict[str, Any],
-    model: str,
-    effort: str,
-    folder: str,
-    prompt: Optional[str],
-    write: bool,
-    exec_allowed: bool,
-    resume: Optional[str],
-    log: TextIO,
-    deadline: float,
-    *,
-    on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
+    member: dict[str, Any], model: str, effort: str, folder: str, prompt: Optional[str],
+    write: bool, exec_allowed: bool, resume: Optional[str], log: TextIO, deadline: float,
+    *, on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
-    env, env_warnings = build_member_env(member)
-    for w in env_warnings:
-        log.write(f"[warn] {w}\n")
-    if env_warnings:
-        log.flush()
+    del exec_allowed
     args = list(member["cmd"]) + ["-p", "--output-format", "json"]
-    if model:
-        args += ["--model", model]
-    if effort:
-        args += ["--effort", effort]
-    if resume:
-        args += ["--resume", resume]
+    _extend_flags(args, ("--model", model), ("--effort", effort), ("--resume", resume))
     if not write:
         args += ["--permission-mode", "plan"]
     elif os.name == "nt":
         args += ["--permission-mode", "bypassPermissions"]
     else:
-        box = {"sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True}}
-        args += ["--permission-mode", "acceptEdits", "--settings", json.dumps(box)]
-    start = log.tell()
-    _, stdout = _run_subprocess(
-        args,
-        cwd=folder,
-        env=env,
-        stdin_data=prompt or "",
-        stderr=log,
-        timeout=max(1.0, deadline - time.time()),
-        on_process=on_process,
-        cancel_event=cancel_event,
+        args += ["--permission-mode", "acceptEdits", "--settings", json.dumps({"sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True}})]
+    data, tail, _, env_warnings = _invoke_json_cli(
+        member, args, folder=folder, stdin_data=prompt or "", log=log,
+        timeout=max(1.0, deadline - time.time()), on_process=on_process, cancel_event=cancel_event,
     )
-    data = _extract_json_object(stdout)
     if not data:
-        tail = _strip_ansi(stdout).strip()[-400:] or _log_tail(log, start)
-        needs_login = bool(AUTH_ERROR_RE.search(tail))
-        prefix = "Authentication required: " if needs_login else "Claude returned no JSON result: "
-        raise RegistryError(prefix + (tail or "check log"), 2)
+        _raise_cli_error("Claude returned no JSON result: ", tail, check_auth=True)
     if data.get("is_error"):
-        text = str(data.get("result") or data)[:400]
-        prefix = "Authentication required: " if AUTH_ERROR_RE.search(text) else "Claude error: "
-        raise RegistryError(prefix + text, 2)
-    return {
-        "answer": str(data.get("result") or "").strip(),
-        "session": str(data.get("session_id") or resume or ""),
-        "problems": [],
-        "warnings": env_warnings,
-    }
+        _raise_cli_error("Claude error: ", str(data.get("result") or data)[:400], check_auth=True)
+    return _result_dict(str(data.get("result") or "").strip(), str(data.get("session_id") or resume or ""), env_warnings)
 
 
 def call_agy(
-    member: dict[str, Any],
-    model: str,
-    effort: str,
-    folder: str,
-    prompt: Optional[str],
-    write: bool,
-    exec_allowed: bool,
-    resume: Optional[str],
-    log: TextIO,
-    deadline: float,
-    *,
-    on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
+    member: dict[str, Any], model: str, effort: str, folder: str, prompt: Optional[str],
+    write: bool, exec_allowed: bool, resume: Optional[str], log: TextIO, deadline: float,
+    *, on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
-    env, env_warnings = build_member_env(member)
-    for w in env_warnings:
-        log.write(f"[warn] {w}\n")
-    if env_warnings:
-        log.flush()
-    cli_prompt, temp_prompt = _prepare_cli_prompt(prompt or "", member["cmd"])
-    try:
+    del exec_allowed
+    with _cli_prompt_arg(prompt, member["cmd"]) as cli_prompt:
         remaining_sec = max(60, int(deadline - time.time()))
         args = list(member["cmd"]) + [
-            "--output-format",
-            "json",
-            "--mode",
-            "accept-edits" if write else "plan",
-            "--print-timeout",
-            f"{remaining_sec}s",
+            "--output-format", "json", "--mode", "accept-edits" if write else "plan",
+            "--print-timeout", f"{remaining_sec}s", "--dangerously-skip-permissions" if write else "--sandbox",
         ]
-        if write:
-            args.append("--dangerously-skip-permissions")
-        else:
-            args.append("--sandbox")
-        if model:
-            args += ["--model", model]
-        if effort and not re.search(r"-(low|medium|high|xhigh|max)$", model):
-            args += ["--effort", effort]
-        if resume:
-            args += ["--conversation", resume]
-        if cli_prompt.startswith("-"):
-            args.append(f"-p={cli_prompt}")
-        else:
-            args += ["-p", cli_prompt]
-        start = log.tell()
-        _, stdout = _run_subprocess(
-            args,
-            cwd=folder,
-            env=env,
-            stdin_data=None,
-            stderr=log,
-            timeout=remaining_sec + 60.0,
-            on_process=on_process,
-            cancel_event=cancel_event,
+        eff_arg = effort if (effort and not re.search(r"-(low|medium|high|xhigh|max)$", model)) else ""
+        _extend_flags(args, ("--model", model), ("--effort", eff_arg), ("--conversation", resume))
+        args += [f"-p={cli_prompt}"] if cli_prompt.startswith("-") else ["-p", cli_prompt]
+        data, tail, log_tail, env_warnings = _invoke_json_cli(
+            member, args, folder=folder, stdin_data=None, log=log,
+            timeout=remaining_sec + 60.0, on_process=on_process, cancel_event=cancel_event,
         )
-    finally:
-        if temp_prompt and os.path.exists(temp_prompt):
-            os.unlink(temp_prompt)
-    data = _extract_json_object(stdout)
     if not data:
-        tail = _strip_ansi(stdout).strip()[-400:] or _log_tail(log, start)
-        raise RegistryError("Antigravity returned no JSON result: " + (tail or "check log"), 2)
+        _raise_cli_error("Antigravity returned no JSON result: ", tail)
     err = str(data.get("error") or "")
     if "violation of Terms" in err or "PERMISSION_DENIED" in err:
         raise RegistryError(f"Antigravity permission denied: {err[:300]}", 2)
     resp = str(data.get("response") or "").strip()
     if not resp:
-        raise RegistryError(f"Antigravity empty response ({data.get('status')}): {err[:400] or _log_tail(log, start)}", 2)
-    return {
-        "answer": resp,
-        "session": str(data.get("conversation_id") or resume or ""),
-        "problems": [],
-        "warnings": env_warnings,
-    }
+        raise RegistryError(f"Antigravity empty response ({data.get('status')}): {err[:400] or log_tail}", 2)
+    return _result_dict(resp, str(data.get("conversation_id") or resume or ""), env_warnings)
 
 
 def call_zcode(
-    member: dict[str, Any],
-    model: str,
-    effort: str,
-    folder: str,
-    prompt: Optional[str],
-    write: bool,
-    exec_allowed: bool,
-    resume: Optional[str],
-    log: TextIO,
-    deadline: float,
-    *,
-    on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
+    member: dict[str, Any], model: str, effort: str, folder: str, prompt: Optional[str],
+    write: bool, exec_allowed: bool, resume: Optional[str], log: TextIO, deadline: float,
+    *, on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
-    if model:
-        raise RegistryError("ZCode selects models in its own settings; --model override is not supported", 1)
-    env, env_warnings = build_member_env(member)
-    for w in env_warnings:
-        log.write(f"[warn] {w}\n")
-    if env_warnings:
-        log.flush()
-    builtin = os.path.join(
-        os.path.dirname(os.path.realpath(member["cmd"][0])),
-        "..",
-        "config",
-        "provider",
-        "zcode-builtin.json",
-    )
+    del effort, write, exec_allowed
+    _require(not model, "ZCode selects models in its own settings; --model override is not supported")
+    env, env_warnings = _prepare_env_and_log(member, log)
+    builtin = os.path.join(os.path.dirname(os.path.realpath(member["cmd"][0])), "..", "config", "provider", "zcode-builtin.json")
     if "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE" not in env and os.path.isfile(builtin):
         env["ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"] = os.path.realpath(builtin)
-    cli_prompt, temp_prompt = _prepare_cli_prompt(prompt or "", member["cmd"])
-    try:
+    with _cli_prompt_arg(prompt, member["cmd"]) as cli_prompt:
         args = list(member["cmd"]) + ["-p", cli_prompt, "--cwd", folder, "--json"] + (["--resume", resume] if resume else [])
-        start = log.tell()
-        _, stdout = _run_subprocess(
-            args,
-            cwd=folder,
-            env=env,
-            stdin_data=None,
-            stderr=log,
-            timeout=max(1.0, deadline - time.time()),
-            on_process=on_process,
-            cancel_event=cancel_event,
+        data, tail, _, _ = _invoke_json_cli(
+            member, args, folder=folder, stdin_data=None, log=log, env=env, warnings=env_warnings,
+            timeout=max(1.0, deadline - time.time()), on_process=on_process, cancel_event=cancel_event,
         )
-    finally:
-        if temp_prompt and os.path.exists(temp_prompt):
-            os.unlink(temp_prompt)
-    data = _extract_json_object(stdout)
     resp = str(data.get("response") or "").strip()
     if not resp:
-        tail = _strip_ansi(stdout).strip()[-400:] or _log_tail(log, start)
-        raise RegistryError("ZCode returned empty response: " + (tail or "check log"), 2)
-    return {
-        "answer": resp,
-        "session": str(data.get("sessionId") or resume or ""),
-        "problems": [],
-        "warnings": env_warnings,
-    }
+        _raise_cli_error("ZCode returned empty response: ", tail)
+    return _result_dict(resp, str(data.get("sessionId") or resume or ""), env_warnings)
 
 
 def call_openclaw(
-    member: dict[str, Any],
-    model: str,
-    effort: str,
-    folder: str,
-    prompt: Optional[str],
-    write: bool,
-    exec_allowed: bool,
-    resume: Optional[str],
-    log: TextIO,
-    deadline: float,
-    *,
-    on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
+    member: dict[str, Any], model: str, effort: str, folder: str, prompt: Optional[str],
+    write: bool, exec_allowed: bool, resume: Optional[str], log: TextIO, deadline: float,
+    *, on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
-    if resume:
-        raise RegistryError("OpenClaw headless mode does not support --resume; start a new run with summary", 1)
-    env, env_warnings = build_member_env(member)
-    for w in env_warnings:
-        log.write(f"[warn] {w}\n")
-    if env_warnings:
-        log.flush()
+    del write, exec_allowed
+    _require(not resume, "OpenClaw headless mode does not support --resume; start a new run with summary")
     args = list(member["cmd"]) + ["agent", "exec", "--message-file", "-", "--cwd", folder, "--json"]
-    if model:
-        args += ["--model", model]
-    if effort and member.get("firm"):
-        args += ["--thinking", effort]
-    start = log.tell()
-    _, stdout = _run_subprocess(
-        args,
-        cwd=folder,
-        env=env,
-        stdin_data=prompt or "",
-        stderr=log,
-        timeout=max(1.0, deadline - time.time()),
-        on_process=on_process,
-        cancel_event=cancel_event,
+    _extend_flags(args, ("--model", model), ("--thinking", effort if member.get("firm") else ""))
+    data, tail, _, env_warnings = _invoke_json_cli(
+        member, args, folder=folder, stdin_data=prompt or "", log=log,
+        timeout=max(1.0, deadline - time.time()), on_process=on_process, cancel_event=cancel_event,
     )
-    data = _extract_json_object(stdout)
     final_ans = str(data.get("final") or "").strip()
     if not final_ans:
-        why = str((data.get("error") or {}).get("message") or _strip_ansi(stdout) or _log_tail(log, start) or "check log")[:400]
+        why = str((data.get("error") or {}).get("message") or tail or "check log")[:400]
         raise RegistryError("OpenClaw returned empty response: " + why, 2)
-    return {"answer": final_ans, "session": "", "problems": [], "warnings": env_warnings}
-
-
-_READONLY_BLOCKED_CMD_RE = re.compile(
-    r"(?:"
-    r"(?:^|[;&|]\s*)(?:/(?:usr/)?bin/)?(?:rm|mv|cp|touch|mkdir|rmdir|chmod|chown|truncate|dd|install|ln)\b"
-    r"|\bgit\s+(?:add|commit|push|reset|checkout|switch|clean|apply|am|rebase|merge|cherry-pick|revert|stash|rm|mv|tag|branch\s+-[dDmMf]|config\s+(?!--(?:get|list)))"
-    r"|\bsed\s+(?:-[A-Za-z]*i|--in-place)\b"
-    r"|\bperl\s+-[A-Za-z]*i\b"
-    r"|\btee\b"
-    r"|(?:^|[^0-9&])>{1,2}\s*(?!/dev/null\b)"
-    r"|(?:^|\s)(?:--update-snapshots|-u|--snapshot-update|--fix|--write)(?=\s|$)"
-    r"|\b(?:pip3?|uv|npm|pnpm|yarn|brew)\s+(?:install|uninstall|add|remove|upgrade|update)\b"
-    r"|\bcargo\s+fmt\b(?!.*--check)"
-    r")",
-    re.I,
-)
+    return _result_dict(final_ans, "", env_warnings)
 
 
 def _extract_tool_call_cmd_text(tool_call: dict[str, Any]) -> str:
-    parts: list[str] = []
-    title = str(tool_call.get("title") or "").strip()
-    if title:
-        parts.append(title)
+    parts = [t] if (t := str(tool_call.get("title") or "").strip()) else []
     raw_in = tool_call.get("rawInput")
     if isinstance(raw_in, str) and raw_in.strip():
         parts.append(raw_in.strip())
@@ -1156,51 +873,66 @@ def _acp_permission_is_denied(tool_call: dict[str, Any], *, write: bool, exec_al
     is_exec = kind in _EXEC_TOOL_KINDS or any(tok in title for tok in ("run_command", "bash", "shell"))
     if is_exec and not exec_allowed:
         return f"no-exec read-only mode blocked command ACP tool: {kind or title}"
-    if is_exec:
-        cmd_text = _extract_tool_call_cmd_text(tool_call)
-        if cmd_text and _READONLY_BLOCKED_CMD_RE.search(cmd_text):
-            return f"read-only mode blocked potentially mutating command: {cmd_text[:160]}"
+    if is_exec and (cmd_text := _extract_tool_call_cmd_text(tool_call)) and _READONLY_BLOCKED_CMD_RE.search(cmd_text):
+        return f"read-only mode blocked potentially mutating command: {cmd_text[:160]}"
     return None
 
 
+def _acp_select_outcome(opts: list[dict[str, Any]], preferred_kinds: tuple[str, ...]) -> dict[str, Any]:
+    hit = next((o for k in preferred_kinds for o in opts if o.get("kind") == k), None)
+    return {"outcome": "selected", "optionId": hit["optionId"]} if hit else {"outcome": "cancelled"}
+
+
+def _acp_extract_options(opened: dict[str, Any]) -> tuple[dict[str, list[str]], dict[str, tuple[Optional[dict[str, Any]], list[dict[str, Any]], str, str]]]:
+    opts = opened.get("configOptions") or []
+    legacy = {
+        "mode": ("session/set_mode", "modeId", [m.get("id") for m in (opened.get("modes") or {}).get("availableModes") or []]),
+        "model": ("session/set_model", "modelId", [m.get("modelId") for m in (opened.get("models") or {}).get("availableModels") or []]),
+        "effort": ("", "", []),
+    }
+    offered_map: dict[str, tuple[Optional[dict[str, Any]], list[dict[str, Any]], str, str]] = {}
+    info: dict[str, list[str]] = {}
+    for what, aliases in _ACP_OPTION_KEYS.items():
+        option = next((o for o in opts if o.get("category") in aliases or o.get("id") in aliases), None)
+        if option:
+            have = [
+                sub for item in (option.get("options") or []) if isinstance(item, dict)
+                for sub in (item["options"] if item.get("options") else [item])
+            ]
+        else:
+            have = [{"value": v} for v in legacy[what][2] if v]
+        offered_map[what] = (option, have, legacy[what][0], legacy[what][1])
+        info[what] = [c["value"] for c in have if c.get("value")]
+    return info, offered_map
+
+
+def _acp_match_choice(have: list[dict[str, Any]], value: str, what: str) -> str:
+    low = value.lower()
+    hit = (
+        [c for c in have if value in (c.get("value"), c.get("name"))]
+        or [c for c in have if low in (str(c.get("value", "")).lower(), str(c.get("name", "")).lower())]
+        or [c for c in have if low in str(c.get("value", "")).lower()]
+    )
+    if len(hit) != 1:
+        choices_str = ", ".join(str(c.get("value")) for c in have) or "(none advertised)"
+        raise RegistryError(f"ACP {what} '{value}' did not uniquely match; available: {choices_str}", 1)
+    return str(hit[0]["value"])
+
+
 def call_acp(
-    member: dict[str, Any],
-    model: str,
-    effort: str,
-    folder: str,
-    prompt: Optional[str],
-    write: bool,
-    exec_allowed: bool,
-    resume: Optional[str],
-    log: TextIO,
-    deadline: float,
-    *,
-    on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
+    member: dict[str, Any], model: str, effort: str, folder: str, prompt: Optional[str],
+    write: bool, exec_allowed: bool, resume: Optional[str], log: TextIO, deadline: float,
+    *, on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
     """Zero-dependency JSON-RPC 2.0 Agent Client Protocol (ACP) client over stdio."""
-    if cancel_event is not None and cancel_event.is_set():
-        raise RegistryError("Cancelled by user", 2)
-    env, env_warnings = build_member_env(member)
-    for w in env_warnings:
-        log.write(f"[warn] {w}\n")
-    if env_warnings:
-        log.flush()
+    _check_cancelled(cancel_event)
+    env, env_warnings = _prepare_env_and_log(member, log)
     start = log.tell()
-    proc = subprocess.Popen(
-        _normalize_launch_cmd(list(member["cmd"])),
-        cwd=folder,
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=log,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        start_new_session=(os.name == "posix"),
-    )
+    proc = _spawn_text_proc(list(member["cmd"]), cwd=folder, env=env, stdin_pipe=True, stderr=log)
     assert proc.stdin is not None and proc.stdout is not None
     inbox: queue.Queue[Optional[str]] = queue.Queue()
+    state: dict[str, Any] = {"id": 0, "parts": [""], "mute": False, "problems": [], "at_line_start": True}
 
     def pump() -> None:
         assert proc.stdout is not None
@@ -1208,20 +940,21 @@ def call_acp(
             inbox.put(line)
         inbox.put(None)
 
-    state: dict[str, Any] = {"id": 0, "parts": [""], "mute": False, "problems": [], "at_line_start": True}
-
-    def write_log_line(line: str) -> None:
+    def end_log_line() -> None:
         if not state["at_line_start"]:
             log.write("\n")
+            log.flush()
+            state["at_line_start"] = True
+
+    def write_log_line(line: str) -> None:
+        end_log_line()
         log.write(line if line.endswith("\n") else line + "\n")
         log.flush()
-        state["at_line_start"] = True
 
     def exited_error() -> RegistryError:
         tail = _log_tail(log, start)
-        if tail and AUTH_ERROR_RE.search(tail):
-            return RegistryError("Authentication required: " + tail, 2)
-        return RegistryError("ACP agent exited unexpectedly: " + (tail or "check log"), 2)
+        prefix = "Authentication required: " if (tail and AUTH_ERROR_RE.search(tail)) else "ACP agent exited unexpectedly: "
+        return RegistryError(prefix + (tail or "check log"), 2)
 
     def send(message: dict[str, Any]) -> None:
         assert proc.stdin is not None
@@ -1232,15 +965,13 @@ def call_acp(
             raise exited_error()
 
     def handle_incoming(message: dict[str, Any]) -> None:
-        method = message.get("method")
-        params = message.get("params") or {}
+        method, params = message.get("method"), message.get("params") or {}
         if method == "session/update" and not state["mute"]:
             update = params.get("update") or {}
             kind = update.get("sessionUpdate")
             if kind == "agent_message_chunk" and (update.get("content") or {}).get("type") == "text":
-                chunk_text = str(update["content"].get("text") or "")
-                state["parts"][-1] += chunk_text
-                if chunk_text:
+                if chunk_text := str(update["content"].get("text") or ""):
+                    state["parts"][-1] += chunk_text
                     log.write(chunk_text)
                     log.flush()
                     state["at_line_start"] = chunk_text.endswith("\n")
@@ -1248,36 +979,16 @@ def call_acp(
                 write_log_line(f"[acp:tool] {update.get('kind', '')} {update.get('title', '')}")
                 state["parts"].append("")
         elif method == "session/request_permission":
-            asked = params.get("toolCall") or {}
-            opts = params.get("options") or []
-            denied_reason = _acp_permission_is_denied(asked, write=write, exec_allowed=exec_allowed)
-            if denied_reason:
-                write_log_line(f"[acp:deny] {denied_reason}")
-                state["problems"].append(denied_reason)
-                reject_opt = next(
-                    (o for k in ("reject_once", "reject_always", "deny") for o in opts if o.get("kind") == k),
-                    None,
-                )
-                outcome = (
-                    {"outcome": "selected", "optionId": reject_opt["optionId"]}
-                    if reject_opt
-                    else {"outcome": "cancelled"}
-                )
-                send({"id": message["id"], "result": {"outcome": outcome}})
+            asked, opts = params.get("toolCall") or {}, params.get("options") or []
+            if denied := _acp_permission_is_denied(asked, write=write, exec_allowed=exec_allowed):
+                write_log_line(f"[acp:deny] {denied}")
+                state["problems"].append(denied)
+                outcome = _acp_select_outcome(opts, ("reject_once", "reject_always", "deny"))
             else:
                 # Never grant blanket `allow_always` during read-only runs!
-                allow_kinds = ("allow_once", "allow_always") if write else ("allow_once",)
-                allow_opt = next(
-                    (o for k in allow_kinds for o in opts if o.get("kind") == k),
-                    None,
-                )
                 write_log_line(f"[acp:allow] {asked.get('kind', '')} {asked.get('title', '')}")
-                outcome = (
-                    {"outcome": "selected", "optionId": allow_opt["optionId"]}
-                    if allow_opt
-                    else {"outcome": "cancelled"}
-                )
-                send({"id": message["id"], "result": {"outcome": outcome}})
+                outcome = _acp_select_outcome(opts, ("allow_once", "allow_always") if write else ("allow_once",))
+            send({"id": message["id"], "result": {"outcome": outcome}})
         elif method and "id" in message:
             send({"id": message["id"], "error": {"code": -32601, "message": "method not supported by harness-loop ACP client"}})
 
@@ -1286,8 +997,7 @@ def call_acp(
         req_id = state["id"]
         send({"id": req_id, "method": method, "params": params})
         while True:
-            if cancel_event is not None and cancel_event.is_set():
-                raise RegistryError("Cancelled by user", 2)
+            _check_cancelled(cancel_event)
             if time.time() > deadline:
                 raise RegistryError("ACP request timed out", 2)
             try:
@@ -1296,45 +1006,29 @@ def call_acp(
                 continue
             if line is None:
                 raise exited_error()
-            try:
+            msg = None
+            with contextlib.suppress(ValueError):
                 msg = json.loads(line)
-            except ValueError:
-                continue
             if not isinstance(msg, dict):
                 continue
             if msg.get("id") == req_id and "method" not in msg:
                 if "error" in msg:
                     err_obj = msg["error"]
                     err_text = _format_acp_error(err_obj)
-                    needs_login = (isinstance(err_obj, dict) and err_obj.get("code") == -32000) or bool(
-                        AUTH_ERROR_RE.search(err_text)
-                    )
-                    prefix = "Authentication required: " if needs_login else f"ACP {method} rejected: "
-                    raise RegistryError(prefix + err_text[:400], 2)
+                    needs_login = (isinstance(err_obj, dict) and err_obj.get("code") == -32000) or bool(AUTH_ERROR_RE.search(err_text))
+                    raise RegistryError(("Authentication required: " if needs_login else f"ACP {method} rejected: ") + err_text[:400], 2)
                 return msg.get("result") or {}
             handle_incoming(msg)
-
-    def flatten_choices(option: dict[str, Any]) -> list[dict[str, Any]]:
-        flat: list[dict[str, Any]] = []
-        for item in option.get("options") or []:
-            if isinstance(item, dict) and item.get("options"):
-                flat.extend(item["options"])
-            elif isinstance(item, dict):
-                flat.append(item)
-        return flat
 
     try:
         if on_process is not None:
             on_process(proc)
         threading.Thread(target=pump, daemon=True).start()
-        hello = request(
-            "initialize",
-            {
-                "protocolVersion": 1,
-                "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
-                "clientInfo": {"name": "harness-loop", "version": "2.0.0"},
-            },
-        )
+        hello = request("initialize", {
+            "protocolVersion": 1,
+            "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
+            "clientInfo": {"name": "harness-loop", "version": "2.0.0"},
+        })
         where = {"cwd": folder, "mcpServers": []}
         if resume:
             caps = hello.get("agentCapabilities") or {}
@@ -1343,8 +1037,7 @@ def call_acp(
             elif caps.get("loadSession"):
                 state["mute"] = True
                 opened = request("session/load", {**where, "sessionId": resume})
-                state["mute"] = False
-                state["parts"] = [""]
+                state["mute"], state["parts"] = False, [""]
             else:
                 raise RegistryError("This ACP agent does not support session resume", 1)
             session_id = resume
@@ -1352,220 +1045,120 @@ def call_acp(
             opened = request("session/new", where)
             session_id = str(opened.get("sessionId") or "")
 
-        opts = opened.get("configOptions") or []
-        keys = {"mode": ("mode",), "model": ("model",), "effort": ("thought_level", "effort", "reasoning_effort")}
-        legacy = {
-            "mode": ("session/set_mode", "modeId", [m.get("id") for m in (opened.get("modes") or {}).get("availableModes") or []]),
-            "model": ("session/set_model", "modelId", [m.get("modelId") for m in (opened.get("models") or {}).get("availableModels") or []]),
-            "effort": ("", "", []),
-        }
-
-        def offered(what: str) -> tuple[Optional[dict[str, Any]], list[dict[str, Any]]]:
-            option = next((o for o in opts if o.get("category") in keys[what] or o.get("id") in keys[what]), None)
-            if option:
-                return option, flatten_choices(option)
-            return None, [{"value": v} for v in legacy[what][2] if v]
-
-        info = {what: [c.get("value") for c in offered(what)[1] if c.get("value")] for what in keys}
+        info, offered_map = _acp_extract_options(opened)
         write_log_line(f"[acp:info] {json.dumps(info, ensure_ascii=False)}")
+        if prompt is None:
+            return _result_dict("", session_id, env_warnings, state["problems"], info=info)
 
         def pick(what: str, value: str) -> None:
-            option, have = offered(what)
-            low = value.lower()
-            hit = (
-                [c for c in have if value in (c.get("value"), c.get("name"))]
-                or [c for c in have if low in (str(c.get("value", "")).lower(), str(c.get("name", "")).lower())]
-                or [c for c in have if low in str(c.get("value", "")).lower()]
-            )
-            if len(hit) != 1:
-                choices_str = ", ".join(str(c.get("value")) for c in have) or "(none advertised)"
-                raise RegistryError(f"ACP {what} '{value}' did not uniquely match; available: {choices_str}", 1)
+            option, have, leg_method, leg_key = offered_map[what]
+            chosen = _acp_match_choice(have, value, what)
             if option:
-                request("session/set_config_option", {"sessionId": session_id, "configId": option["id"], "value": hit[0]["value"]})
-            elif legacy[what][0]:
-                request(legacy[what][0], {"sessionId": session_id, legacy[what][1]: hit[0]["value"]})
-
-        if prompt is None:
-            return {"answer": "", "session": session_id, "problems": state["problems"], "info": info, "warnings": env_warnings}
+                request("session/set_config_option", {"sessionId": session_id, "configId": option["id"], "value": chosen})
+            elif leg_method:
+                request(leg_method, {"sessionId": session_id, leg_key: chosen})
 
         if model and (not resume or info["model"]):
             pick("model", model)
         if effort and (not resume or info["effort"]):
-            if member.get("firm") or effort in info["effort"]:
-                pick("effort", effort)
-            else:
-                write_log_line(f"[acp:effort] '{effort}' not advertised; keeping agent default")
-
+            pick("effort", effort) if (member.get("firm") or effort in info["effort"]) else write_log_line(
+                f"[acp:effort] '{effort}' not advertised; keeping agent default"
+            )
         finished = request("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]})
-        if not state["at_line_start"]:
-            log.write("\n")
-            log.flush()
-            state["at_line_start"] = True
-        stop_reason = finished.get("stopReason")
-        if stop_reason not in (None, "end_turn"):
+        end_log_line()
+        if (stop_reason := finished.get("stopReason")) not in (None, "end_turn"):
             state["problems"].append(f"ACP stopReason={stop_reason}")
         said = [p.strip() for p in state["parts"]]
-        answer = said[-1] or next((p for p in reversed(said) if p), "")
-        return {
-            "answer": answer,
-            "session": session_id,
-            "problems": state["problems"],
-            "info": info,
-            "warnings": env_warnings,
-        }
+        return _result_dict(said[-1] or next((p for p in reversed(said) if p), ""), session_id, env_warnings, state["problems"], info=info)
     finally:
-        try:
-            proc.stdin.close()
-        except OSError:
-            pass
+        _close_quietly(proc.stdin)
         _terminate_process(proc)
-        try:
-            proc.stdout.close()
-        except OSError:
-            pass
+        _close_quietly(proc.stdout)
 
 
 CALLERS: dict[str, Callable[..., dict[str, Any]]] = {
-    "codex": call_codex,
-    "claude": call_claude,
-    "agy": call_agy,
-    "zcode": call_zcode,
-    "openclaw": call_openclaw,
-    "acp": call_acp,
+    "codex": call_codex, "claude": call_claude, "agy": call_agy,
+    "zcode": call_zcode, "openclaw": call_openclaw, "acp": call_acp,
 }
 
 
+@contextlib.contextmanager
+def _open_member_log(name: str, log: Optional[TextIO], log_path: Optional[Path]) -> Iterator[tuple[TextIO, str]]:
+    if log is not None:
+        yield log, str(getattr(log, "name", ""))
+        return
+    if log_path is not None:
+        target_log = Path(log_path)
+        target_log.parent.mkdir(parents=True, exist_ok=True)
+        handle: TextIO = open(target_log, mode="w+", encoding="utf-8", buffering=1)
+        path_str = str(target_log)
+    else:
+        tmp = tempfile.NamedTemporaryFile(mode="w+", prefix=f"hl-member-{name}-", suffix=".log", delete=False, encoding="utf-8", buffering=1)
+        handle, path_str = tmp, tmp.name
+    try:
+        yield handle, path_str
+    finally:
+        with contextlib.suppress(OSError):
+            handle.flush()
+        _close_quietly(handle)
+
+
 def call_registered_member(
-    reg: dict[str, Any],
-    name: str,
-    *,
-    folder: str,
-    prompt: Optional[str],
-    write: bool = False,
-    exec_allowed: bool = True,
-    model: str = "",
-    effort: str = "",
-    firm_effort: bool = False,
-    resume: Optional[str] = None,
-    timeout_minutes: float = DEFAULT_TIMEOUT_MINUTES,
-    log: Optional[TextIO] = None,
+    reg: dict[str, Any], name: str, *, folder: str, prompt: Optional[str],
+    write: bool = False, exec_allowed: bool = True, model: str = "", effort: str = "",
+    firm_effort: bool = False, resume: Optional[str] = None,
+    timeout_minutes: float = DEFAULT_TIMEOUT_MINUTES, log: Optional[TextIO] = None,
     log_path: Optional[Path] = None,
     on_process: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
-    if name not in reg.get("members", {}):
-        raise RegistryError(f"Unknown member {name!r}; run `harness scan` or `harness add`", 1)
-    if not math.isfinite(timeout_minutes) or timeout_minutes <= 0:
-        raise RegistryError(f"Invalid timeout_minutes: {timeout_minutes}", 1)
+    _require(name in reg.get("members", {}), f"Unknown member {name!r}; run `harness scan` or `harness add`")
+    _require(math.isfinite(timeout_minutes) and timeout_minutes > 0, f"Invalid timeout_minutes: {timeout_minutes}")
     member = dict(reg["members"][name])
     resolved_bin = resolve_member_executable(member)
     member["cmd"] = [resolved_bin] + list(member["cmd"][1:])
     member["firm"] = firm_effort
-    eff_model = model or str(member.get("model") or "")
-    eff_effort = effort or str(member.get("effort") or "")
     deadline = time.time() + timeout_minutes * 60.0
 
-    own_log = log is None
-    log_handle: TextIO
-    log_path_str = ""
-    if own_log:
-        if log_path is not None:
-            target_log = Path(log_path)
-            target_log.parent.mkdir(parents=True, exist_ok=True)
-            log_handle = open(target_log, mode="w+", encoding="utf-8", buffering=1)
-            log_path_str = str(target_log)
-        else:
-            tmp = tempfile.NamedTemporaryFile(
-                mode="w+", prefix=f"hl-member-{name}-", suffix=".log", delete=False, encoding="utf-8", buffering=1
+    with _open_member_log(name, log, log_path) as (log_handle, log_path_str):
+        try:
+            _check_cancelled(cancel_event)
+            res = CALLERS[member["kind"]](
+                member, model or str(member.get("model") or ""), effort or str(member.get("effort") or ""),
+                os.path.realpath(folder), prompt, write, exec_allowed, resume, log_handle, deadline,
+                on_process=on_process, cancel_event=cancel_event,
             )
-            log_handle = tmp
-            log_path_str = tmp.name
-    else:
-        assert log is not None
-        log_handle = log
-        log_path_str = str(getattr(log, "name", ""))
-
-    try:
-        if cancel_event is not None and cancel_event.is_set():
-            raise RegistryError("Cancelled by user", 2)
-        caller = CALLERS[member["kind"]]
-        res = caller(
-            member,
-            eff_model,
-            eff_effort,
-            os.path.realpath(folder),
-            prompt,
-            write,
-            exec_allowed,
-            resume,
-            log_handle,
-            deadline,
-            on_process=on_process,
-            cancel_event=cancel_event,
-        )
-        res["log_path"] = log_path_str
-        res["member"] = name
-        res["kind"] = member["kind"]
-        return res
-    except subprocess.TimeoutExpired:
-        raise RegistryError(f"Member {name} timed out after {timeout_minutes:g} min", 2)
-    except FileNotFoundError:
-        raise RegistryError(f"Executable not found for {name}: {resolved_bin}", 1)
-    finally:
-        if own_log:
-            try:
-                log_handle.flush()
-            except OSError:
-                pass
-            try:
-                log_handle.close()
-            except OSError:
-                pass
+            res.update({"log_path": log_path_str, "member": name, "kind": member["kind"]})
+            return res
+        except subprocess.TimeoutExpired:
+            raise RegistryError(f"Member {name} timed out after {timeout_minutes:g} min", 2)
+        except FileNotFoundError:
+            raise RegistryError(f"Executable not found for {name}: {resolved_bin}", 1)
 
 
 def query_member_models(reg: dict[str, Any], name: str) -> dict[str, Any]:
-    if name not in reg.get("members", {}):
-        raise RegistryError(f"Unknown member: {name}", 1)
+    _require(name in reg.get("members", {}), f"Unknown member: {name}")
     member = reg["members"][name]
     kind = member["kind"]
-    prog = resolve_member_executable(member)
     if kind == "acp":
         with tempfile.TemporaryFile("w+", encoding="utf-8") as log:
-            res = call_registered_member(
-                reg, name, folder=tempfile.gettempdir(), prompt=None, write=False, timeout_minutes=2.0, log=log
-            )
+            res = call_registered_member(reg, name, folder=tempfile.gettempdir(), prompt=None, write=False, timeout_minutes=2.0, log=log)
             return {"ok": True, "member": name, "kind": kind, "info": res.get("info") or {}}
     if kind == "agy":
         env, _ = build_member_env(member, increment_depth=False)
         proc = subprocess.run(
-            _normalize_launch_cmd([prog, "models"]),
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
+            _normalize_launch_cmd([resolve_member_executable(member), "models"]),
+            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
         )
         return {"ok": proc.returncode == 0, "member": name, "kind": kind, "raw_output": proc.stdout.strip(), "stderr": proc.stderr.strip()}
-    return {
-        "ok": True,
-        "member": name,
-        "kind": kind,
-        "info": {"note": f"{kind} does not advertise models dynamically; pass provider model slug directly"},
-    }
+    return {"ok": True, "member": name, "kind": kind, "info": {"note": f"{kind} does not advertise models dynamically; pass provider model slug directly"}}
 
 
-def probe_members(
-    reg: dict[str, Any],
-    names: Optional[list[str]] = None,
-    *,
-    timeout_minutes: float = 3.0,
-) -> dict[str, Any]:
+def probe_members(reg: dict[str, Any], names: Optional[list[str]] = None, *, timeout_minutes: float = 3.0) -> dict[str, Any]:
     """Concurrently probe members in empty temp dirs for answer + file-write capability."""
     targets = list(names) if names else [n for n in reg["members"] if n not in reg.get("tested", {})]
     for n in targets:
-        if n not in reg["members"]:
-            raise RegistryError(f"Unknown member: {n}", 1)
+        _require(n in reg["members"], f"Unknown member: {n}")
     if not targets:
         return {"ok": True, "probed": {}, "note": "All members already tested; pass explicit names to retest"}
 
@@ -1573,19 +1166,9 @@ def probe_members(
         folder = os.path.realpath(tempfile.mkdtemp(prefix=f"hl-probe-{name}-"))
         result: dict[str, Any] = {"at": datetime.date.today().isoformat(), "answers": False, "writes": False}
         try:
-            got = call_registered_member(
-                reg,
-                name,
-                folder=folder,
-                prompt=PROBE_PROMPT,
-                write=True,
-                exec_allowed=True,
-                timeout_minutes=timeout_minutes,
-            )
-            wrote = os.path.exists(os.path.join(folder, "probe.txt"))
-            ans = str(got.get("answer") or "").strip()
-            result["answers"] = bool(ans)
-            result["writes"] = wrote
+            got = call_registered_member(reg, name, folder=folder, prompt=PROBE_PROMPT, write=True, exec_allowed=True, timeout_minutes=timeout_minutes)
+            wrote, ans = os.path.exists(os.path.join(folder, "probe.txt")), str(got.get("answer") or "").strip()
+            result["answers"], result["writes"] = bool(ans), wrote
             if got.get("problems"):
                 result["why"] = "; ".join(str(p) for p in got["problems"])[:300]
             elif ans and not wrote:
@@ -1594,35 +1177,20 @@ def probe_members(
             result["why"] = str(err)[:300]
         finally:
             shutil.rmtree(folder, ignore_errors=True)
-
         with registry_lock():
             latest = load_registry(auto_scan=False)
             if name in latest["members"]:
                 latest["tested"][name] = result
                 save_registry(latest)
-        if result["answers"]:
-            note_member_success(name)
-        else:
-            note_member_failure(name, result.get("why") or "probe failed")
+        note_member_success(name) if result["answers"] else note_member_failure(name, result.get("why") or "probe failed")
         return name, result
 
-    probed: dict[str, Any] = {}
     if len(targets) == 1:
-        k, v = _probe_one(targets[0])
-        probed[k] = v
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
-            for k, v in pool.map(_probe_one, targets):
-                probed[k] = v
-    return {"ok": True, "probed": probed}
+        return {"ok": True, "probed": dict([_probe_one(targets[0])])}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+        return {"ok": True, "probed": dict(pool.map(_probe_one, targets))}
 
 
 def is_member_usable(reg: dict[str, Any], name: str, *, write: bool) -> bool:
     tested = (reg.get("tested") or {}).get(name)
-    if not tested:
-        return True
-    if not tested.get("answers"):
-        return False
-    if write and tested.get("writes") is False:
-        return False
-    return True
+    return True if not tested else (bool(tested.get("answers")) and (not write or tested.get("writes") is not False))
