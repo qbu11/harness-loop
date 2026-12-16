@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Shared stdlib primitives for harness-loop scripts (Python 3.9+, zero deps)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def atomic_write_text(
+    path: Path,
+    text: str,
+    *,
+    mode: Optional[int] = None,
+    fsync: bool = False,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            if fsync:
+                os.fsync(fh.fileno())
+        if mode is not None:
+            os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except BaseException:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
+
+
+def write_json_atomic(path: Path, data: Any, *, mode: Optional[int] = None) -> None:
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=mode)
+
+
+def read_json_dict(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def parse_str_list(raw: Any, *, sep_re: str = r",") -> list[str]:
+    if isinstance(raw, str):
+        return [s.strip() for s in re.split(sep_re, raw) if s.strip()]
+    if isinstance(raw, (list, tuple)):
+        return [str(s).strip() for s in raw if str(s).strip()]
+    return []
+
+
+def emit_json(payload: Any, *, stderr: bool = False, indent: Optional[int] = 2) -> None:
+    print(
+        json.dumps(payload, ensure_ascii=False, indent=indent),
+        file=sys.stderr if stderr else sys.stdout,
+    )
+
+
+def run_git(
+    repo: Path,
+    args: list[str],
+    *,
+    timeout: int = 15,
+    strip: bool = False,
+    quotepath: bool = False,
+) -> tuple[int, str, str]:
+    env = dict(os.environ)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    cmd = ["git"] + (["-c", "core.quotepath=false"] if quotepath else []) + list(args)
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(repo),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        out = proc.stdout.strip() if strip else proc.stdout
+        err = proc.stderr.strip() if strip else proc.stderr
+        return proc.returncode, out, err
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, "", str(exc)
