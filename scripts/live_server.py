@@ -305,7 +305,6 @@ class HookStateStore:
         pending_sessions: Optional[dict[str, tuple[int, dict[str, Any]]]] = None,
     ) -> dict[str, Any]:
         disk_events = [ev for ev in (disk_state.get("recent_events") or []) if isinstance(ev, dict)]
-        disk_keys = {self._event_dedup_key(ev) for ev in disk_events}
         disk_counts: Counter[tuple[Any, ...]] = Counter(self._event_dedup_key(ev) for ev in disk_events)
         indexed: list[tuple[float, int, int, dict[str, Any]]] = [
             (self._event_epoch(ev), 0, idx, ev) for idx, ev in enumerate(disk_events)
@@ -314,16 +313,17 @@ class HookStateStore:
         for idx, (origin, ev) in enumerate(pending_events):
             if not isinstance(ev, dict):
                 continue
-            key = self._event_dedup_key(ev)
-            if disk_counts[key] > 0:
-                disk_counts[key] -= 1
-                continue
+            if origin < 0:
+                key = self._event_dedup_key(ev)
+                if disk_counts[key] > 0:
+                    disk_counts[key] -= 1
+                    continue
             new_pending_events.append((origin, ev))
             indexed.append((self._event_epoch(ev), origin, idx, ev))
         indexed.sort(key=lambda t: (t[0], t[1], t[2]))
         merged_events = [t[3] for t in indexed][-MAX_RECENT_EVENTS:]
 
-        # Track each session's `(epoch, origin)` so `sessions` and `recent_events` share the exact same order.
+        # Track each session's `(epoch, origin)` so `sessions` and `recent_events` share the exact same total order.
         sess_rank: dict[str, tuple[float, int]] = {}
         merged_sessions: dict[str, Any] = {}
         for sid, entry in (disk_state.get("sessions") or {}).items():
@@ -334,21 +334,24 @@ class HookStateStore:
         def _consider_session(sid: str, origin: int, entry: dict[str, Any]) -> None:
             if not sid or not isinstance(entry, dict):
                 return
-            eff_origin = -1 if self._event_dedup_key(entry) in disk_keys else origin
-            rank = (self._event_epoch(entry), eff_origin)
+            rank = (self._event_epoch(entry), origin)
             cur_rank = sess_rank.get(sid)
             if cur_rank is None or rank >= cur_rank:
                 merged_sessions[sid] = entry
                 sess_rank[sid] = rank
 
-        for sid, (origin, entry) in (pending_sessions or {}).items():
-            _consider_session(sid, origin, entry)
         for origin, ev in new_pending_events:
             _consider_session(str(ev.get("session_id") or "").strip(), origin, ev)
+        for sid, (origin, entry) in (pending_sessions or {}).items():
+            _consider_session(sid, origin, entry)
         return {
             "version": HOOK_STORE_VERSION, "updated_at": _now_iso(),
             "sessions": merged_sessions, "recent_events": merged_events,
         }
+
+    def _mark_pending_pre_recovery_locked(self) -> None:
+        self._pending_events = [(-1, ev) for _, ev in self._pending_events]
+        self._pending_sessions = {sid: (-1, entry) for sid, (_, entry) in self._pending_sessions.items()}
 
     def _hydrate(self) -> dict[str, Any]:
         st, raw = read_json_dict_checked(self.store_path, strict_utf8=True)
@@ -369,9 +372,9 @@ class HookStateStore:
             old_sessions: dict[str, tuple[int, dict[str, Any]]] = {
                 sid: (-1, entry) for sid, entry in (self._state.get("sessions") or {}).items() if isinstance(entry, dict)
             }
-            for sid, (_, entry) in self._pending_sessions.items():
+            for sid, (origin, entry) in self._pending_sessions.items():
                 cur = old_sessions.get(sid)
-                if cur is None or self._event_epoch(entry) >= self._event_epoch(cur[1]):
+                if cur is None or (self._event_epoch(entry), origin) >= (self._event_epoch(cur[1]), 0):
                     old_sessions[sid] = (-1, entry)
             old_events = [(-1, ev) for ev in (self._state.get("recent_events") or []) if isinstance(ev, dict)][-MAX_RECENT_EVENTS:]
             self.run_dir = new_run_dir
@@ -398,6 +401,7 @@ class HookStateStore:
         with self._lock:
             disk_st, disk_raw = read_json_dict_checked(self.store_path, strict_utf8=True)
             if disk_st == "UNREADABLE":
+                self._mark_pending_pre_recovery_locked()
                 self._persist_error = f"Corrupted/unreadable hooks file: {self.store_path} (refusing to overwrite)"
                 entry_origin = -1
             else:
@@ -437,6 +441,7 @@ class HookStateStore:
     def _flush_now_locked(self) -> bool:
         disk_st, disk_raw = read_json_dict_checked(self.store_path, strict_utf8=True)
         if disk_st == "UNREADABLE":
+            self._mark_pending_pre_recovery_locked()
             self._persist_error = f"Corrupted/unreadable hooks file: {self.store_path} (refusing to overwrite)"
             return False
         if disk_st == "OK" and (self._persist_error or self._pending_events or self._pending_sessions):

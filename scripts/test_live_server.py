@@ -458,6 +458,103 @@ class TestLiveServer(unittest.TestCase):
                     self.assertEqual(reloaded_crov["sessions"]["s-ov"]["status"], "idle")
                     self.assertEqual(reloaded_crov["sessions"]["s-ov"]["job_id"], "J2")
 
+                    # Consecutive adopt_run_dir paths (OSError-then-re-adopt & repair-debounce-then-re-adopt) across 199/200 MUST keep J2/idle!
+                    for extra_c in (199, 200):
+                        filler_c = [
+                            {"harness": "codex", "session_id": f"s-cc-{extra_c}-{k}", "job_id": f"CC{k}", "event_type": "PreToolUse", "tool_name": "", "status": "running", "message": "", "received_at": ts, "received_epoch": fixed_ep}
+                            for k in range(extra_c)
+                        ]
+                        # Path A: adopt hits OSError, then adopts a third dir before retry
+                        d1 = repo / ".agent-loop" / "runs" / f"r-ca1-{extra_c}"
+                        d2 = repo / ".agent-loop" / "runs" / f"r-ca2-{extra_c}"
+                        d3 = repo / ".agent-loop" / "runs" / f"r-ca3-{extra_c}"
+                        for dx in (d1, d2, d3):
+                            dx.mkdir(parents=True)
+                        (d1 / ls_mod.LIVE_HOOKS_FILE).write_text(
+                            json.dumps({"version": ls_mod.HOOK_STORE_VERSION, "updated_at": ts, "sessions": {"s-ov": ev_pre}, "recent_events": [ev_pre]}),
+                            encoding="utf-8",
+                        )
+                        (d2 / ls_mod.LIVE_HOOKS_FILE).write_text(
+                            json.dumps({
+                                "version": ls_mod.HOOK_STORE_VERSION, "updated_at": ts,
+                                "sessions": {"s-ov": ev_stop, **{e["session_id"]: e for e in filler_c}},
+                                "recent_events": ([ev_stop] + filler_c)[-ls_mod.MAX_RECENT_EVENTS:],
+                            }),
+                            encoding="utf-8",
+                        )
+                        hs_ca = ls_mod.HookStateStore(d1, debounce_sec=0.0)
+                        with mock.patch.object(ls_mod, "write_json_atomic", side_effect=OSError("disk full")):
+                            hs_ca.adopt_run_dir(d2)
+                        hs_ca.adopt_run_dir(d3)
+                        rel_ca = ls_mod.HookStateStore(d3, debounce_sec=0.0).snapshot()
+                        self.assertEqual(rel_ca["sessions"]["s-ov"]["status"], "idle", f"OSError+re-adopt extra={extra_c} regressed!")
+                        self.assertEqual(rel_ca["sessions"]["s-ov"]["job_id"], "J2")
+
+                        # Path B: corrupt repaired + new event under 250ms debounce, then adopt_run_dir BEFORE flush
+                        db1 = repo / ".agent-loop" / "runs" / f"r-cb1-{extra_c}"
+                        db2 = repo / ".agent-loop" / "runs" / f"r-cb2-{extra_c}"
+                        db1.mkdir(parents=True)
+                        db2.mkdir(parents=True)
+                        (db1 / ls_mod.LIVE_HOOKS_FILE).write_bytes(b'{"version": 2, "bad-\xff": 1}\n')
+                        hs_cb = ls_mod.HookStateStore(db1, debounce_sec=0.25)
+                        with mock.patch.object(ls_mod.time, "time", return_value=fixed_ep):
+                            hs_cb.ingest({"harness": "claude", "session_id": "s-ov", "job_id": "J1", "event_type": "PreToolUse"})
+                        (db1 / ls_mod.LIVE_HOOKS_FILE).write_text(
+                            json.dumps({
+                                "version": ls_mod.HOOK_STORE_VERSION, "updated_at": ts,
+                                "sessions": {"s-ov": ev_stop, **{e["session_id"]: e for e in filler_c}},
+                                "recent_events": ([ev_stop] + filler_c)[-ls_mod.MAX_RECENT_EVENTS:],
+                            }),
+                            encoding="utf-8",
+                        )
+                        with mock.patch.object(ls_mod.time, "time", return_value=fixed_ep):
+                            hs_cb.ingest({"harness": "codex", "session_id": "s-new-other", "event_type": "PreToolUse"})
+                        hs_cb.adopt_run_dir(db2)
+                        rel_cb = ls_mod.HookStateStore(db2, debounce_sec=0.0).snapshot()
+                        self.assertEqual(rel_cb["sessions"]["s-ov"]["status"], "idle", f"repair+debounce+adopt extra={extra_c} regressed!")
+                        self.assertEqual(rel_cb["sessions"]["s-ov"]["job_id"], "J2")
+
+                    # Duplicate-key live event (debounce=0 and debounce>0) advances session consistently with recent_events
+                    ev_stop_dup = {"harness": "claude", "session_id": "s-dup", "job_id": "JD", "event_type": "Stop", "tool_name": "", "status": "idle", "message": "", "received_at": ts, "received_epoch": fixed_ep}
+                    ev_run_dup = {"harness": "claude", "session_id": "s-dup", "job_id": "JD", "event_type": "PreToolUse", "tool_name": "", "status": "running", "message": "", "received_at": ts, "received_epoch": fixed_ep}
+                    for deb_idx, deb_val in enumerate((0.0, 0.25)):
+                        dup_dir = repo / ".agent-loop" / "runs" / f"r-dup-live-{deb_idx}"
+                        dup_dir.mkdir(parents=True)
+                        (dup_dir / ls_mod.LIVE_HOOKS_FILE).write_text(
+                            json.dumps({"version": ls_mod.HOOK_STORE_VERSION, "updated_at": ts, "sessions": {"s-dup": ev_run_dup}, "recent_events": [ev_stop_dup, ev_run_dup]}),
+                            encoding="utf-8",
+                        )
+                        hs_dup = ls_mod.HookStateStore(dup_dir, debounce_sec=deb_val)
+                        with mock.patch.object(ls_mod.time, "time", return_value=fixed_ep), \
+                             mock.patch.object(ls_mod, "_now_iso", return_value=ts):
+                            hs_dup.ingest({"harness": "claude", "session_id": "s-dup", "job_id": "JD", "event_type": "Stop"})
+                        hs_dup.flush()
+                        rel_dup = ls_mod.HookStateStore(dup_dir, debounce_sec=0.0).snapshot()
+                        self.assertEqual(rel_dup["sessions"]["s-dup"]["status"], "idle", f"debounce={deb_val}: live duplicate Stop MUST advance session!")
+                        self.assertEqual(rel_dup["recent_events"][-1]["status"], "idle")
+
+                    # Pre-corruption debounced +1 event downgraded to -1 upon UNREADABLE flush cannot regress repaired J2/idle
+                    pre_cr_dir = repo / ".agent-loop" / "runs" / "r-pre-cr-deb"
+                    pre_cr_dir.mkdir(parents=True)
+                    pre_cr_path = pre_cr_dir / ls_mod.LIVE_HOOKS_FILE
+                    pre_cr_path.write_text(
+                        json.dumps({"version": ls_mod.HOOK_STORE_VERSION, "updated_at": ts, "sessions": {}, "recent_events": []}),
+                        encoding="utf-8",
+                    )
+                    hs_precr = ls_mod.HookStateStore(pre_cr_dir, debounce_sec=0.25)
+                    with mock.patch.object(ls_mod.time, "time", return_value=fixed_ep):
+                        hs_precr.ingest({"harness": "claude", "session_id": "s-ov", "job_id": "J1", "event_type": "PreToolUse"})
+                    pre_cr_path.write_bytes(b'{"version": 2, "bad-\xff": 1}\n')
+                    hs_precr.flush()  # observes UNREADABLE -> downgrades buffered J1 to pre-recovery (-1)
+                    pre_cr_path.write_text(
+                        json.dumps({"version": ls_mod.HOOK_STORE_VERSION, "updated_at": ts, "sessions": {"s-ov": ev_stop}, "recent_events": [ev_stop]}),
+                        encoding="utf-8",
+                    )
+                    hs_precr.flush()
+                    rel_precr = ls_mod.HookStateStore(pre_cr_dir, debounce_sec=0.0).snapshot()
+                    self.assertEqual(rel_precr["sessions"]["s-ov"]["status"], "idle")
+                    self.assertEqual(rel_precr["sessions"]["s-ov"]["job_id"], "J2")
+
                     # N1: Per-request persist_error isolation — healthy call returns "" even if a later call hits corruption
                     _, err_ok1 = hs_cap.ingest_with_status({"harness": "codex", "session_id": "s-iso", "event_type": "Stop"})
                     self.assertEqual(err_ok1, "")
