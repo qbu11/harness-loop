@@ -249,8 +249,10 @@ class HookStateStore:
         self._lock = threading.Lock()
         self._timer: Optional[threading.Timer] = None
         self._persist_error: str = ""
-        self._pending_events: list[dict[str, Any]] = []
-        self._pending_sessions: dict[str, dict[str, Any]] = {}
+        # Pending entries carry `origin`: +1 for live events ingested on healthy store, -1 for migrated/pre-recovery entries.
+        # Disk entries have origin 0, giving one unified total order `(received_epoch, origin)` across events and sessions.
+        self._pending_events: list[tuple[int, dict[str, Any]]] = []
+        self._pending_sessions: dict[str, tuple[int, dict[str, Any]]] = {}
         self._state = self._hydrate()
 
     @property
@@ -299,8 +301,8 @@ class HookStateStore:
     def _merge_states(
         self,
         disk_state: dict[str, Any],
-        pending_events: list[dict[str, Any]],
-        pending_sessions: Optional[dict[str, Any]] = None,
+        pending_events: list[tuple[int, dict[str, Any]]],
+        pending_sessions: Optional[dict[str, tuple[int, dict[str, Any]]]] = None,
     ) -> dict[str, Any]:
         disk_events = [ev for ev in (disk_state.get("recent_events") or []) if isinstance(ev, dict)]
         disk_keys = {self._event_dedup_key(ev) for ev in disk_events}
@@ -308,36 +310,41 @@ class HookStateStore:
         indexed: list[tuple[float, int, int, dict[str, Any]]] = [
             (self._event_epoch(ev), 0, idx, ev) for idx, ev in enumerate(disk_events)
         ]
-        new_pending_events: list[dict[str, Any]] = []
-        for idx, ev in enumerate(pending_events):
+        new_pending_events: list[tuple[int, dict[str, Any]]] = []
+        for idx, (origin, ev) in enumerate(pending_events):
             if not isinstance(ev, dict):
                 continue
             key = self._event_dedup_key(ev)
             if disk_counts[key] > 0:
                 disk_counts[key] -= 1
                 continue
-            new_pending_events.append(ev)
-            indexed.append((self._event_epoch(ev), 1, idx, ev))
+            new_pending_events.append((origin, ev))
+            indexed.append((self._event_epoch(ev), origin, idx, ev))
         indexed.sort(key=lambda t: (t[0], t[1], t[2]))
         merged_events = [t[3] for t in indexed][-MAX_RECENT_EVENTS:]
 
-        merged_sessions: dict[str, Any] = dict(disk_state.get("sessions") or {})
-        for sid, entry in (pending_sessions or {}).items():
-            if not isinstance(entry, dict):
-                continue
-            cur = merged_sessions.get(sid)
-            if self._event_dedup_key(entry) in disk_keys:
-                if not isinstance(cur, dict) or self._event_epoch(entry) > self._event_epoch(cur):
-                    merged_sessions[sid] = entry
-                continue
-            if not isinstance(cur, dict) or self._event_epoch(entry) >= self._event_epoch(cur):
+        # Track each session's `(epoch, origin)` so `sessions` and `recent_events` share the exact same order.
+        sess_rank: dict[str, tuple[float, int]] = {}
+        merged_sessions: dict[str, Any] = {}
+        for sid, entry in (disk_state.get("sessions") or {}).items():
+            if isinstance(entry, dict):
                 merged_sessions[sid] = entry
-        for ev in new_pending_events:
-            sid = str(ev.get("session_id") or "").strip()
-            if sid:
-                cur = merged_sessions.get(sid)
-                if not isinstance(cur, dict) or self._event_epoch(ev) >= self._event_epoch(cur):
-                    merged_sessions[sid] = ev
+                sess_rank[sid] = (self._event_epoch(entry), 0)
+
+        def _consider_session(sid: str, origin: int, entry: dict[str, Any]) -> None:
+            if not sid or not isinstance(entry, dict):
+                return
+            eff_origin = -1 if self._event_dedup_key(entry) in disk_keys else origin
+            rank = (self._event_epoch(entry), eff_origin)
+            cur_rank = sess_rank.get(sid)
+            if cur_rank is None or rank >= cur_rank:
+                merged_sessions[sid] = entry
+                sess_rank[sid] = rank
+
+        for sid, (origin, entry) in (pending_sessions or {}).items():
+            _consider_session(sid, origin, entry)
+        for origin, ev in new_pending_events:
+            _consider_session(str(ev.get("session_id") or "").strip(), origin, ev)
         return {
             "version": HOOK_STORE_VERSION, "updated_at": _now_iso(),
             "sessions": merged_sessions, "recent_events": merged_events,
@@ -359,17 +366,19 @@ class HookStateStore:
     def adopt_run_dir(self, new_run_dir: Path) -> None:
         with self._lock:
             self._cancel_timer_locked()
-            old_sessions = dict(self._state.get("sessions") or {})
-            for sid, entry in self._pending_sessions.items():
+            old_sessions: dict[str, tuple[int, dict[str, Any]]] = {
+                sid: (-1, entry) for sid, entry in (self._state.get("sessions") or {}).items() if isinstance(entry, dict)
+            }
+            for sid, (_, entry) in self._pending_sessions.items():
                 cur = old_sessions.get(sid)
-                if not isinstance(cur, dict) or self._event_epoch(entry) >= self._event_epoch(cur):
-                    old_sessions[sid] = entry
-            old_events = list(self._state.get("recent_events") or [])
+                if cur is None or self._event_epoch(entry) >= self._event_epoch(cur[1]):
+                    old_sessions[sid] = (-1, entry)
+            old_events = [(-1, ev) for ev in (self._state.get("recent_events") or []) if isinstance(ev, dict)][-MAX_RECENT_EVENTS:]
             self.run_dir = new_run_dir
             self.store_path = new_run_dir / LIVE_HOOKS_FILE
             hydrated = self._hydrate()
-            self._pending_sessions = dict(old_sessions)
-            self._pending_events = list(old_events)[-MAX_RECENT_EVENTS:]
+            self._pending_sessions = old_sessions
+            self._pending_events = old_events
             self._state = self._merge_states(hydrated, self._pending_events, pending_sessions=self._pending_sessions)
             if self._state["recent_events"] or self._state["sessions"]:
                 self._flush_now_locked()
@@ -390,21 +399,23 @@ class HookStateStore:
             disk_st, disk_raw = read_json_dict_checked(self.store_path, strict_utf8=True)
             if disk_st == "UNREADABLE":
                 self._persist_error = f"Corrupted/unreadable hooks file: {self.store_path} (refusing to overwrite)"
+                entry_origin = -1
             else:
                 if disk_st == "OK" and self._persist_error:
                     self._state = self._merge_states(
                         self._hydrate_from_raw(disk_raw), self._pending_events, pending_sessions=self._pending_sessions
                     )
                 self._persist_error = ""
+                entry_origin = 1
             prev = self._state["sessions"].get(session_id) or {}
             entry["state_started_at"] = (prev.get("state_started_at") if prev.get("status") == status else now_iso) or now_iso
             if not isinstance(prev, dict) or self._event_epoch(entry) >= self._event_epoch(prev):
                 self._state["sessions"][session_id] = entry
             prev_pend = self._pending_sessions.get(session_id)
-            if not isinstance(prev_pend, dict) or self._event_epoch(entry) >= self._event_epoch(prev_pend):
-                self._pending_sessions[session_id] = entry
+            if prev_pend is None or (self._event_epoch(entry), entry_origin) >= (self._event_epoch(prev_pend[1]), prev_pend[0]):
+                self._pending_sessions[session_id] = (entry_origin, entry)
             self._state["recent_events"] = (self._state["recent_events"] + [entry])[-MAX_RECENT_EVENTS:]
-            self._pending_events = (self._pending_events + [entry])[-MAX_RECENT_EVENTS:]
+            self._pending_events = (self._pending_events + [(entry_origin, entry)])[-MAX_RECENT_EVENTS:]
             self._state["updated_at"] = now_iso
             if not self._persist_error:
                 self._schedule_flush_locked()
