@@ -51,7 +51,10 @@ class TestConsultRoundCap(unittest.TestCase):
             self.assertEqual(at_cap["consult_rounds"], 2)
             self.assertTrue(at_cap["exceeded"])
 
-    def test_business_scope_caps_at_three_rounds_and_cli_blocks_without_force(self) -> None:
+    def test_business_scope_caps_at_two_rounds_default_timeout_300_and_cli_blocks_without_force(self) -> None:
+        self.assertEqual(loopctl.DEFAULT_CONSULT_ROUNDS_TOOLING, 2)
+        self.assertEqual(loopctl.DEFAULT_CONSULT_ROUNDS_BUSINESS, 2)
+        self.assertEqual(loopctl.DEFAULT_CONSULT_TIMEOUT_SECONDS, 300)
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             _init_git_repo(repo, "apps/api/src/orders.ts")
@@ -69,7 +72,6 @@ class TestConsultRoundCap(unittest.TestCase):
             manifest["jobs"] = [
                 {"mode": "consult", "harness": "codex", "workdir": str(repo), "branch": "main", "status": "DONE", "started_at": loopctl.now_iso()},
                 {"mode": "consult", "harness": "codex", "workdir": str(repo), "branch": "main", "status": "DONE", "started_at": loopctl.now_iso()},
-                {"mode": "consult", "harness": "codex", "workdir": str(repo), "branch": "main", "status": "DONE", "started_at": loopctl.now_iso()},
             ]
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
@@ -84,9 +86,11 @@ class TestConsultRoundCap(unittest.TestCase):
             payload = json.loads(blocked.stdout)
             self.assertEqual(payload["ok"], False)
             self.assertEqual(payload["exit_reason_code"], "MAX_CONSULT_ROUNDS")
+            self.assertEqual(payload["next_action"], "complete_in_current_harness")
             self.assertEqual(payload["review_scope"], "business")
-            self.assertEqual(payload["consult_rounds"], 3)
-            self.assertEqual(payload["max_consult_rounds"], 3)
+            self.assertEqual(payload["consult_rounds"], 2)
+            self.assertEqual(payload["max_consult_rounds"], 2)
+            self.assertIn("current host harness", payload["error"])
 
             dry = subprocess.run(
                 [
@@ -96,6 +100,8 @@ class TestConsultRoundCap(unittest.TestCase):
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(dry.returncode, 0)
+            dry_payload = json.loads(dry.stdout)
+            self.assertEqual(dry_payload["timeout_sec"], 300)
 
 
 if __name__ == "__main__":

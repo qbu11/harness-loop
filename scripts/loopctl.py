@@ -8668,8 +8668,9 @@ def _wait_for_wrapper_exit_with_signals(
             owned_guard.__exit__(None, None, None)
 
 
-DEFAULT_CONSULT_ROUNDS_BUSINESS = 3
+DEFAULT_CONSULT_ROUNDS_BUSINESS = 2
 DEFAULT_CONSULT_ROUNDS_TOOLING = 2
+DEFAULT_CONSULT_TIMEOUT_SECONDS = 300
 CONSULT_WINDOW_SECONDS = 6 * 3600
 TOOLING_ONLY_PREFIXES = (
     "scripts/",
@@ -9016,8 +9017,18 @@ def _run_sync_wrapper_session(
                 job_meta["finished_at"] = now_iso()
                 _record_meta(job_meta)
                 if is_consult:
-                    err_msg = f"consult timeout after {timeout_sec}s" if is_to else "consult wrapper exited without exit_file"
-                    print(json.dumps({"ok": False, "job_id": job_id, "tmux_target": tmux_info.get("tmux_target"), "stopped": stop_ok, "error": err_msg}, ensure_ascii=False))
+                    err_msg = (
+                        f"consult timeout after {timeout_sec}s (time budget exhausted; complete remaining fixes/verification directly in the current host harness)"
+                        if is_to else "consult wrapper exited without exit_file"
+                    )
+                    out_err: dict[str, Any] = {
+                        "ok": False, "job_id": job_id, "tmux_target": tmux_info.get("tmux_target"),
+                        "stopped": stop_ok, "timeout_sec": timeout_sec, "error": err_msg,
+                    }
+                    if is_to:
+                        out_err["exit_reason_code"] = "CONSULT_TIMEOUT"
+                        out_err["next_action"] = "complete_in_current_harness"
+                    print(json.dumps(out_err, ensure_ascii=False))
                 else:
                     err_msg = f"delegate timeout after {timeout_sec}s" if is_to else "wrapper exited without exit_file"
                     print(json.dumps({"ok": False, "dispatched": True, "background": False, "job_id": job_id, "stopped": stop_ok, "error": err_msg}, ensure_ascii=False))
@@ -9136,13 +9147,14 @@ def cmd_consult(args: argparse.Namespace) -> int:
     if cap_info["exceeded"] and not args.dry_run and not getattr(args, "force", False):
         _emit_json({
             "ok": False, "exit_reason_code": "MAX_CONSULT_ROUNDS",
+            "next_action": "complete_in_current_harness",
             "review_scope": cap_info["review_scope"], "consult_rounds": cap_info["consult_rounds"],
             "max_consult_rounds": cap_info["max_consult_rounds"], "branch": branch, "workdir": str(workdir),
             "error": (
                 f"Consult review cap reached ({cap_info['consult_rounds']}/{cap_info['max_consult_rounds']} "
                 f"for scope={cap_info['review_scope']} on branch {branch}). "
-                "Stop opening new review rounds, adjudicate remaining items against the delivery spec "
-                "(or record as TECH-DEBT), and escalate to the user before passing --force."
+                "Stop opening new review rounds; complete any remaining fixes and verification directly in the current host harness "
+                "(do not send fixes or a 3rd review round back to Codex/reviewer; only pass --force after explicit user approval)."
             ),
         })
         return 2
@@ -9212,7 +9224,7 @@ def cmd_consult(args: argparse.Namespace) -> int:
             "ok": True, "dry_run": True, "job_id": job_id, "from": args.from_role, "to": args.to,
             "workdir": str(workdir), "branch": branch, "tmux": use_tmux,
             "tmux_session": tmux_sess if use_tmux else "", "model": display_model,
-            "provider": provider_summary, "reasoning_effort": reasoning_effort,
+            "provider": provider_summary, "reasoning_effort": reasoning_effort, "timeout_sec": int(args.timeout),
             "session_id": sid, "argv": argv, "dialogue_md": str(run_dir / DIALOGUE_FILE),
         })
         return 0
@@ -15360,11 +15372,11 @@ def build_parser() -> argparse.ArgumentParser:
         ("--model", {"default": None}), _effort_spec, ("--session-id", {"default": ""}), ("--label", {"default": ""}),
         ("--prompt", {"default": ""}), ("--prompt-file", {"default": ""}),
         ("--raw-prompt", {"action": "store_true", "help": "Disable automatic full-review/anti-bandaid protocol preamble"}),
-        ("--summary", {"default": ""}), ("--timeout", {"type": int, "default": 900}),
+        ("--summary", {"default": ""}), ("--timeout", {"type": int, "default": DEFAULT_CONSULT_TIMEOUT_SECONDS, "help": f"Per-review time budget in seconds (default {DEFAULT_CONSULT_TIMEOUT_SECONDS}s)"}),
         ("--attach-diff", {"action": "store_true", "help": "Auto-attach complete uncommitted diff (incl. untracked files)"}),
         ("--skip-tamper-check", {"action": "store_true", "help": "Disable post-consult read-only directory snapshot verification"}),
-        ("--review-scope", {"choices": ("auto", "business", "tooling"), "default": "auto", "help": "Consult review scope: tooling caps at 2 rounds, business caps at 3 rounds (auto detects from git diff)"}),
-        ("--max-consult-rounds", {"type": int, "default": None, "help": "Hard cap on effective consult rounds per branch/workdir (0 disables; defaults to 2 for tooling, 3 for business)"}),
+        ("--review-scope", {"choices": ("auto", "business", "tooling"), "default": "auto", "help": "Consult review scope tag (auto-detected from git diff; both business and tooling default to 2 review rounds max)"}),
+        ("--max-consult-rounds", {"type": int, "default": None, "help": "Hard cap on effective consult rounds per branch/workdir (0 disables; defaults to 2 for all scopes)"}),
         ("--force", {"action": "store_true", "help": "Override MAX_CONSULT_ROUNDS after explicit user approval"}),
         ("--allow-nested", {"action": "store_true"}), ("--dry-run", {"action": "store_true"}),
     ), repo=True, run_id=True, tmux=True)

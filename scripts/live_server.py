@@ -14,6 +14,7 @@ import datetime
 import hmac
 import http.server
 import json
+import math
 import os
 import queue
 import re
@@ -833,6 +834,7 @@ def collect_dashboard_state(
                 "id": sc["id"], "name": sc["name"], "access": "write" if sc["write"] else "read",
                 "write": bool(sc["write"]), "exec": bool(sc["exec"]), "diff": bool(sc["diff"]),
                 "effort": sc.get("effort", ""), "max_rounds": sc.get("max_rounds"),
+                "timeout_minutes": sc.get("timeout_minutes"),
             }
             for sc in sh_mod.list_scenes()
         ]
@@ -1168,6 +1170,7 @@ class LiveServer:
         self, *, scene: str, task: str, to_members: Optional[list[str]], me: Optional[str],
         diff_base: Optional[str], model: str, effort: str, workdir: Path,
         allow_dirty: bool, with_learnings: bool, force: bool, resume_ref: str = "",
+        timeout_minutes: Optional[float] = None,
     ) -> tuple[int, dict[str, Any]]:
         try:
             scene_spec = sh_mod.load_scene(scene)
@@ -1220,8 +1223,8 @@ class LiveServer:
         def _worker(rec: dict[str, Any], cancel_event: threading.Event, reg_proc: Callable[[str, subprocess.Popen[Any]], None]) -> tuple[str, str, str, dict[str, Any]]:
             res = sh_mod.run_cast(
                 scene, workdir, task, to_members=targets, me=me, resume_ref=resume_ref, diff_base=diff_base,
-                model=model, effort=effort, allow_dirty=allow_dirty, force=force, learnings_block=learnings_block,
-                log_dir=log_dir, log_paths={m: Path(p) for m, p in log_paths.items()},
+                model=model, effort=effort, allow_dirty=allow_dirty, force=force, timeout_minutes=timeout_minutes,
+                learnings_block=learnings_block, log_dir=log_dir, log_paths={m: Path(p) for m, p in log_paths.items()},
                 on_process=reg_proc, cancel_event=cancel_event,
             )
             results = res.get("results") or []
@@ -1885,6 +1888,18 @@ class LiveServer:
                         workdir = self._require_workdir(payload.get("workdir"))
                         if workdir is None:
                             return
+                        raw_tm = payload.get("timeout_minutes")
+                        timeout_minutes: Optional[float] = None
+                        if raw_tm is not None and raw_tm != "":
+                            try:
+                                if isinstance(raw_tm, bool):
+                                    raise ValueError("bool")
+                                timeout_minutes = float(raw_tm)
+                                if not (math.isfinite(timeout_minutes) and timeout_minutes > 0):
+                                    raise ValueError("non-positive")
+                            except (TypeError, ValueError):
+                                self._send_json(400, {"ok": False, "error": "timeout_minutes must be a positive number", "code": "invalid_timeout_minutes"})
+                                return
                         sc_code, body = parent._spawn_cast_run(
                             scene=str(payload.get("scene") or "").strip(), task=str(payload.get("task") or ""),
                             to_members=parse_str_list(payload.get("to")) or None,
@@ -1893,6 +1908,7 @@ class LiveServer:
                             model=str(payload.get("model") or "").strip(), effort=str(payload.get("effort") or "").strip(),
                             workdir=workdir, allow_dirty=bool(payload.get("allow_dirty")),
                             with_learnings=bool(payload.get("with_learnings")), force=bool(payload.get("force")),
+                            timeout_minutes=timeout_minutes,
                         )
                         self._send_json(sc_code, body)
                     elif path == "/api/jobs/delegate":

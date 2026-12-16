@@ -12,6 +12,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
@@ -515,6 +516,38 @@ class TestScenesHandoffAndWatchLinkage(unittest.TestCase):
             )
         )
         self.assertNotIn(sh.DISCIPLINE_MARKER, raw_out["argv"][-1])
+        self.assertEqual(raw_out["timeout_sec"], 300)
+
+    def test_scene_review_and_check_time_budget_and_round_cap(self) -> None:
+        rev = sh.load_scene("review")
+        chk = sh.load_scene("check")
+        self.assertEqual(rev["max_rounds"], 2)
+        self.assertEqual(rev["timeout_minutes"], 5.0)
+        self.assertEqual(chk["max_rounds"], 2)
+        self.assertEqual(chk["timeout_minutes"], 5.0)
+        with self.assertRaises(sh.SceneHandoffError):
+            sh.parse_scene_text("bad-budget", "---\nname: X\naccess: read\ntimeout_minutes: 0\n---\nbody\n")
+        created = sh.create_user_scene(
+            "fast-audit", name="Fast Audit", access="read", when="quick check",
+            body="Inspect quickly", max_rounds=2, timeout_minutes=3.5, overwrite=True,
+        )
+        self.assertEqual(created["spec"]["timeout_minutes"], 3.5)
+        self.assertEqual(created["spec"]["max_rounds"], 2)
+        captured: list[float] = []
+
+        def _fake_call(*args, **kwargs):
+            captured.append(float(kwargs.get("timeout_minutes", -1)))
+            return {"answer": "OK", "session": "s-1", "kind": "codex", "problems": [], "warnings": [], "log_path": ""}
+
+        hr.add_member("alpha", "acp", [sys.executable, str(self.echo_bin)])
+        with mock.patch.object(hr, "call_registered_member", side_effect=_fake_call):
+            res_default = sh.run_cast("review", self.repo, "review diff", to_members=["alpha"])
+            res_override = sh.run_cast("review", self.repo, "review diff", to_members=["alpha"], timeout_minutes=2.5)
+        self.assertEqual(res_default["timeout_minutes"], 5.0)
+        self.assertEqual(res_override["timeout_minutes"], 2.5)
+        self.assertEqual(captured, [5.0, 2.5])
+        with self.assertRaises(sh.SceneHandoffError):
+            sh.run_cast("review", self.repo, "review diff", to_members=["alpha"], timeout_minutes=0)
 
 
 if __name__ == "__main__":

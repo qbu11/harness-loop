@@ -101,10 +101,11 @@ python3 -B ~/.agents/skills/harness-loop/scripts/audit_commits.py \
 - **两级发现标准**：
   - **阻断项（Blocking）**：仅当问题会导致算错钱、数据丢失或损坏、越权或登录鉴权漏洞、对外错发消息或错写关键外部数据、发布或核心链路事故，或破坏显式契约/测试，**且审查者能写清具体触发路径与 `文件:行号`** 时，才判为阻断；
   - **建议项（Advisory）**：依赖多重罕见巧合的极端假设、风格偏好或非关键重构仅记为建议，不挡放行。
-- **硬轮次熔断（防无限门禁/审查死循环）**：
-  - 出现阻断项时按「根因归类 → 确立系统不变量 → 横向盘点同类入口一次收口 → 对抗自检与行为回归」修复，**但绝不无上限复审**；`loopctl.py consult` 内置 `MAX_CONSULT_ROUNDS` 机械拦截（超限直接 `exit 2`，仅用户明确确认后才允许 `--force`）：
-    - **内部工具/测试/CI/发布门禁脚本（`--review-scope tooling`，自动识别 `scripts/`、`tests/`、`infra/`、`.agents/`、`.github/`、`docs/`）**：硬上限 **2 轮**（`high` 深度）；`BLOCKING` 仅限“发错版本/环境、删库丢数据、核心链路假绿漏跑”，对 mock/stub 极端并发巧合假设一律判 `[NON-BLOCKING]`，第 2 轮后由主控对照交付 Spec 直接拍板收口。
-    - **核心业务代码（`--review-scope business`）**：硬上限 **3 轮**；达 3 轮仍有新发现时必须停下转 `ESCALATED`，汇总剩余项与交付 Spec 交用户裁决（修 / 记 `[TECH-DEBT]` / 放行），禁止自动开第 4 轮。
+- **单次时间预算 + 2 轮硬上限 + 主控兜底收口（防无限审查循环）**：
+  - **单次审查时间预算**：`loopctl.py consult` 默认 `--timeout 300`（5 分钟），`scenes/review.md` / `scenes/check.md` 默认 `timeout_minutes: 5`；超时自动终止审查进程并返回 `CONSULT_TIMEOUT` / `next_action=complete_in_current_harness`，由当前主控 Harness 直接接手。
+  - **同任务最多 2 轮审核**：出现阻断项时按「根因归类 → 确立系统不变量 → 横向盘点同类入口一次收口 → 对抗自检与行为回归」修复，**同一个任务最多跑 2 轮审核**；`loopctl.py consult` 内置 `MAX_CONSULT_ROUNDS` 机械拦截（`tooling` 与 `business` 均默认硬上限 **2 轮**，超限直接 `exit 2`，仅用户明确确认后才允许 `--force`）：
+    - 内部工具/测试/CI/发布门禁脚本（`--review-scope tooling`）：`BLOCKING` 仅限“发错版本/环境、删库丢数据、核心链路假绿漏跑”，对 mock/stub 极端并发巧合假设一律判 `[NON-BLOCKING]`；
+    - 无论脚本还是业务代码，**达 2 轮审核或单次审核超时后若仍有未修完的问题，由当前主控 Harness 直接完成修复、回归测试与对照交付 Spec 裁决收口**，严禁继续把修复或第 3+ 轮审核抛回 Codex。
   - 禁止按审查轮次不断新建 `rNN` 补丁测试文件，禁止对门禁加固任务叠加 `/goal` 无限循环。
 - **纠错变检查棘轮（Ratchet）**：
   - 用户纠正或审查退回一类错时，在同次修复里尽量把该类规则沉淀为机械检查（类型约束、lint 或守卫测试，报错写明改法），或通过重构接口/目录让错误写法无法成立；确实做不到时再写进文字规则并注明原因；

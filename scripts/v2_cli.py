@@ -458,7 +458,7 @@ def register_v2_subcommands(sub: argparse._SubParsersAction[Any], helpers: dict[
         ("--diff", {"dest": "diff_base", "default": None, "help": "Explicit git base ref or HEAD"}),
         ("--model", ""), ("--effort", ""), "--allow-dirty",
         ("--with-learnings", {"action": "store_true", "help": "Auto-inject relevant lessons from .agent-loop/learnings.md"}),
-        ("--timeout-min", {"type": float, "default": hr_mod.DEFAULT_TIMEOUT_MINUTES}), "--force",
+        ("--timeout-min", {"type": float, "default": None, "help": "Per-invocation time budget in minutes (defaults to scene timeout_minutes, e.g. 5 min for review/check)"}), "--force",
     ], _cmd_cast, repo=True)
 
     # 5. `handoff`
@@ -680,11 +680,12 @@ def register_v2_subcommands(sub: argparse._SubParsersAction[Any], helpers: dict[
             "scene_id", ("--name", _REQ), ("--access", {"choices": ("read", "write"), "default": "read"}), ("--when", _REQ),
             ("--say", ""), ("--gist", ""), ("--body", ""), ("--body-file", ""), ("--again-body", ""), "--no-exec", "--diff",
             ("--effort", "high"), ("--max-rounds", {"type": int, "default": None}),
+            ("--timeout-min", {"type": float, "default": None, "help": "Per-invocation time budget in minutes for this scene"}),
             ("--prefer", {"default": "", "help": "Space or comma separated member names"}), ("--after", ""), "--overwrite",
         ], lambda a: sh_mod.create_user_scene(
             a.scene_id, name=a.name, access=a.access, when=a.when, body=read_prompt_or_body(a.body, a.body_file),
             say=a.say, gist=a.gist, exec_allowed=not bool(a.no_exec), diff_auto=bool(a.diff), effort=a.effort,
-            max_rounds=a.max_rounds, prefer=parse_str_list(a.prefer, sep_re=r"[\s,]+") or None,
+            max_rounds=a.max_rounds, timeout_minutes=a.timeout_min, prefer=parse_str_list(a.prefer, sep_re=r"[\s,]+") or None,
             after=a.after, again_body=a.again_body, overwrite=bool(a.overwrite),
         ), {"fmt": lambda r: f"Created user scene: {r['path']}"}),
         ("match", "Match a spoken natural-language request to a scene id", [("--text", _REQ)], lambda a: sh_mod.match_spoken_scene(a.text)),
