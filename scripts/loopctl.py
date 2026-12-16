@@ -39,6 +39,8 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+import _common  # noqa: E402
+from _common import emit_json as _emit_json  # noqa: E402
 import provider_failover as pf  # noqa: E402
 import exit_policy as ep_mod  # noqa: E402
 import coordinator_ops as cop_mod  # noqa: E402
@@ -372,21 +374,7 @@ def parse_track_spec(spec: str) -> tuple[str, dict[str, str]]:
 
 def run_git(repo: Path, args: list[str], timeout: int = 10) -> tuple[int, str, str]:
     """Run read-only git command inside repo with GIT_OPTIONAL_LOCKS=0 (zero index writes)."""
-    try:
-        env = dict(os.environ)
-        env["GIT_OPTIONAL_LOCKS"] = "0"
-        proc = subprocess.run(
-            ["git", *args],
-            cwd=str(repo),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return 1, "", str(exc)
+    return _common.run_git(repo, args, timeout=timeout, strip=True)
 
 
 def resolve_git_common_dir(path: Path) -> Path | None:
@@ -2032,6 +2020,45 @@ def _parse_iso_age_seconds(ts: str | None) -> float | None:
         return None
 
 
+def _iter_tail_json_records(
+    path: Path,
+    *,
+    min_offset: int = 0,
+    max_offset: int | None = None,
+    max_ts_incl: float = 0.0,
+    max_ts_excl: float = 0.0,
+) -> tuple[list[dict[str, Any]], int]:
+    """Read tail JSONL dict records bounded by byte offset and upper ISO timestamp."""
+    lines, file_size = _read_tail_lines_with_size(path, min_offset=min_offset, max_offset=max_offset)
+    records: list[dict[str, Any]] = []
+    check_ts = max_ts_incl > 0.0 or max_ts_excl > 0.0
+    for raw in lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            rec = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        ts = rec.get("timestamp")
+        if ts and check_ts:
+            ts_ep = parse_iso_epoch(str(ts))
+            if ts_ep > 0.0 and ((max_ts_excl > 0.0 and ts_ep >= max_ts_excl) or (max_ts_incl > 0.0 and ts_ep > max_ts_incl)):
+                break
+        records.append(rec)
+    return records, file_size
+
+
+def _finalize_recent_turns(turns: list[dict[str, Any]], tail_turns: int, include_full_text: bool) -> list[dict[str, Any]]:
+    recent = turns[-tail_turns:] if tail_turns > 0 else turns
+    for item in recent:
+        txt = item["text"]
+        item["text_preview"] = txt[:1200] + "\n...[truncated]" if len(txt) > 1200 else txt
+    return [(dict(t) if include_full_text else {k: v for k, v in t.items() if k != "text"}) for t in recent]
+
+
 def parse_cc_jsonl_tail(
     path: Path,
     tail_turns: int,
@@ -2043,7 +2070,9 @@ def parse_cc_jsonl_tail(
     max_ts_excl: float = 0.0,
 ) -> dict[str, Any]:
     """Parse recent turns and latest assistant/user telemetry from a Claude JSONL log."""
-    lines, file_size = _read_tail_lines_with_size(path, min_offset=min_offset, max_offset=max_offset)
+    records, file_size = _iter_tail_json_records(
+        path, min_offset=min_offset, max_offset=max_offset, max_ts_incl=max_ts_incl, max_ts_excl=max_ts_excl
+    )
     turns: list[dict[str, Any]] = []
     last_record_type: str | None = None
     last_record_ts: str | None = None
@@ -2051,36 +2080,17 @@ def parse_cc_jsonl_tail(
     last_assistant_text_msg: dict[str, Any] | None = None
     has_stop_failure = False
 
-    for raw in lines:
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            rec = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(rec, dict):
-            continue
-        rtype = rec.get("type")
-        ts = rec.get("timestamp")
-        if ts and (max_ts_incl > 0.0 or max_ts_excl > 0.0):
-            ts_ep = parse_iso_epoch(str(ts))
-            if ts_ep > 0.0:
-                if max_ts_excl > 0.0 and ts_ep >= max_ts_excl:
-                    break
-                if max_ts_incl > 0.0 and ts_ep > max_ts_incl:
-                    break
+    for rec in records:
+        rtype, ts = rec.get("type"), rec.get("timestamp")
         if rtype:
             last_record_type = rtype
         if ts:
             last_record_ts = ts
         if rtype == "StopFailure":
             has_stop_failure = True
-
         msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
         if rtype not in ("user", "assistant") or not msg:
             continue
-
         text, tools = _extract_claude_content_summary(msg.get("content"))
         if text:
             text = pf.redact_secret_like_strings(text)
@@ -2088,28 +2098,12 @@ def parse_cc_jsonl_tail(
         if rtype == "assistant" and sr:
             last_stop_reason = sr
             has_stop_failure = False
-
         if rtype == "user" and not text and tools == ["tool_result"]:
             continue
-
-        turn = {
-            "role": rtype,
-            "timestamp": ts,
-            "stop_reason": sr,
-            "tools": tools,
-            "text": text,
-        }
+        turn = {"role": rtype, "timestamp": ts, "stop_reason": sr, "tools": tools, "text": text}
         turns.append(turn)
         if rtype == "assistant" and text:
             last_assistant_text_msg = turn
-
-    recent = turns[-tail_turns:] if tail_turns > 0 else turns
-    for item in recent:
-        item["text_preview"] = (
-            item["text"][:1200] + "\n...[truncated]"
-            if len(item["text"]) > 1200
-            else item["text"]
-        )
 
     return {
         "jsonl_path": str(path),
@@ -2120,10 +2114,7 @@ def parse_cc_jsonl_tail(
         "last_stop_reason": last_stop_reason,
         "has_stop_failure": has_stop_failure,
         "last_assistant_message": last_assistant_text_msg,
-        "recent_turns": [
-            (dict(t) if include_full_text else {k: v for k, v in t.items() if k != "text"})
-            for t in recent
-        ],
+        "recent_turns": _finalize_recent_turns(turns, tail_turns, include_full_text),
     }
 
 
@@ -2243,6 +2234,14 @@ def _extract_codex_message_text(content: Any) -> str:
     return "\n".join(parts).strip()
 
 
+_CODEX_SYS_PREFIXES = (
+    "# AGENTS.md instructions",
+    "<environment_context>",
+    "<permissions instructions>",
+    "<collaboration_mode>",
+)
+
+
 def parse_codex_rollout_tail(
     path: Path,
     tail_turns: int,
@@ -2255,7 +2254,9 @@ def parse_codex_rollout_tail(
 ) -> dict[str, Any]:
     """Parse session_meta, recent turns, and task_complete from a Codex rollout JSONL."""
     meta = read_codex_session_meta(path)
-    lines, file_size = _read_tail_lines_with_size(path, min_offset=min_offset, max_offset=max_offset)
+    records, file_size = _iter_tail_json_records(
+        path, min_offset=min_offset, max_offset=max_offset, max_ts_incl=max_ts_incl, max_ts_excl=max_ts_excl
+    )
     turns: list[dict[str, Any]] = []
     last_event_type: str | None = None
     last_event_ts: str | None = None
@@ -2263,36 +2264,17 @@ def parse_codex_rollout_tail(
     last_assistant_msg: dict[str, Any] | None = None
     has_aborted = False
 
-    for raw in lines:
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            rec = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(rec, dict):
-            continue
-        rtype = rec.get("type")
-        ts = rec.get("timestamp")
-        if ts and (max_ts_incl > 0.0 or max_ts_excl > 0.0):
-            ts_ep = parse_iso_epoch(str(ts))
-            if ts_ep > 0.0:
-                if max_ts_excl > 0.0 and ts_ep >= max_ts_excl:
-                    break
-                if max_ts_incl > 0.0 and ts_ep > max_ts_incl:
-                    break
+    for rec in records:
+        rtype, ts = rec.get("type"), rec.get("timestamp")
         pl = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
         ptype = pl.get("type")
-
         if ts:
             last_event_ts = ts
         if rtype:
             last_event_type = f"{rtype}/{ptype}" if ptype else str(rtype)
 
         if rtype == "turn_context" or (rtype == "event_msg" and ptype in ("task_started", "user_message")):
-            last_task_complete = None
-            last_assistant_msg = None
+            last_task_complete = last_assistant_msg = None
             has_aborted = False
         elif rtype == "event_msg" and ptype == "turn_aborted":
             has_aborted = True
@@ -2300,11 +2282,7 @@ def parse_codex_rollout_tail(
             has_aborted = False
             msg_text = pf.redact_secret_like_strings(str(pl.get("last_agent_message") or "").strip())
             if msg_text or last_task_complete is None:
-                last_task_complete = {
-                    "timestamp": ts,
-                    "text": msg_text,
-                    "error": pf.redact_secrets_in_obj(pl.get("error")),
-                }
+                last_task_complete = {"timestamp": ts, "text": msg_text, "error": pf.redact_secrets_in_obj(pl.get("error"))}
         elif rtype == "response_item" and ptype == "message":
             role = pl.get("role")
             if role not in ("user", "assistant"):
@@ -2313,36 +2291,21 @@ def parse_codex_rollout_tail(
             if not text:
                 continue
             text = pf.redact_secret_like_strings(text)
-            if role == "user" and (
-                text.startswith("# AGENTS.md instructions")
-                or text.startswith("<environment_context>")
-                or text.startswith("<permissions instructions>")
-                or text.startswith("<collaboration_mode>")
-            ):
+            if role == "user" and text.startswith(_CODEX_SYS_PREFIXES):
                 continue
             if role == "user":
-                last_task_complete = None
-                last_assistant_msg = None
+                last_task_complete = last_assistant_msg = None
                 has_aborted = False
             turn = {"role": role, "timestamp": ts, "text": text}
             turns.append(turn)
             if role == "assistant":
                 last_assistant_msg = turn
 
-    final_msg = None
-    if last_task_complete and last_task_complete.get("text"):
-        final_msg = {"role": "codex", "timestamp": last_task_complete["timestamp"], "text": last_task_complete["text"]}
-    elif last_assistant_msg:
-        final_msg = last_assistant_msg
-
-    recent = turns[-tail_turns:] if tail_turns > 0 else turns
-    for item in recent:
-        item["text_preview"] = (
-            item["text"][:1200] + "\n...[truncated]"
-            if len(item["text"]) > 1200
-            else item["text"]
-        )
-
+    final_msg = (
+        {"role": "codex", "timestamp": last_task_complete["timestamp"], "text": last_task_complete["text"]}
+        if (last_task_complete and last_task_complete.get("text"))
+        else last_assistant_msg
+    )
     return {
         "rollout_path": str(path),
         "session_id": meta.get("id") or "",
@@ -2356,10 +2319,7 @@ def parse_codex_rollout_tail(
         "task_complete_ts": last_task_complete["timestamp"] if last_task_complete else None,
         "has_aborted": has_aborted,
         "last_assistant_message": final_msg,
-        "recent_turns": [
-            (dict(t) if include_full_text else {k: v for k, v in t.items() if k != "text"})
-            for t in recent
-        ],
+        "recent_turns": _finalize_recent_turns(turns, tail_turns, include_full_text),
     }
 
 
@@ -2419,7 +2379,7 @@ def _probe_process_group_state(
     """3-state process/group liveness check: returns ('STOPPED'|'ALIVE'|'UNKNOWN', detail)."""
     p = int(pid or 0)
     g = int(pgid or 0)
-    excl = {str(x) for x in exclude_pids if x}
+    excl = {str(x) for x in (exclude_pids or ()) if x}
     if g > 1:
         if not _pgid_exists_syscall(g):
             # Whole process group is positively gone; double-check standalone pid if different
@@ -2716,34 +2676,26 @@ def _verify_job_entities_identity(
 ) -> dict[str, tuple[str, str]]:
     """Independently verify OS identity for `wrapper`, `child`, and `pgid`.
 
-    Returns `{"wrapper": (state, detail), "child": (state, detail), "pgid": (state, detail)}` where `state` is:
-      - `'ABSENT'`: not configured, equals current process, or not alive in OS process table
-      - `'MATCH'`: verified to belong to this job (or legacy active job with no `lstart` recorded)
-      - `'RECYCLED'`: positively belongs to a different/reused OS process (MUST NOT be signaled AND MUST NOT hide
-        still-live original sibling entities such as `wrapper` or `pgid`!)
-      - `'UNKNOWN'`: OS identity query failed/timed out (MUST fail closed: block signaling AND block claim release!)
+    Returns `{"wrapper": (state, detail), "child": (state, detail), "pgid": (state, detail)}` where `state` is
+    `'ABSENT'`, `'MATCH'`, `'RECYCLED'`, or `'UNKNOWN'` (fail closed).
     """
     status = str(job.get("status") or "").upper()
     job_id = str(job.get("job_id") or "").strip()
     harness = str(job.get("harness") or "").strip().lower()
     rt_dir = str(job.get("runtime_dir") or "").strip()
     wd_str = str(job.get("workdir") or "").strip()
-    self_pid = os.getpid()
-    self_pgid = os.getpgrp()
+    self_pid, self_pgid = os.getpid(), os.getpgrp()
 
     rec_wlstart = str(job.get("wrapper_lstart") or "").strip()
     rec_clstart = str(job.get("child_lstart") or "").strip()
+    spawn_tok = str(job.get("spawn_token") or "").strip()
     pf_str = str(job.get("pid_file") or "").strip()
-    if pf_str and (not rec_wlstart or not rec_clstart):
-        pf_p = Path(pf_str)
-        if pf_p.exists():
-            try:
-                pdata = json.loads(pf_p.read_text(encoding="utf-8", errors="replace"))
-                if isinstance(pdata, dict):
-                    rec_wlstart = rec_wlstart or str(pdata.get("wrapper_lstart") or "").strip()
-                    rec_clstart = rec_clstart or str(pdata.get("child_lstart") or "").strip()
-            except (OSError, json.JSONDecodeError):
-                pass
+    if pf_str and (not rec_wlstart or not rec_clstart or not spawn_tok):
+        pdata = _common.read_json_dict(Path(pf_str))
+        if pdata:
+            rec_wlstart = rec_wlstart or str(pdata.get("wrapper_lstart") or "").strip()
+            rec_clstart = rec_clstart or str(pdata.get("child_lstart") or "").strip()
+            spawn_tok = spawn_tok or str(pdata.get("spawn_token") or "").strip()
 
     ex_rec = _is_job_exit_recorded(job)
     group_stopped = bool(
@@ -2753,318 +2705,129 @@ def _verify_job_entities_identity(
     )
     fin_ep = parse_iso_epoch(str(job.get("finished_at") or ""))
     start_ep = parse_iso_epoch(str(job.get("started_at") or ""))
-    spawn_tok = str(job.get("spawn_token") or "").strip()
-    if pf_str and not spawn_tok:
-        pf_p2 = Path(pf_str)
-        if pf_p2.exists():
-            try:
-                pd2 = json.loads(pf_p2.read_text(encoding="utf-8", errors="replace"))
-                if isinstance(pd2, dict):
-                    spawn_tok = str(pd2.get("spawn_token") or "").strip()
-            except (OSError, json.JSONDecodeError):
-                pass
 
-    def _cmd_uniquely_identifies_job(cmd_s: str) -> bool:
-        """Return True ONLY when command is literally our managed `loopctl.py _run-job --spec .../<job_id>.spec.json`
-        wrapper — NEVER matching arbitrary viewers like `less <job_id>.jsonl` or bare `rt_dir` substrings!"""
+    def _cmd_unique(cmd_s: str) -> bool:
         return bool(job_id and _is_managed_run_job_cmd(cmd_s, job_id))
 
     def _cmd_looks_like_job(cmd_s: str) -> bool:
-        cmd_l = cmd_s.lower()
-        return bool(
-            _cmd_uniquely_identifies_job(cmd_s)
-            or (harness and harness in cmd_l)
-            or (wd_str and wd_str in cmd_s)
-        )
+        return bool(_cmd_unique(cmd_s) or (harness and harness in cmd_s.lower()) or (wd_str and wd_str in cmd_s))
 
-    # 1. Independently verify `wrapper_pid`
-    wrapper_res: tuple[str, str] = ("ABSENT", "")
-    if wrapper_pid > 0 and wrapper_pid != self_pid and _pid_exists_syscall(wrapper_pid):
-        if rec_wlstart:
-            ok_wl, cur_wl = _read_pid_lstart(wrapper_pid)
-            if not ok_wl or not cur_wl:
-                if not _pid_exists_syscall(wrapper_pid):
-                    wrapper_res = ("ABSENT", "")
-                else:
-                    wrapper_res = ("UNKNOWN", f"cannot verify wrapper_pid={wrapper_pid} lstart (query failed)")
-            elif cur_wl != rec_wlstart:
-                wrapper_res = ("RECYCLED", f"wrapper_pid={wrapper_pid} lstart changed ({rec_wlstart} -> {cur_wl})")
-            else:
-                wrapper_res = ("MATCH", "")
-        elif group_stopped:
-            ok_cw, cmd_w = _read_pid_command(wrapper_pid)
-            if not ok_cw or not cmd_w:
-                if not _pid_exists_syscall(wrapper_pid):
-                    wrapper_res = ("ABSENT", "")
-                else:
-                    wrapper_res = ("UNKNOWN", f"cannot verify wrapper_pid={wrapper_pid} command after group_stopped=True")
-            elif job_id and _is_managed_run_job_cmd(cmd_w, job_id):
-                wrapper_res = ("MATCH", "")
-            else:
-                wrapper_res = ("RECYCLED", f"job {job_id} exit_file confirmed group_stopped=True and wrapper_pid={wrapper_pid} is unrelated")
-        elif status in ("COMPLETED", "STOPPED", "CANCELLED"):
-            decided_w = False
+    def _absent_or_unknown(target_pid: int, msg: str) -> tuple[str, str]:
+        return ("ABSENT", "") if not _pid_exists_syscall(target_pid) else ("UNKNOWN", msg)
+
+    def _check_lstart_bounds(target_pid: int, label: str, *, check_fin: bool) -> tuple[str, str] | None:
+        ok_ls, ls_s = _read_pid_lstart(target_pid)
+        if not ok_ls or not ls_s:
+            return _absent_or_unknown(target_pid, f"cannot verify {'completed' if check_fin else 'active'} job {job_id} {label}={target_pid} lstart")
+        cp_ep = _parse_lstart_epoch(ls_s)
+        if cp_ep > 0 and check_fin and fin_ep > 0 and cp_ep > fin_ep + 2.0:
+            return "RECYCLED", f"{label}={target_pid} started at {ls_s} after finished_at={job.get('finished_at')}"
+        if cp_ep > 0 and start_ep > 0 and cp_ep < start_ep - 2.0:
+            return "RECYCLED", f"{label}={target_pid} started at {ls_s} before started_at={job.get('started_at')}"
+        return None
+
+    def _verify_pid(target_pid: int, *, rec_lstart: str, label: str, is_wrapper: bool, wrapper_state: tuple[str, str] | None = None) -> tuple[str, str]:
+        if target_pid <= 0 or target_pid == self_pid or not _pid_exists_syscall(target_pid):
+            return "ABSENT", ""
+        if rec_lstart:
+            ok_l, cur_l = _read_pid_lstart(target_pid)
+            if not ok_l or not cur_l:
+                return _absent_or_unknown(target_pid, f"cannot verify {label}={target_pid} lstart (query failed)")
+            return ("MATCH", "") if cur_l == rec_lstart else ("RECYCLED", f"{label}={target_pid} lstart changed ({rec_lstart} -> {cur_l})")
+        if group_stopped:
+            if not is_wrapper and wrapper_state is not None:
+                if wrapper_state[0] in ("MATCH", "UNKNOWN"):
+                    return wrapper_state[0], ("" if wrapper_state[0] == "MATCH" else wrapper_state[1])
+                return "RECYCLED", f"job {job_id} exit_file already confirmed group_stopped=True"
+            ok_c, cmd_s = _read_pid_command(target_pid)
+            if not ok_c or not cmd_s:
+                return _absent_or_unknown(target_pid, f"cannot verify {label}={target_pid} command after group_stopped=True")
+            return ("MATCH", "") if _cmd_unique(cmd_s) else ("RECYCLED", f"job {job_id} exit_file confirmed group_stopped=True and {label}={target_pid} is unrelated")
+        if status in ("COMPLETED", "STOPPED", "CANCELLED"):
             if fin_ep > 0 or start_ep > 0:
-                ok_ls, ls_s = _read_pid_lstart(wrapper_pid)
-                if not ok_ls or not ls_s:
-                    if not _pid_exists_syscall(wrapper_pid):
-                        wrapper_res = ("ABSENT", "")
-                    else:
-                        wrapper_res = ("UNKNOWN", f"cannot verify completed job {job_id} wrapper_pid={wrapper_pid} lstart")
-                    decided_w = True
-                else:
-                    cp_ep = _parse_lstart_epoch(ls_s)
-                    if cp_ep > 0 and fin_ep > 0 and cp_ep > fin_ep + 2.0:
-                        wrapper_res = ("RECYCLED", f"wrapper_pid={wrapper_pid} started at {ls_s} after finished_at={job.get('finished_at')}")
-                        decided_w = True
-                    elif cp_ep > 0 and start_ep > 0 and cp_ep < start_ep - 2.0:
-                        wrapper_res = ("RECYCLED", f"wrapper_pid={wrapper_pid} started at {ls_s} before started_at={job.get('started_at')}")
-                        decided_w = True
-            if not decided_w:
-                ok_cw, cmd_w = _read_pid_command(wrapper_pid)
-                if not ok_cw or not cmd_w:
-                    if not _pid_exists_syscall(wrapper_pid):
-                        wrapper_res = ("ABSENT", "")
-                    else:
-                        wrapper_res = ("UNKNOWN", f"cannot verify process ownership for completed job {job_id} wrapper_pid={wrapper_pid}")
-                elif job_id and not _is_managed_run_job_cmd(cmd_w, job_id):
-                    wrapper_res = ("RECYCLED", f"completed job {job_id} wrapper_pid={wrapper_pid} belongs to unrelated command: {cmd_w[:80]}")
-                else:
-                    wrapper_res = ("MATCH", "")
-        else:
-            # Active job WITHOUT recorded `wrapper_lstart`: if the job carries instance identity metadata
-            # (`started_at`, `spawn_token`, or `rt_dir`), positively verify instance ownership instead of blindly
-            # signaling a potentially recycled PID!
-            if start_ep > 0 or spawn_tok or rt_dir:
-                decided_wa = False
-                if start_ep > 0:
-                    ok_ls, ls_s = _read_pid_lstart(wrapper_pid)
-                    if not ok_ls or not ls_s:
-                        if not _pid_exists_syscall(wrapper_pid):
-                            wrapper_res = ("ABSENT", "")
-                        else:
-                            wrapper_res = ("UNKNOWN", f"cannot verify active job {job_id} wrapper_pid={wrapper_pid} lstart")
-                        decided_wa = True
-                    else:
-                        cp_ep = _parse_lstart_epoch(ls_s)
-                        if cp_ep > 0 and cp_ep < start_ep - 2.0:
-                            wrapper_res = ("RECYCLED", f"wrapper_pid={wrapper_pid} started at {ls_s} before started_at={job.get('started_at')}")
-                            decided_wa = True
-                if not decided_wa:
-                    has_w_env = bool(spawn_tok or rt_dir) and _pid_has_job_env_marker(wrapper_pid, spawn_token=spawn_tok, rt_dir=rt_dir)
-                    ok_cw, cmd_w = _read_pid_command(wrapper_pid)
-                    if not ok_cw and not has_w_env:
-                        if not _pid_exists_syscall(wrapper_pid):
-                            wrapper_res = ("ABSENT", "")
-                        else:
-                            wrapper_res = ("UNKNOWN", f"cannot verify active job {job_id} wrapper_pid={wrapper_pid} command")
-                    elif has_w_env or (ok_cw and _cmd_uniquely_identifies_job(cmd_w)):
-                        wrapper_res = ("MATCH", "")
-                    else:
-                        wrapper_res = ("UNKNOWN", f"cannot positively verify ownership of legacy active wrapper_pid={wrapper_pid} without lstart")
-            else:
-                wrapper_res = ("MATCH", "")
+                bound_res = _check_lstart_bounds(target_pid, label, check_fin=True)
+                if bound_res is not None:
+                    return bound_res
+            if is_wrapper or harness or rt_dir or wrapper_pid > 0 or fin_ep > 0 or start_ep > 0:
+                ok_c, cmd_s = _read_pid_command(target_pid)
+                if not ok_c or not cmd_s:
+                    return _absent_or_unknown(target_pid, f"cannot verify process ownership for completed job {job_id} {label}={target_pid}")
+                matches = (not job_id or _is_managed_run_job_cmd(cmd_s, job_id)) if is_wrapper else _cmd_looks_like_job(cmd_s)
+                if not matches:
+                    return "RECYCLED", f"completed job {job_id} {label}={target_pid} belongs to unrelated command: {cmd_s[:80]}"
+            return "MATCH", ""
+        if start_ep > 0 or spawn_tok or rt_dir:
+            if start_ep > 0:
+                bound_res = _check_lstart_bounds(target_pid, label, check_fin=False)
+                if bound_res is not None:
+                    return bound_res
+            has_env = bool(spawn_tok or rt_dir) and _pid_has_job_env_marker(target_pid, spawn_token=spawn_tok, rt_dir=rt_dir)
+            ok_c, cmd_s = _read_pid_command(target_pid)
+            if not ok_c and not has_env:
+                return _absent_or_unknown(target_pid, f"cannot verify active job {job_id} {label}={target_pid} command")
+            if has_env or (ok_c and _cmd_unique(cmd_s)):
+                return "MATCH", ""
+            return "UNKNOWN", f"cannot positively verify ownership of legacy active {label}={target_pid} without lstart"
+        return "MATCH", ""
 
-    # 2. Independently verify `child_pid` (`pid`)
-    child_res: tuple[str, str] = ("ABSENT", "")
-    if pid > 0 and pid != self_pid:
-        if pid == wrapper_pid:
-            child_res = wrapper_res
-        elif _pid_exists_syscall(pid):
-            if rec_clstart:
-                ok_cl, cur_cl = _read_pid_lstart(pid)
-                if not ok_cl or not cur_cl:
-                    if not _pid_exists_syscall(pid):
-                        child_res = ("ABSENT", "")
-                    else:
-                        child_res = ("UNKNOWN", f"cannot verify pid={pid} lstart (query failed)")
-                elif cur_cl != rec_clstart:
-                    child_res = ("RECYCLED", f"pid={pid} lstart changed ({rec_clstart} -> {cur_cl})")
-                else:
-                    child_res = ("MATCH", "")
-            elif group_stopped:
-                if wrapper_res[0] == "MATCH":
-                    child_res = ("MATCH", "")
-                elif wrapper_res[0] == "UNKNOWN":
-                    child_res = ("UNKNOWN", wrapper_res[1])
-                else:
-                    child_res = ("RECYCLED", f"job {job_id} exit_file already confirmed group_stopped=True")
-            elif status in ("COMPLETED", "STOPPED", "CANCELLED"):
-                decided_c = False
-                if fin_ep > 0 or start_ep > 0:
-                    ok_ls, ls_s = _read_pid_lstart(pid)
-                    if not ok_ls or not ls_s:
-                        if not _pid_exists_syscall(pid):
-                            child_res = ("ABSENT", "")
-                        else:
-                            child_res = ("UNKNOWN", f"cannot verify completed job {job_id} pid={pid} lstart")
-                        decided_c = True
-                    else:
-                        cp_ep = _parse_lstart_epoch(ls_s)
-                        if cp_ep > 0 and fin_ep > 0 and cp_ep > fin_ep + 2.0:
-                            child_res = ("RECYCLED", f"pid={pid} started at {ls_s} after finished_at={job.get('finished_at')}")
-                            decided_c = True
-                        elif cp_ep > 0 and start_ep > 0 and cp_ep < start_ep - 2.0:
-                            child_res = ("RECYCLED", f"pid={pid} started at {ls_s} before started_at={job.get('started_at')}")
-                            decided_c = True
-                if not decided_c:
-                    if harness or rt_dir or wrapper_pid > 0 or fin_ep > 0 or start_ep > 0:
-                        ok_cp, cmd_p = _read_pid_command(pid)
-                        if not ok_cp or not cmd_p:
-                            if not _pid_exists_syscall(pid):
-                                child_res = ("ABSENT", "")
-                            else:
-                                child_res = ("UNKNOWN", f"cannot verify process ownership for completed job {job_id} pid={pid}")
-                        elif not _cmd_looks_like_job(cmd_p):
-                            child_res = ("RECYCLED", f"completed job {job_id} pid={pid} belongs to unrelated command: {cmd_p[:80]}")
-                        else:
-                            child_res = ("MATCH", "")
-                    else:
-                        child_res = ("MATCH", "")
-            else:
-                # Active job WITHOUT recorded `child_lstart`: if the job carries instance metadata (`started_at`,
-                # `spawn_token`, or `rt_dir`), require positive instance proof (env token/runtime or managed wrapper)
-                # rather than blindly signaling a potentially recycled PID!
-                if start_ep > 0 or spawn_tok or rt_dir:
-                    decided_ca = False
-                    if start_ep > 0:
-                        ok_ls, ls_s = _read_pid_lstart(pid)
-                        if not ok_ls or not ls_s:
-                            if not _pid_exists_syscall(pid):
-                                child_res = ("ABSENT", "")
-                            else:
-                                child_res = ("UNKNOWN", f"cannot verify active job {job_id} pid={pid} lstart")
-                            decided_ca = True
-                        else:
-                            cp_ep = _parse_lstart_epoch(ls_s)
-                            if cp_ep > 0 and cp_ep < start_ep - 2.0:
-                                child_res = ("RECYCLED", f"pid={pid} started at {ls_s} before started_at={job.get('started_at')}")
-                                decided_ca = True
-                    if not decided_ca:
-                        has_c_env = bool(spawn_tok or rt_dir) and _pid_has_job_env_marker(pid, spawn_token=spawn_tok, rt_dir=rt_dir)
-                        ok_cp, cmd_p = _read_pid_command(pid)
-                        if not ok_cp and not has_c_env:
-                            if not _pid_exists_syscall(pid):
-                                child_res = ("ABSENT", "")
-                            else:
-                                child_res = ("UNKNOWN", f"cannot verify active job {job_id} pid={pid} command")
-                        elif has_c_env or (ok_cp and _cmd_uniquely_identifies_job(cmd_p)):
-                            child_res = ("MATCH", "")
-                        else:
-                            child_res = ("UNKNOWN", f"cannot positively verify ownership of legacy active pid={pid} without lstart")
-                else:
-                    child_res = ("MATCH", "")
+    wrapper_res = _verify_pid(wrapper_pid, rec_lstart=rec_wlstart, label="wrapper_pid", is_wrapper=True)
+    child_res = wrapper_res if (pid > 0 and pid == wrapper_pid) else _verify_pid(
+        pid, rec_lstart=rec_clstart, label="pid", is_wrapper=False, wrapper_state=wrapper_res
+    )
 
-    # 3. Independently verify `child_pgid` (`pgid`): a recycled `child_pid` (especially when recycled into a
-    #    DIFFERENT process group!) MUST NEVER hide a still-alive original `wrapper` or surviving `pgid` members,
-    #    and an `UNKNOWN` identity on a process inside `pgid` MUST propagate `UNKNOWN` to `pgid` (fail closed)!
     pgid_res: tuple[str, str] = ("ABSENT", "")
     if pgid > 1 and pgid != self_pgid and _pgid_exists_syscall(pgid):
         decided_pg = False
-        if wrapper_res[0] != "ABSENT":
-            w_pg_st, _ = _verify_pid_pgid_match(wrapper_pid, pgid)
-            if wrapper_res[0] == "MATCH" and w_pg_st == "MATCH":
-                pgid_res = ("MATCH", "")
-                decided_pg = True
-            elif wrapper_res[0] == "UNKNOWN" and (w_pg_st in ("MATCH", "UNKNOWN") or wrapper_pid == pgid):
-                pgid_res = ("UNKNOWN", wrapper_res[1])
-                decided_pg = True
-            elif wrapper_res[0] == "RECYCLED" and w_pg_st == "MATCH":
-                pgid_res = ("RECYCLED", wrapper_res[1])
-                decided_pg = True
-
-        if not decided_pg and child_res[0] != "ABSENT":
-            c_pg_st, _ = _verify_pid_pgid_match(pid, pgid)
-            if child_res[0] == "MATCH" and c_pg_st == "MATCH":
-                pgid_res = ("MATCH", "")
-                decided_pg = True
-            elif child_res[0] == "UNKNOWN" and (c_pg_st in ("MATCH", "UNKNOWN") or pid == pgid):
-                pgid_res = ("UNKNOWN", child_res[1])
-                decided_pg = True
-            elif child_res[0] == "RECYCLED" and c_pg_st == "MATCH":
-                pgid_res = ("RECYCLED", child_res[1])
-                decided_pg = True
-
+        for leader_pid, leader_res in ((wrapper_pid, wrapper_res), (pid, child_res)):
+            if decided_pg or leader_res[0] == "ABSENT":
+                continue
+            l_pg_st, _ = _verify_pid_pgid_match(leader_pid, pgid)
+            if leader_res[0] == "MATCH" and l_pg_st == "MATCH":
+                pgid_res, decided_pg = ("MATCH", ""), True
+            elif leader_res[0] == "UNKNOWN" and (l_pg_st in ("MATCH", "UNKNOWN") or leader_pid == pgid):
+                pgid_res, decided_pg = ("UNKNOWN", leader_res[1]), True
+            elif leader_res[0] == "RECYCLED" and l_pg_st == "MATCH":
+                pgid_res, decided_pg = ("RECYCLED", leader_res[1]), True
         if not decided_pg:
             if group_stopped:
                 pgid_res = ("RECYCLED", f"job {job_id} exit_file already confirmed group_stopped=True")
-            elif status in ("COMPLETED", "STOPPED", "CANCELLED"):
-                ok_m, members = _list_pgid_members_checked(pgid)
-                if not ok_m:
-                    if not _pgid_exists_syscall(pgid):
-                        pgid_res = ("ABSENT", "")
-                    else:
-                        pgid_res = ("UNKNOWN", f"cannot verify process group ownership for completed job {job_id} pgid={pgid}")
-                elif not members:
-                    pgid_res = ("ABSENT", "")
-                else:
-                    eps = [_parse_lstart_epoch(ls) for _, ls, _ in members]
-                    if fin_ep > 0 and eps and all(e > 0 and e > fin_ep + 2.0 for e in eps):
-                        pgid_res = ("RECYCLED", f"completed job {job_id} pgid={pgid} members all started after finished_at")
-                    elif start_ep > 0 and eps and all(e > 0 and e < start_ep - 2.0 for e in eps):
-                        pgid_res = ("RECYCLED", f"completed job {job_id} pgid={pgid} members all started before started_at")
-                    elif not (
-                        (bool(spawn_tok or rt_dir) and any(_pid_has_job_env_marker(mp, spawn_token=spawn_tok, rt_dir=rt_dir) for mp, _, _ in members))
-                        or any(_cmd_uniquely_identifies_job(cmd_m) for _, _, cmd_m in members)
-                    ):
-                        pgid_res = ("RECYCLED", f"completed job {job_id} pgid={pgid} belongs to unrelated process(es)")
-                    else:
-                        pgid_res = ("MATCH", "")
             else:
-                # Active/non-completed job whose recorded leader exited (or was recycled into a DIFFERENT PGID!)
-                # while `pgid` still has surviving members: positively verify THIS-job-unique ownership
-                # (`HARNESS_LOOP_JOB_TOKEN`, per-job `runtime_dir`, or `job_id` in argv — NEVER shared `workdir`
-                # or generic `harness`!) so an unrelated process in the same repo is NEVER killed!
                 ok_m, members = _list_pgid_members_checked(pgid)
+                is_done_st = status in ("COMPLETED", "STOPPED", "CANCELLED")
                 if not ok_m:
-                    if not _pgid_exists_syscall(pgid):
-                        pgid_res = ("ABSENT", "")
-                    else:
-                        pgid_res = ("UNKNOWN", f"cannot verify surviving members of pgid={pgid}")
+                    pgid_res = ("ABSENT", "") if not _pgid_exists_syscall(pgid) else (
+                        "UNKNOWN",
+                        f"cannot verify process group ownership for completed job {job_id} pgid={pgid}"
+                        if is_done_st
+                        else f"cannot verify surviving members of pgid={pgid}",
+                    )
                 elif not members:
                     pgid_res = ("ABSENT", "")
                 else:
-                    min_job_ep = min(
-                        (e for e in (_parse_lstart_epoch(rec_wlstart), _parse_lstart_epoch(rec_clstart), start_ep) if e > 0),
-                        default=0.0,
-                    )
                     eps = [_parse_lstart_epoch(ls) for _, ls, _ in members]
-                    if min_job_ep > 0 and eps and all(e > 0 and e < min_job_ep - 2.0 for e in eps):
-                        pgid_res = ("RECYCLED", f"pgid={pgid} surviving members all started before job start")
-                    elif job_id or spawn_tok or rec_wlstart or rec_clstart or start_ep > 0 or rt_dir:
-                        has_env = bool(spawn_tok or rt_dir) and any(
-                            _pid_has_job_env_marker(mp, spawn_token=spawn_tok, rt_dir=rt_dir) for mp, _, _ in members
-                        )
-                        has_unique_cmd = any(_cmd_uniquely_identifies_job(cmd_m) for _, _, cmd_m in members)
-                        if has_env or has_unique_cmd:
+                    has_env = bool(spawn_tok or rt_dir) and any(
+                        _pid_has_job_env_marker(mp, spawn_token=spawn_tok, rt_dir=rt_dir) for mp, _, _ in members
+                    )
+                    has_unique = any(_cmd_unique(cmd_m) for _, _, cmd_m in members)
+                    if is_done_st:
+                        if fin_ep > 0 and eps and all(e > 0 and e > fin_ep + 2.0 for e in eps):
+                            pgid_res = ("RECYCLED", f"completed job {job_id} pgid={pgid} members all started after finished_at")
+                        elif start_ep > 0 and eps and all(e > 0 and e < start_ep - 2.0 for e in eps):
+                            pgid_res = ("RECYCLED", f"completed job {job_id} pgid={pgid} members all started before started_at")
+                        elif not (has_env or has_unique):
+                            pgid_res = ("RECYCLED", f"completed job {job_id} pgid={pgid} belongs to unrelated process(es)")
+                        else:
+                            pgid_res = ("MATCH", "")
+                    else:
+                        min_ep = min((e for e in (_parse_lstart_epoch(rec_wlstart), _parse_lstart_epoch(rec_clstart), start_ep) if e > 0), default=0.0)
+                        if min_ep > 0 and eps and all(e > 0 and e < min_ep - 2.0 for e in eps):
+                            pgid_res = ("RECYCLED", f"pgid={pgid} surviving members all started before job start")
+                        elif not (job_id or spawn_tok or rec_wlstart or rec_clstart or start_ep > 0 or rt_dir) or has_env or has_unique:
                             pgid_res = ("MATCH", "")
                         else:
-                            pgid_res = (
-                                "UNKNOWN",
-                                f"cannot positively verify ownership of leaderless pgid={pgid} for job {job_id or '(unnamed)'}",
-                            )
-                    else:
-                        pgid_res = ("MATCH", "")
+                            pgid_res = ("UNKNOWN", f"cannot positively verify ownership of leaderless pgid={pgid} for job {job_id or '(unnamed)'}")
 
     return {"wrapper": wrapper_res, "child": child_res, "pgid": pgid_res}
-
-
-def _verify_job_process_identity(
-    job: dict[str, Any], *, pid: int, pgid: int, wrapper_pid: int
-) -> tuple[str, str]:
-    """Compatibility summary wrapper over per-entity `_verify_job_entities_identity`."""
-    ent = _verify_job_entities_identity(job, pid=pid, pgid=pgid, wrapper_pid=wrapper_pid)
-    states = [ent["pgid"], ent["child"], ent["wrapper"]]
-    for st, det in states:
-        if st == "UNKNOWN":
-            return "UNKNOWN", det
-    for st, _ in states:
-        if st == "MATCH":
-            return "MATCH", ""
-    for st, det in states:
-        if st == "RECYCLED":
-            return "RECYCLED", det
-    return "MATCH", ""
 
 
 def _verified_claude_bg_id(job: dict[str, Any] | None) -> str:
@@ -3756,6 +3519,16 @@ def _writer_claim_path(repo: Path, workdir: Path) -> Path:
     return _writers_dir_for_workdir(repo, workdir) / f"{key}.json"
 
 
+def _read_claim_file(claim_path: Path) -> dict[str, Any] | None:
+    return _common.read_json_dict(claim_path) or None
+
+
+def _claim_owned_by(claim: dict[str, Any] | None, job_id: str, spawn_token: str = "") -> bool:
+    if not isinstance(claim, dict) or claim.get("job_id") != job_id:
+        return False
+    return not (spawn_token and claim.get("spawn_token") and claim.get("spawn_token") != spawn_token)
+
+
 def _probe_writer_claim_state(
     claim: dict[str, Any],
     *,
@@ -3764,8 +3537,6 @@ def _probe_writer_claim_state(
     """Conservative 3-state claim probe OUTSIDE locks: returns ('STOPPED'|'ALIVE'|'UNKNOWN', detail)."""
     if not isinstance(claim, dict):
         return "STOPPED", ""
-    # If this is a failover handoff claim protecting a previous worker until stop confirmation,
-    # probe the embedded previous_holder even if the failover process itself exited mid-handoff!
     prev_holder = claim.get("previous_holder")
     if isinstance(prev_holder, dict) and prev_holder:
         st_prev, det_prev = _probe_writer_claim_state(prev_holder, claude_agents_checked=claude_agents_checked)
@@ -3773,11 +3544,9 @@ def _probe_writer_claim_state(
             return st_prev, f"handoff previous_holder active ({det_prev})"
 
     state = str(claim.get("state") or "").upper()
-    harness = str(claim.get("harness") or "")
-    backend = str(claim.get("backend") or "")
+    harness, backend = str(claim.get("harness") or ""), str(claim.get("backend") or "")
     workdir = Path(str(claim.get("workdir") or ".")).resolve()
 
-    # Check pre-published pid_file FIRST (even in STARTING after launcher exit!)
     pf_str = str(claim.get("pid_file") or "").strip()
     if pf_str and Path(pf_str).exists():
         try:
@@ -3798,92 +3567,46 @@ def _probe_writer_claim_state(
             return st_w, f"wrapper {det_w}"
 
     ef = str(claim.get("exit_file") or "").strip()
-    exit_data: dict[str, Any] | None = None
-    if ef:
-        p = Path(ef)
-        if p.exists():
-            try:
-                data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
-                if isinstance(data, dict) and "exit_code" in data:
-                    exit_data = data
-            except (OSError, json.JSONDecodeError):
-                pass
-    exit_group_stopped = bool(exit_data is not None and exit_data.get("group_stopped", True) is not False)
+    ex_raw = _common.read_json_dict(Path(ef)) if ef else {}
+    exit_data = ex_raw if "exit_code" in ex_raw else None
+    is_claude_bg = backend == "claude_bg" or (harness == "claude" and backend not in ("wrapper", "cmux"))
 
-    if state == "STARTING":
-        owner_pid = int(claim.get("owner_pid") or 0)
-        # Never reclaim a STARTING claim while its launcher process is still alive (no arbitrary age cutoff!)
-        if owner_pid > 0 and _pid_exists_syscall(owner_pid):
-            if is_pid_alive(owner_pid):
-                return "ALIVE", f"launcher pid={owner_pid} still starting"
-        # Launcher died mid-start: for claude (detached daemon or cmux), verify positively via claude agents!
-        if backend == "cmux":
-            st_cm, det_cm = _probe_cmux_session_state(
-                workdir,
-                session_id=str(claim.get("session_id") or "").strip(),
-                agents_checked=claude_agents_checked,
-            )
-            if st_cm != "STOPPED":
-                return st_cm, f"launcher exited during STARTING; {det_cm}"
-            return "STOPPED", ""
-        if backend == "claude_bg" or (harness == "claude" and backend not in ("wrapper", "cmux")):
-            st_bg = str(claim.get("bg_id") or "").strip()
-            st_sid = str(claim.get("session_id") or "").strip()
-            # Invariant (#2): a STARTING `claude_bg` claim without a confirmed fresh `bg_id` (or explicitly flagged
-            # `launch_identity_unverified`) MUST NEVER use a pre-existing resumed `session_id` to prove STOPPED!
-            if st_bg and not claim.get("launch_identity_unverified"):
-                st_c, det_c, _ = _probe_claude_bg_state(
-                    workdir,
-                    bg_id=st_bg,
-                    session_id=st_sid,
-                    agents_checked=claude_agents_checked,
-                )
-                if st_c != "STOPPED":
-                    return st_c, f"launcher exited during STARTING; {det_c}"
-                return "STOPPED", ""
-            ok_q, agents, err_q = (
-                claude_agents_checked if claude_agents_checked is not None else query_claude_agents_checked(workdir)
-            )
-            if not ok_q:
-                return "UNKNOWN", f"launcher exited during STARTING and claude agents query failed: {err_q}"
-            for a in agents:
-                if _is_claude_agent_active(a):
-                    return "ALIVE", f"claude agent {a.get('id')} state={a.get('state')}/{a.get('status')} after launcher exit"
-            return "UNKNOWN", "unresolved claude_bg STARTING claim without confirmed bg_id cannot be proven stopped via empty agents list or old session_id"
-        return "STOPPED", ""
-
-    if backend == "cmux":
-        return _probe_cmux_session_state(
-            workdir,
-            session_id=str(claim.get("session_id") or "").strip(),
-            agents_checked=claude_agents_checked,
-        )
-
-    if backend == "claude_bg" or (harness == "claude" and backend not in ("wrapper", "cmux")):
+    def _probe_claude_bg_claim(*, starting: bool) -> tuple[str, str]:
         bg_id = str(claim.get("bg_id") or "").strip()
         sid = str(claim.get("session_id") or "").strip()
         if bg_id and not claim.get("launch_identity_unverified"):
-            st_c, det_c, _ = _probe_claude_bg_state(
-                workdir,
-                bg_id=bg_id,
-                session_id=sid,
-                agents_checked=claude_agents_checked,
-            )
+            st_c, det_c, _ = _probe_claude_bg_state(workdir, bg_id=bg_id, session_id=sid, agents_checked=claude_agents_checked)
             if st_c != "STOPPED":
-                return st_c, det_c
+                return st_c, (f"launcher exited during STARTING; {det_c}" if starting else det_c)
             return "STOPPED", ""
-        # Missing bg_id/session_id OR unverified launch without confirmed bg_id: NEVER assume STOPPED!
-        ok_q, agents, err_q = (
-            claude_agents_checked if claude_agents_checked is not None else query_claude_agents_checked(workdir)
-        )
+        ok_q, agents, err_q = claude_agents_checked if claude_agents_checked is not None else query_claude_agents_checked(workdir)
         if not ok_q:
-            return "UNKNOWN", f"unindexed/unverified claude claim and agents query failed: {err_q}"
+            msg = "launcher exited during STARTING and claude agents query failed" if starting else "unindexed/unverified claude claim and agents query failed"
+            return "UNKNOWN", f"{msg}: {err_q}"
         for a in agents:
             if _is_claude_agent_active(a):
+                if starting:
+                    return "ALIVE", f"claude agent {a.get('id')} state={a.get('state')}/{a.get('status')} after launcher exit"
                 return "ALIVE", f"claude agent {a.get('id') or a.get('sessionId')} state={a.get('state')}/{a.get('status')}"
-        return "UNKNOWN", "unindexed/unverified claude_bg claim without confirmed bg_id cannot be proven stopped via empty agents list or old session_id"
+        tag = "unresolved claude_bg STARTING" if starting else "unindexed/unverified claude_bg"
+        return "UNKNOWN", f"{tag} claim without confirmed bg_id cannot be proven stopped via empty agents list or old session_id"
 
-    if exit_data is not None and not exit_group_stopped:
+    if state == "STARTING":
+        owner_pid = int(claim.get("owner_pid") or 0)
+        if owner_pid > 0 and _pid_exists_syscall(owner_pid) and is_pid_alive(owner_pid):
+            return "ALIVE", f"launcher pid={owner_pid} still starting"
+        if backend == "cmux":
+            st_cm, det_cm = _probe_cmux_session_state(workdir, session_id=str(claim.get("session_id") or "").strip(), agents_checked=claude_agents_checked)
+            return (st_cm, f"launcher exited during STARTING; {det_cm}") if st_cm != "STOPPED" else ("STOPPED", "")
+        if is_claude_bg:
+            return _probe_claude_bg_claim(starting=True)
+        return "STOPPED", ""
+
+    if backend == "cmux":
+        return _probe_cmux_session_state(workdir, session_id=str(claim.get("session_id") or "").strip(), agents_checked=claude_agents_checked)
+    if is_claude_bg:
+        return _probe_claude_bg_claim(starting=False)
+    if exit_data is not None and exit_data.get("group_stopped", True) is False:
         return "UNKNOWN", "exit_file recorded group_stopped=False"
     return "STOPPED", ""
 
@@ -3915,13 +3638,7 @@ def _acquire_workdir_writer_claim(
 
     for _attempt in range(5):
         with _writers_lock(repo, scope_dir):
-            existing_snap: dict[str, Any] | None = None
-            if claim_path.exists():
-                try:
-                    loaded = json.loads(claim_path.read_text(encoding="utf-8", errors="replace"))
-                    existing_snap = loaded if isinstance(loaded, dict) else None
-                except (OSError, json.JSONDecodeError):
-                    existing_snap = None
+            existing_snap = _read_claim_file(claim_path)
 
         conflicts: list[dict[str, Any]] = []
         if claude_agents_checked is not None:
@@ -3929,103 +3646,47 @@ def _acquire_workdir_writer_claim(
             if ok_q:
                 for a in agents:
                     if _is_claude_agent_active(a):
-                        a_id = str(a.get("id") or "")
-                        a_sid = str(a.get("sessionId") or "")
+                        a_id, a_sid = str(a.get("id") or ""), str(a.get("sessionId") or "")
                         if (a_id and a_id in ignored_claude) or (a_sid and a_sid in ignored_claude):
                             continue
-                        conflicts.append(
-                            {
-                                "harness": "claude",
-                                "workdir": str(scope_dir),
-                                "session_id": a_sid,
-                                "bg_id": a_id,
-                                "detail": a,
-                            }
-                        )
+                        conflicts.append({"harness": "claude", "workdir": str(scope_dir), "session_id": a_sid, "bg_id": a_id, "detail": a})
             elif harness == "claude" and not force:
                 if existing_snap and (existing_snap.get("harness") == "claude" or existing_snap.get("backend") in ("claude_bg", "cmux")):
                     if str(existing_snap.get("job_id") or "") not in ignored:
-                        conflicts.append(
-                            {
-                                "harness": "claude",
-                                "workdir": str(scope_dir),
-                                "reason": "claude_agents_query_failed",
-                                "error": err_q,
-                            }
-                        )
+                        conflicts.append({"harness": "claude", "workdir": str(scope_dir), "reason": "claude_agents_query_failed", "error": err_q})
 
         snap_cas_key = _claim_cas_key(existing_snap)
         if existing_snap is not None:
-            ex_jid = str(existing_snap.get("job_id") or "")
-            ex_tok = str(existing_snap.get("spawn_token") or "")
-            is_handoff = bool(handoff_token and ex_tok and ex_tok == handoff_token)
-            if ex_jid not in ignored and not is_handoff:
+            ex_jid, ex_tok = str(existing_snap.get("job_id") or ""), str(existing_snap.get("spawn_token") or "")
+            if ex_jid not in ignored and not (handoff_token and ex_tok and ex_tok == handoff_token):
                 if _is_cmux_claim_manifest_completed(repo, existing_snap):
-                    # Invariant (#3): if a prior `cmux` turn already reached `COMPLETED` (e.g., process crashed
-                    # between manifest commit and claim unlink), check whether the interactive session is now
-                    # idle (`_probe_claude_bg_state == STOPPED`) so rework is never permanently wedged!
                     liveness, detail, _ = _probe_claude_bg_state(
-                        scope_dir,
-                        session_id=str(existing_snap.get("session_id") or "").strip(),
-                        agents_checked=claude_agents_checked,
+                        scope_dir, session_id=str(existing_snap.get("session_id") or "").strip(), agents_checked=claude_agents_checked,
                     )
                 else:
-                    liveness, detail = _probe_writer_claim_state(
-                        existing_snap, claude_agents_checked=claude_agents_checked
-                    )
+                    liveness, detail = _probe_writer_claim_state(existing_snap, claude_agents_checked=claude_agents_checked)
                 if liveness in ("ALIVE", "UNKNOWN"):
-                    conflicts.append(
-                        {
-                            "harness": existing_snap.get("harness") or "",
-                            "workdir": str(scope_dir),
-                            "run_id": existing_snap.get("run_id") or "",
-                            "job_id": ex_jid,
-                            "pid": int(existing_snap.get("pid") or 0),
-                            "pgid": int(existing_snap.get("pgid") or 0),
-                            "state": existing_snap.get("state") or "RUNNING",
-                            "liveness": liveness,
-                            "detail": detail,
-                        }
-                    )
+                    conflicts.append({
+                        "harness": existing_snap.get("harness") or "", "workdir": str(scope_dir),
+                        "run_id": existing_snap.get("run_id") or "", "job_id": ex_jid,
+                        "pid": int(existing_snap.get("pid") or 0), "pgid": int(existing_snap.get("pgid") or 0),
+                        "state": existing_snap.get("state") or "RUNNING", "liveness": liveness, "detail": detail,
+                    })
 
         if conflicts and not force:
             return False, conflicts, ""
 
         with _writers_lock(repo, scope_dir):
-            cur_existing: dict[str, Any] | None = None
-            if claim_path.exists():
-                try:
-                    loaded2 = json.loads(claim_path.read_text(encoding="utf-8", errors="replace"))
-                    cur_existing = loaded2 if isinstance(loaded2, dict) else None
-                except (OSError, json.JSONDecodeError):
-                    cur_existing = None
-            if not force:
-                cur_cas_key = _claim_cas_key(cur_existing)
-                # Full CAS check: ANY change in existence, spawn_token, version, or state invalidates stale probe!
-                if cur_cas_key != snap_cas_key:
-                    continue
-
+            if not force and _claim_cas_key(_read_claim_file(claim_path)) != snap_cas_key:
+                continue
             payload = {
-                "run_id": run_id,
-                "job_id": job_id,
-                "harness": harness,
-                "backend": backend,
-                "session_name": session_name,
-                "workdir": str(scope_dir),
-                "state": "STARTING",
-                "version": 1,
-                "owner_pid": os.getpid(),
-                "pid": 0,
-                "pgid": 0,
-                "wrapper_pid": 0,
-                "bg_id": "",
-                "session_id": "",
-                "pid_file": str(pid_file or ""),
-                "exit_file": str(exit_file or ""),
+                "run_id": run_id, "job_id": job_id, "harness": harness, "backend": backend,
+                "session_name": session_name, "workdir": str(scope_dir), "state": "STARTING",
+                "version": 1, "owner_pid": os.getpid(), "pid": 0, "pgid": 0, "wrapper_pid": 0,
+                "bg_id": "", "session_id": "", "pid_file": str(pid_file or ""), "exit_file": str(exit_file or ""),
                 "spawn_token": token,
                 "previous_holder": dict(previous_holder) if isinstance(previous_holder, dict) and previous_holder else None,
-                "created_epoch": round(time.time(), 3),
-                "updated_at": now_iso(),
+                "created_epoch": round(time.time(), 3), "updated_at": now_iso(),
             }
             _atomic_write_text(claim_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
             return True, [], token
@@ -4036,58 +3697,20 @@ def _acquire_workdir_writer_claim(
 def _read_writer_claim_snapshot(repo: Path, workdir: Path) -> dict[str, Any] | None:
     """Read current writer claim JSON snapshot under lock, or None if absent."""
     scope_dir = workdir.resolve()
-    claim_path = _writer_claim_path(repo, scope_dir)
     with _writers_lock(repo, scope_dir):
-        if not claim_path.exists():
-            return None
-        try:
-            loaded = json.loads(claim_path.read_text(encoding="utf-8", errors="replace"))
-            return loaded if isinstance(loaded, dict) else None
-        except (OSError, json.JSONDecodeError):
-            return None
+        return _read_claim_file(_writer_claim_path(repo, scope_dir))
 
 
-def _writer_claim_matches(
-    repo: Path,
-    workdir: Path,
-    *,
-    job_id: str,
-    spawn_token: str = "",
-) -> bool:
+def _writer_claim_matches(repo: Path, workdir: Path, *, job_id: str, spawn_token: str = "") -> bool:
     """Verify under lock that the workdir writer claim is STILL owned by (job_id, spawn_token)."""
-    snap = _read_writer_claim_snapshot(repo, workdir)
-    if not isinstance(snap, dict):
-        return False
-    if snap.get("job_id") != job_id:
-        return False
-    if spawn_token and snap.get("spawn_token") and snap.get("spawn_token") != spawn_token:
-        return False
-    return True
+    return _claim_owned_by(_read_writer_claim_snapshot(repo, workdir), job_id, spawn_token)
 
 
-def _read_head_if_claim_owned(
-    repo: Path,
-    workdir: Path,
-    *,
-    job_id: str,
-    spawn_token: str = "",
-) -> str:
-    """Atomically verify writer claim ownership AND read git HEAD while holding `_writers_lock`.
-
-    Invariant (#10): No rival job can acquire the workdir claim and commit between claim check and HEAD read!
-    """
+def _read_head_if_claim_owned(repo: Path, workdir: Path, *, job_id: str, spawn_token: str = "") -> str:
+    """Atomically verify writer claim ownership AND read git HEAD while holding `_writers_lock`."""
     scope_dir = workdir.resolve()
-    claim_path = _writer_claim_path(repo, scope_dir)
     with _writers_lock(repo, scope_dir):
-        if not claim_path.exists():
-            return ""
-        try:
-            snap = json.loads(claim_path.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, json.JSONDecodeError):
-            return ""
-        if not isinstance(snap, dict) or snap.get("job_id") != job_id:
-            return ""
-        if spawn_token and snap.get("spawn_token") and snap.get("spawn_token") != spawn_token:
+        if not _claim_owned_by(_read_claim_file(_writer_claim_path(repo, scope_dir)), job_id, spawn_token):
             return ""
         return git_head_full(scope_dir) if scope_dir.exists() else ""
 
@@ -4118,92 +3741,55 @@ def _update_workdir_writer_claim(
     scope_dir = workdir.resolve()
     claim_path = _writer_claim_path(repo, scope_dir)
     with _writers_lock(repo, scope_dir):
-        if not claim_path.exists():
+        existing = _read_claim_file(claim_path)
+        if not _claim_owned_by(existing, job_id, spawn_token):
             return False
-        try:
-            existing = json.loads(claim_path.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, json.JSONDecodeError):
-            return False
-        if not isinstance(existing, dict) or existing.get("job_id") != job_id:
-            return False
-        if spawn_token and existing.get("spawn_token") and existing.get("spawn_token") != spawn_token:
-            return False
-        if new_job_id:
-            existing["job_id"] = new_job_id
-        if new_spawn_token:
-            existing["spawn_token"] = new_spawn_token
-        if harness:
-            existing["harness"] = harness
-        if backend:
-            existing["backend"] = backend
+        assert existing is not None
+        for k, v in (("job_id", new_job_id), ("spawn_token", new_spawn_token), ("harness", harness), ("backend", backend)):
+            if v:
+                existing[k] = v
         if clear_previous_holder:
             existing["previous_holder"] = None
         existing["state"] = state
         existing["version"] = int(existing.get("version") or 1) + 1
         if state == "STARTING":
-            existing["owner_pid"] = int(owner_pid) if owner_pid is not None else os.getpid()
-            existing["pid"] = 0
-            existing["pgid"] = 0
-            existing["wrapper_pid"] = 0
-            existing["bg_id"] = ""
-            existing["pid_file"] = str(pid_file or "")
-            existing["exit_file"] = str(exit_file or "")
+            existing.update({
+                "owner_pid": int(owner_pid) if owner_pid is not None else os.getpid(),
+                "pid": 0, "pgid": 0, "wrapper_pid": 0, "bg_id": "",
+                "pid_file": str(pid_file or ""), "exit_file": str(exit_file or ""),
+            })
         elif owner_pid is not None:
             existing["owner_pid"] = int(owner_pid)
-        if pid > 0:
-            existing["pid"] = pid
-        if pgid > 0:
-            existing["pgid"] = pgid
-        if wrapper_pid > 0:
-            existing["wrapper_pid"] = wrapper_pid
+        for k, v in (("pid", pid), ("pgid", pgid), ("wrapper_pid", wrapper_pid)):
+            if v > 0:
+                existing[k] = v
         if bg_id:
             existing["bg_id"] = bg_id
             if launch_identity_unverified is None:
                 existing["launch_identity_unverified"] = False
         if launch_identity_unverified is not None:
             existing["launch_identity_unverified"] = bool(launch_identity_unverified)
-        if session_id:
-            existing["session_id"] = session_id
-        if pid_file:
-            existing["pid_file"] = pid_file
-        if exit_file:
-            existing["exit_file"] = exit_file
+        for k, v in (("session_id", session_id), ("pid_file", pid_file), ("exit_file", exit_file)):
+            if v:
+                existing[k] = v
         existing["updated_at"] = now_iso()
         _atomic_write_text(claim_path, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
         return True
 
 
-def _release_workdir_writer_claim(
-    repo: Path,
-    workdir: Path,
-    *,
-    job_id: str,
-    spawn_token: str = "",
-) -> None:
+def _release_workdir_writer_claim(repo: Path, workdir: Path, *, job_id: str, spawn_token: str = "") -> None:
     """Release workdir writer claim only if owned by job_id (and optional spawn_token)."""
     scope_dir = workdir.resolve()
     claim_path = _writer_claim_path(repo, scope_dir)
     with _writers_lock(repo, scope_dir):
         if not claim_path.exists():
             return
-        try:
-            existing = json.loads(claim_path.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, json.JSONDecodeError):
-            existing = None
-        if not isinstance(existing, dict):
+        existing = _read_claim_file(claim_path)
+        if existing is None or _claim_owned_by(existing, job_id, spawn_token):
             try:
                 claim_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            return
-        if existing.get("job_id") != job_id:
-            return
-        if spawn_token and existing.get("spawn_token") and existing.get("spawn_token") != spawn_token:
-            return
-        try:
-            claim_path.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 def find_active_write_conflicts(
@@ -4222,47 +3808,29 @@ def find_active_write_conflicts(
     seen_job_ids: set[str] = set()
 
     if claude_agents_checked is None:
-        if claude_agents is not None:
-            claude_agents_checked = (True, claude_agents, "")
-        else:
-            claude_agents_checked = query_claude_agents_checked(scope_dir)
+        claude_agents_checked = (True, claude_agents, "") if claude_agents is not None else query_claude_agents_checked(scope_dir)
     ok_q, agents, _ = claude_agents_checked
     if ok_q:
         for a in agents:
             if _is_claude_agent_active(a):
-                sid = str(a.get("sessionId") or "")
-                bg = str(a.get("id") or "")
-                conflicts.append(
-                    {"harness": "claude", "workdir": str(scope_dir), "session_id": sid, "bg_id": bg, "detail": a}
-                )
+                conflicts.append({
+                    "harness": "claude", "workdir": str(scope_dir),
+                    "session_id": str(a.get("sessionId") or ""), "bg_id": str(a.get("id") or ""), "detail": a,
+                })
 
-    claim_path = _writer_claim_path(repo, scope_dir)
-    if claim_path.exists():
-        try:
-            claim = json.loads(claim_path.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, json.JSONDecodeError):
-            claim = None
-        if isinstance(claim, dict):
-            cjid = str(claim.get("job_id") or "")
-            if cjid not in ignored:
-                liveness, detail = _probe_writer_claim_state(
-                    claim, claude_agents_checked=claude_agents_checked
-                )
-                if liveness in ("ALIVE", "UNKNOWN"):
-                    seen_job_ids.add(cjid)
-                    conflicts.append(
-                        {
-                            "harness": claim.get("harness"),
-                            "workdir": str(scope_dir),
-                            "run_id": claim.get("run_id") or "",
-                            "job_id": cjid,
-                            "pid": int(claim.get("pid") or 0),
-                            "pgid": int(claim.get("pgid") or 0),
-                            "state": claim.get("state") or "RUNNING",
-                            "liveness": liveness,
-                            "detail": detail,
-                        }
-                    )
+    claim = _read_claim_file(_writer_claim_path(repo, scope_dir))
+    if claim is not None:
+        cjid = str(claim.get("job_id") or "")
+        if cjid not in ignored:
+            liveness, detail = _probe_writer_claim_state(claim, claude_agents_checked=claude_agents_checked)
+            if liveness in ("ALIVE", "UNKNOWN"):
+                seen_job_ids.add(cjid)
+                conflicts.append({
+                    "harness": claim.get("harness"), "workdir": str(scope_dir),
+                    "run_id": claim.get("run_id") or "", "job_id": cjid,
+                    "pid": int(claim.get("pid") or 0), "pgid": int(claim.get("pgid") or 0),
+                    "state": claim.get("state") or "RUNNING", "liveness": liveness, "detail": detail,
+                })
 
     for job in manifest.get("jobs") or []:
         if not isinstance(job, dict) or job.get("mode") != "write":
@@ -4968,6 +4536,15 @@ def _publish_redacted_reply_file(raw_reply_file: Path | None, public_reply_file:
     return True, ""
 
 
+def _write_exit_file_best_effort(exit_file: Path | None, payload: dict[str, Any]) -> None:
+    if exit_file is None:
+        return
+    try:
+        _atomic_write_text(exit_file, json.dumps(payload, ensure_ascii=False))
+    except OSError:
+        pass
+
+
 def _run_supervised_process(
     argv: list[str],
     *,
@@ -4988,17 +4565,7 @@ def _run_supervised_process(
     on_spawn: Any = None,
     share_wrapper_pgid: bool = False,
 ) -> dict[str, Any]:
-    """Unified deadline-driven process-group supervisor shared by `_run-job` and sync `--no-tmux`.
-
-    Guarantees:
-    - When `share_wrapper_pgid=True` (independent `_run-job` wrapper that is already process group leader),
-      the child inherits the wrapper's PGID so external `killpg(wrapper_pgid)` atomically terminates both
-      the wrapper and any child/descendant even if SIGKILL arrives before `child_pid` is persisted!
-    - SIGTERM/SIGINT escalation to SIGKILL on the entire child process group runs on a monotonic
-      deadline independent of stdout/stderr EOF (even if child ignores SIGTERM and holds stdout open).
-    - Missing binary, pid_file failure, log IO failure, BrokenPipe, and invalid UTF-8 bytes all
-      terminate cleanly and emit a deterministic exit_file JSON when requested.
-    """
+    """Unified deadline-driven process-group supervisor shared by `_run-job` and sync `--no-tmux`."""
     if grace_sec is None:
         try:
             grace_sec = max(float(os.environ.get("HARNESS_LOOP_KILL_GRACE_SEC", "3.0")), 0.2)
@@ -5006,27 +4573,24 @@ def _run_supervised_process(
             grace_sec = 3.0
 
     start_ts = time.monotonic()
-    rc = 1
-    child_pid = 0
+    rc, child_pid = 1, 0
     child_pgid = os.getpgrp() if share_wrapper_pgid else 0
-    timed_out = False
-    supervision_failed = False
+    timed_out = supervision_failed = killed_hard = False
     group_stopped = True
-    outcome = "FAILED"
-    error_detail = ""
-    stdout_chunks: list[str] = []
-    stderr_chunks: list[str] = []
-
+    outcome, error_detail = "FAILED", ""
+    chunks: dict[bool, list[str]] = {False: [], True: []}
     terminated_by_signal: list[int] = []
     sig_deadline: list[float] = []
     proc_ref: list[subprocess.Popen[bytes] | None] = [None]
     pgid_ref: list[int] = [child_pgid]
-    killed_hard = False
+
+    def _append_err(msg: str) -> None:
+        nonlocal error_detail
+        if msg and msg not in error_detail:
+            error_detail = f"{error_detail}; {msg}" if error_detail else msg
 
     def _send_group_signal(sig: int) -> None:
-        pg = pgid_ref[0]
-        pr = proc_ref[0]
-        self_p = os.getpid()
+        pg, pr, self_p = pgid_ref[0], proc_ref[0], os.getpid()
         if pg > 1 and pg != os.getpgrp():
             try:
                 os.killpg(pg, sig)
@@ -5034,31 +4598,21 @@ def _run_supervised_process(
             except OSError:
                 pass
         elif pg > 1 and pg == os.getpgrp():
-            # Shared wrapper PGID: signal EVERY group member except our own wrapper PID so we never SIGKILL ourselves!
-            signalled_any = False
+            signalled = False
             try:
-                ps = subprocess.run(
-                    ["ps", "-o", "pid=", "-g", str(pg)],
-                    capture_output=True,
-                    text=True,
-                    timeout=2,
-                    check=False,
-                    start_new_session=True,
-                )
+                ps = subprocess.run(["ps", "-o", "pid=", "-g", str(pg)], capture_output=True, text=True, timeout=2, check=False, start_new_session=True)
                 if ps.returncode == 0:
                     for raw_ln in ps.stdout.splitlines():
                         s_pid = raw_ln.strip()
-                        if s_pid.isdigit():
-                            mp = int(s_pid)
-                            if mp > 0 and mp != self_p:
-                                try:
-                                    os.kill(mp, sig)
-                                    signalled_any = True
-                                except OSError:
-                                    pass
+                        if s_pid.isdigit() and (mp := int(s_pid)) > 0 and mp != self_p:
+                            try:
+                                os.kill(mp, sig)
+                                signalled = True
+                            except OSError:
+                                pass
             except (OSError, subprocess.SubprocessError):
                 pass
-            if signalled_any:
+            if signalled:
                 return
         if pr is not None:
             try:
@@ -5076,31 +4630,21 @@ def _run_supervised_process(
     prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal) if can_install_signals else None
     prev_sigint = signal.signal(signal.SIGINT, _handle_signal) if can_install_signals else None
 
-    out_fh = None
-    err_fh = None
-    out_failed = False
-    err_failed = False
-    out_err_msg = ""
-    err_err_msg = ""
+    fhs: dict[bool, Any] = {False: None, True: None}
+    log_failed: dict[bool, bool] = {False: False, True: False}
+    log_err: dict[bool, str] = {False: "", True: ""}
+    log_names = {False: "stdout_log", True: "stderr_log"}
 
-    def _safe_write_log(fh: Any, text: str, is_err: bool) -> None:
-        nonlocal out_failed, err_failed, out_err_msg, err_err_msg
-        if fh is None:
-            return
-        if (is_err and err_failed) or (not is_err and out_failed):
+    def _safe_write_log(is_err: bool, text: str) -> None:
+        fh = fhs[is_err]
+        if fh is None or log_failed[is_err]:
             return
         try:
             fh.write(text)
             fh.flush()
         except OSError as exc:
-            if is_err:
-                err_failed = True
-                if not err_err_msg:
-                    err_err_msg = f"stderr_log write/flush failed: {exc}"
-            else:
-                out_failed = True
-                if not out_err_msg:
-                    out_err_msg = f"stdout_log write/flush failed: {exc}"
+            log_failed[is_err] = True
+            log_err[is_err] = log_err[is_err] or f"{log_names[is_err]} write/flush failed: {exc}"
 
     def _safe_console_print(msg: str) -> None:
         if quiet_console or not msg:
@@ -5110,31 +4654,39 @@ def _run_supervised_process(
         except OSError:
             pass
 
-    try:
-        if stdout_log is not None and stdout_log.name:
+    def _emit_line(raw_seg: str, is_err: bool, *, add_nl: bool) -> None:
+        safe = pf.redact_json_or_text_line(raw_seg) + ("\n" if add_nl else "")
+        chunks[is_err].append(safe)
+        _safe_write_log(is_err, safe)
+        if is_err:
+            if safe.strip():
+                _safe_console_print(f"[stderr] {safe.rstrip()}")
+        else:
             try:
-                out_fh = _open_safe_job_log_writer(stdout_log)
-            except (OSError, RuntimeError) as exc:
-                out_failed = True
-                error_detail = f"stdout_log open failed: {exc}"
-                if isinstance(exc, RuntimeError) or getattr(exc, "errno", None) == errno.ELOOP:
-                    raise RuntimeError(error_detail) from exc
-        if stderr_log is not None and stderr_log.name:
-            try:
-                err_fh = _open_safe_job_log_writer(stderr_log)
-            except (OSError, RuntimeError) as exc:
-                err_failed = True
-                if not error_detail:
-                    error_detail = f"stderr_log open failed: {exc}"
-                if isinstance(exc, RuntimeError) or getattr(exc, "errno", None) == errno.ELOOP:
-                    raise RuntimeError(error_detail) from exc
+                rendered = _format_live_stream_line(harness, safe)
+            except Exception:
+                rendered = ""
+            if rendered:
+                _safe_console_print(rendered)
 
-        stdin_mode = subprocess.PIPE if prompt_stdin_file else subprocess.DEVNULL
+    try:
+        for is_err, lp in ((False, stdout_log), (True, stderr_log)):
+            if lp is not None and lp.name:
+                try:
+                    fhs[is_err] = _open_safe_job_log_writer(lp)
+                except (OSError, RuntimeError) as exc:
+                    log_failed[is_err] = True
+                    msg = f"{log_names[is_err]} open failed: {exc}"
+                    if not error_detail:
+                        error_detail = msg
+                    if isinstance(exc, RuntimeError) or getattr(exc, "errno", None) == errno.ELOOP:
+                        raise RuntimeError(msg) from exc
+
         proc = subprocess.Popen(
             argv,
             cwd=str(workdir),
             env=env,
-            stdin=stdin_mode,
+            stdin=subprocess.PIPE if prompt_stdin_file else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
@@ -5152,28 +4704,19 @@ def _run_supervised_process(
                 _atomic_write_text(
                     pid_file,
                     json.dumps(
-                        {
-                            "wrapper_pid": os.getpid(),
-                            "child_pid": child_pid,
-                            "child_pgid": child_pgid,
-                            "wrapper_lstart": w_lstart,
-                            "child_lstart": c_lstart,
-                            "spawn_token": spawn_token,
-                            "started_at": now_iso(),
-                        },
+                        {"wrapper_pid": os.getpid(), "child_pid": child_pid, "child_pgid": child_pgid,
+                         "wrapper_lstart": w_lstart, "child_lstart": c_lstart, "spawn_token": spawn_token, "started_at": now_iso()},
                         ensure_ascii=False,
                     ),
                 )
             except OSError as exc:
-                error_detail = f"pid_file write failed: {exc}"
-                supervision_failed = True
+                error_detail, supervision_failed = f"pid_file write failed: {exc}", True
 
         if not supervision_failed and on_spawn is not None:
             try:
                 on_spawn(child_pid, child_pgid)
             except Exception as exc:
-                if not error_detail:
-                    error_detail = f"on_spawn error: {exc}"
+                error_detail = error_detail or f"on_spawn error: {exc}"
                 supervision_failed = True
 
         if supervision_failed:
@@ -5184,8 +4727,7 @@ def _run_supervised_process(
 
         if prompt_stdin_file and proc.stdin:
             try:
-                stdin_bytes = Path(prompt_stdin_file).read_bytes()
-                proc.stdin.write(stdin_bytes)
+                proc.stdin.write(Path(prompt_stdin_file).read_bytes())
                 proc.stdin.flush()
             except OSError:
                 pass
@@ -5195,7 +4737,6 @@ def _run_supervised_process(
                 except OSError:
                     pass
 
-        # If a signal arrived between handler install and Popen, forward it immediately
         if terminated_by_signal:
             _send_group_signal(signal.SIGTERM)
 
@@ -5208,70 +4749,36 @@ def _run_supervised_process(
                 except OSError:
                     pass
 
-        out_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        err_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        out_buf = ""
-        err_buf = ""
+        decs = {False: codecs.getincrementaldecoder("utf-8")(errors="replace"), True: codecs.getincrementaldecoder("utf-8")(errors="replace")}
+        bufs = {False: "", True: ""}
         open_fds: set[int] = {fd for fd in (out_fd, err_fd) if fd >= 0}
         overall_deadline = (start_ts + float(timeout_sec)) if (timeout_sec and timeout_sec > 0) else 0.0
 
-        def _flush_lines(buf: str, is_err: bool, *, final: bool = False) -> str:
+        def _flush_buf(is_err: bool, *, final: bool = False) -> None:
+            buf = bufs[is_err]
             while "\n" in buf:
                 line, buf = buf.split("\n", 1)
-                safe_line = pf.redact_json_or_text_line(line) + "\n"
-                if is_err:
-                    stderr_chunks.append(safe_line)
-                    _safe_write_log(err_fh, safe_line, True)
-                    clean_err = safe_line.rstrip()
-                    if clean_err:
-                        _safe_console_print(f"[stderr] {clean_err}")
-                else:
-                    stdout_chunks.append(safe_line)
-                    _safe_write_log(out_fh, safe_line, False)
-                    try:
-                        rendered = _format_live_stream_line(harness, safe_line)
-                    except Exception:
-                        rendered = ""
-                    if rendered:
-                        _safe_console_print(rendered)
+                _emit_line(line, is_err, add_nl=True)
             if final and buf:
-                safe_line = pf.redact_json_or_text_line(buf)
-                if is_err:
-                    stderr_chunks.append(safe_line)
-                    _safe_write_log(err_fh, safe_line, True)
-                    if safe_line.strip():
-                        _safe_console_print(f"[stderr] {safe_line.rstrip()}")
-                else:
-                    stdout_chunks.append(safe_line)
-                    _safe_write_log(out_fh, safe_line, False)
-                    try:
-                        rendered = _format_live_stream_line(harness, safe_line)
-                    except Exception:
-                        rendered = ""
-                    if rendered:
-                        _safe_console_print(rendered)
-                return ""
-            return buf
+                _emit_line(buf, is_err, add_nl=False)
+                buf = ""
+            bufs[is_err] = buf
 
         while open_fds or proc.poll() is None:
             now_m = time.monotonic()
-            # 1. Timeout deadline check (independent of stdout EOF!)
             if overall_deadline and not timed_out and now_m >= overall_deadline:
                 timed_out = True
                 if not sig_deadline:
                     sig_deadline.append(now_m + float(grace_sec))
                 _send_group_signal(signal.SIGTERM)
-            # 2. Signal/timeout escalation to SIGKILL (independent of stdout EOF!)
             if sig_deadline and not killed_hard and now_m >= sig_deadline[0]:
                 killed_hard = True
                 _send_group_signal(signal.SIGKILL)
-                # Once group is SIGKILLed, wait briefly for reap and break even if an inherited fd lingers
                 try:
                     proc.wait(timeout=1.5)
                 except subprocess.TimeoutExpired:
                     pass
                 break
-
             if open_fds:
                 try:
                     rlist, _, _ = select.select(list(open_fds), [], [], 0.1)
@@ -5290,24 +4797,17 @@ def _run_supervised_process(
                     if not chunk:
                         open_fds.discard(fd)
                         continue
-                    if fd == out_fd:
-                        out_buf += out_dec.decode(chunk, final=False)
-                        out_buf = _flush_lines(out_buf, False)
-                    elif fd == err_fd:
-                        err_buf += err_dec.decode(chunk, final=False)
-                        err_buf = _flush_lines(err_buf, True)
+                    is_err_fd = fd == err_fd
+                    bufs[is_err_fd] += decs[is_err_fd].decode(chunk, final=False)
+                    _flush_buf(is_err_fd)
             else:
                 time.sleep(0.05)
-
-            # Reap check: if child exited and all pipes drained, exit loop promptly
             if proc.poll() is not None and not open_fds:
                 break
 
-        out_buf += out_dec.decode(b"", final=True)
-        err_buf += err_dec.decode(b"", final=True)
-        _flush_lines(out_buf, False, final=True)
-        _flush_lines(err_buf, True, final=True)
-
+        for is_err_f in (False, True):
+            bufs[is_err_f] += decs[is_err_f].decode(b"", final=True)
+            _flush_buf(is_err_f, final=True)
     except Exception as exc:
         if not error_detail:
             error_detail = f"{type(exc).__name__}: {exc}"
@@ -5332,47 +4832,34 @@ def _run_supervised_process(
                 except subprocess.TimeoutExpired:
                     rc = 137
 
-            # Invariant: leader exiting & closing pipes does NOT prove worker process group stopped!
-            # Always verify the ENTIRE child_pgid has terminated before declaring completion or releasing leases.
-            need_pg_check = (child_pgid > 1 and child_pgid != os.getpgrp()) or (share_wrapper_pgid and child_pgid > 1)
-            if need_pg_check:
+            if child_pgid > 1 and (child_pgid != os.getpgrp() or share_wrapper_pgid):
                 def _probe_group() -> tuple[str, str]:
                     if share_wrapper_pgid and child_pgid == os.getpgrp():
                         return _probe_process_group_state(child_pid, child_pgid, exclude_pids={os.getpid()})
                     return _probe_process_group_state(child_pid, child_pgid)
 
+                def _wait_pg(timeout_w: float, step: float) -> tuple[str, str]:
+                    dl = time.monotonic() + timeout_w
+                    st_w, det_w = _probe_group()
+                    while st_w != "STOPPED" and time.monotonic() < dl:
+                        time.sleep(step)
+                        st_w, det_w = _probe_group()
+                    return st_w, det_w
+
                 pg_st, pg_det = _probe_group()
+                clean_exit = not (terminated_by_signal or timed_out or supervision_failed)
+                if pg_st != "STOPPED" and clean_exit:
+                    pg_st, pg_det = _wait_pg(0.35, 0.05)
+                if pg_st != "STOPPED" and clean_exit:
+                    _send_group_signal(signal.SIGTERM)
+                    pg_st, pg_det = _wait_pg(min(float(grace_sec), 1.5), 0.08)
                 if pg_st != "STOPPED":
-                    if not (terminated_by_signal or timed_out or supervision_failed):
-                        # Brief settle for natural teardown, then cleanly terminate lingering descendants
-                        settle_dl = time.monotonic() + 0.35
-                        while time.monotonic() < settle_dl:
-                            pg_st, pg_det = _probe_group()
-                            if pg_st == "STOPPED":
-                                break
-                            time.sleep(0.05)
-                    if pg_st != "STOPPED":
-                        if not (terminated_by_signal or timed_out or supervision_failed):
-                            _send_group_signal(signal.SIGTERM)
-                            term_dl = time.monotonic() + min(float(grace_sec), 1.5)
-                            while time.monotonic() < term_dl:
-                                pg_st, pg_det = _probe_group()
-                                if pg_st == "STOPPED":
-                                    break
-                                time.sleep(0.08)
-                        if pg_st != "STOPPED":
-                            _send_group_signal(signal.SIGKILL)
-                            killed_hard = True
-                            kill_dl = time.monotonic() + 1.5
-                            while time.monotonic() < kill_dl:
-                                pg_st, pg_det = _probe_group()
-                                if pg_st == "STOPPED":
-                                    break
-                                time.sleep(0.08)
-                group_stopped = (pg_st == "STOPPED")
+                    _send_group_signal(signal.SIGKILL)
+                    killed_hard = True
+                    pg_st, pg_det = _wait_pg(1.5, 0.08)
+                group_stopped = pg_st == "STOPPED"
                 if not group_stopped:
-                    msg_pg = f"worker process group pgid={child_pgid} still active after exit ({pg_st}: {pg_det})"
-                    error_detail = f"{error_detail}; {msg_pg}" if error_detail else msg_pg
+                    _append_err(f"worker process group pgid={child_pgid} still active after exit ({pg_st}: {pg_det})")
             for stream in (proc_obj.stdout, proc_obj.stderr):
                 if stream is not None:
                     try:
@@ -5380,59 +4867,34 @@ def _run_supervised_process(
                     except OSError:
                         pass
 
-        # Flush & close log streams BEFORE finalizing outcome/rc so mid-run or close-time write/flush OSErrors
-        # (e.g. ENOSPC / EIO) ALWAYS propagate into `error_detail` and NEVER report rc=0 COMPLETED!
-        if out_fh is not None:
-            try:
-                out_fh.flush()
-                out_fh.close()
-            except OSError as exc:
-                out_failed = True
-                if not out_err_msg:
-                    out_err_msg = f"stdout_log flush/close failed: {exc}"
-        if err_fh is not None:
-            try:
-                err_fh.flush()
-                err_fh.close()
-            except OSError as exc:
-                err_failed = True
-                if not err_err_msg:
-                    err_err_msg = f"stderr_log flush/close failed: {exc}"
-        if out_failed:
-            msg_o = out_err_msg or "stdout_log write/flush failed"
-            if msg_o not in error_detail:
-                error_detail = f"{error_detail}; {msg_o}" if error_detail else msg_o
-        if err_failed:
-            msg_e = err_err_msg or "stderr_log write/flush failed"
-            if msg_e not in error_detail:
-                error_detail = f"{error_detail}; {msg_e}" if error_detail else msg_e
+        for is_err_c in (False, True):
+            fh_c = fhs[is_err_c]
+            if fh_c is not None:
+                try:
+                    fh_c.flush()
+                    fh_c.close()
+                except OSError as exc:
+                    log_failed[is_err_c] = True
+                    log_err[is_err_c] = log_err[is_err_c] or f"{log_names[is_err_c]} flush/close failed: {exc}"
+            if log_failed[is_err_c]:
+                _append_err(log_err[is_err_c] or f"{log_names[is_err_c]} write/flush failed")
 
-        # Invariant (#3/#13): ONLY publish & wipe private `raw_reply_file` when worker process group is positively
-        # confirmed STOPPED (preserving private reply path/dir while a live worker could still write `-o`)!
         if group_stopped:
             pub_ok, pub_err = _publish_redacted_reply_file(raw_reply_file, public_reply_file)
             if not pub_ok:
-                error_detail = f"{error_detail}; {pub_err}" if error_detail else pub_err
+                _append_err(pub_err)
 
-        # Normalize outcome & exit_code so cancelled/timed_out/supervision-failed/log-failed/publish-failed NEVER report rc=0 COMPLETED
         if not group_stopped or supervision_failed:
-            outcome = "SUPERVISION_FAILED"
-            if rc == 0:
-                rc = 1
+            outcome, rc = "SUPERVISION_FAILED", rc or 1
         elif timed_out:
-            outcome = "TIMED_OUT"
-            if rc == 0:
-                rc = 124
+            outcome, rc = "TIMED_OUT", rc or 124
         elif terminated_by_signal:
-            outcome = "CANCELLED"
-            if rc == 0:
-                rc = 128 + int(terminated_by_signal[-1])
+            outcome, rc = "CANCELLED", rc or (128 + int(terminated_by_signal[-1]))
         elif rc == 0 and not error_detail:
             outcome = "COMPLETED"
         else:
-            outcome = "FAILED"
-            if rc == 0:
-                rc = 1
+            outcome, rc = "FAILED", rc or 1
+
         if can_install_signals:
             try:
                 if prev_sigterm is not None:
@@ -5441,57 +4903,24 @@ def _run_supervised_process(
                     signal.signal(signal.SIGINT, prev_sigint)
             except (OSError, ValueError):
                 pass
-        # Capture git HEAD while this job still holds its workdir write claim (BEFORE exit_file allows claim release!)
+
         head_commit_full = git_head_full(workdir) if workdir.exists() else ""
         elapsed = round(time.monotonic() - start_ts, 2)
-        if exit_file is not None:
-            try:
-                _atomic_write_text(
-                    exit_file,
-                    json.dumps(
-                        {
-                            "exit_code": rc,
-                            "outcome": outcome,
-                            "group_stopped": group_stopped,
-                            "child_pid": child_pid,
-                            "child_pgid": child_pgid,
-                            "wrapper_pid": os.getpid(),
-                            "head_commit_full": head_commit_full,
-                            "signal": terminated_by_signal[-1] if terminated_by_signal else None,
-                            "timed_out": timed_out,
-                            "killed_hard": killed_hard,
-                            "error": pf.redact_secret_like_strings(error_detail) if error_detail else "",
-                            "elapsed_sec": elapsed,
-                            "finished_at": now_iso(),
-                        },
-                        ensure_ascii=False,
-                    ),
-                )
-            except OSError:
-                pass
+        safe_err = pf.redact_secret_like_strings(error_detail) if error_detail else ""
+        exit_summary: dict[str, Any] = {
+            "exit_code": rc, "outcome": outcome, "group_stopped": group_stopped,
+            "child_pid": child_pid, "child_pgid": child_pgid, "head_commit_full": head_commit_full,
+            "signal": terminated_by_signal[-1] if terminated_by_signal else None,
+            "timed_out": timed_out, "killed_hard": killed_hard, "error": safe_err, "elapsed_sec": elapsed,
+        }
+        _write_exit_file_best_effort(exit_file, {**exit_summary, "wrapper_pid": os.getpid(), "finished_at": now_iso()})
 
-    return {
-        "exit_code": rc,
-        "outcome": outcome,
-        "group_stopped": group_stopped,
-        "child_pid": child_pid,
-        "child_pgid": child_pgid,
-        "head_commit_full": head_commit_full,
-        "signal": terminated_by_signal[-1] if terminated_by_signal else None,
-        "timed_out": timed_out,
-        "killed_hard": killed_hard,
-        "error": pf.redact_secret_like_strings(error_detail) if error_detail else "",
-        "elapsed_sec": elapsed,
-        "stdout": "".join(stdout_chunks),
-        "stderr": "".join(stderr_chunks),
-    }
+    return {**exit_summary, "stdout": "".join(chunks[False]), "stderr": "".join(chunks[True])}
 
 
 def cmd__run_job(args: argparse.Namespace) -> int:
     """Internal pane/background runner preserving streams, process group, PID, and exit code."""
-    spec_path = Path(args.spec).resolve()
-    spec = json.loads(spec_path.read_text(encoding="utf-8"))
-
+    spec = json.loads(Path(args.spec).resolve().read_text(encoding="utf-8"))
     job_id = str(spec.get("job_id") or "")
     wave = str(spec.get("wave") or "-")
     harness = str(spec.get("harness") or "")
@@ -5505,8 +4934,8 @@ def cmd__run_job(args: argparse.Namespace) -> int:
     quiet_console = bool(spec.get("quiet_console", False))
 
     if not quiet_console:
-        print("=" * 72)
         prov_part = f" · {provider_name}" if provider_name else ""
+        print("=" * 72)
         print(f"[harness-loop] Job: {job_id} | Wave: {wave} | Harness: {harness} ({model}{prov_part})")
         print(f"Workdir: {workdir}" + (f" [branch: {branch}]" if branch else ""))
         if prompt_file:
@@ -5516,20 +4945,16 @@ def cmd__run_job(args: argparse.Namespace) -> int:
         print("Tmux   : 鼠标点底栏切窗 | Ctrl-b w 选窗 | Ctrl-b 0 回看板 | Ctrl-b d 后台离开(不中断任务)")
         print("=" * 72, flush=True)
 
-    # Strip provider env prefixes from THIS process's actual runtime env (incl. tmux server inherited vars)
     env = _apply_provider_env(
         os.environ,
         env_unset=spec.get("env_unset") or (),
         env_unset_prefixes=spec.get("env_unset_prefixes") or (),
         env_overrides=spec.get("env_overrides") or {},
     )
-
     if attach_bg_id:
-        binary = harness_bin("claude") or "claude"
-        proc = subprocess.run([binary, "attach", attach_bg_id], cwd=str(workdir), env=env, check=False)
+        proc = subprocess.run([harness_bin("claude") or "claude", "attach", attach_bg_id], cwd=str(workdir), env=env, check=False)
         if not quiet_console:
-            print("\n" + "-" * 72)
-            print(f"[harness-loop] 已退出 attach 视图 (exit={proc.returncode})。")
+            print(f"\n{'-' * 72}\n[harness-loop] 已退出 attach 视图 (exit={proc.returncode})。")
             print(f"后台若仍在执行，可随时运行: claude logs {attach_bg_id}  或回到 Window 0 查看实时状态。")
             if resume_hint:
                 print(f"恢复/接管命令: {resume_hint}")
@@ -5554,42 +4979,22 @@ def cmd__run_job(args: argparse.Namespace) -> int:
     if spawn_token:
         env["HARNESS_LOOP_JOB_TOKEN"] = spawn_token
 
-    # Invariant (#3): when running as a dedicated `_run-job` wrapper process, establish ourselves as
-    # process group leader BEFORE writing early pid_file so child_pgid == wrapper_pid is immutable from
-    # the very first line and external `killpg(child_pgid)` atomically kills both wrapper & any spawned child!
-    is_dedicated_run_job = bool(
-        os.environ.get("HARNESS_LOOP_RUN_JOB_SUBPROC") == "1"
-        or (len(sys.argv) >= 2 and sys.argv[1] == "_run-job")
-    )
-    if is_dedicated_run_job and os.getpgrp() != os.getpid():
-        try:
-            os.setsid()
-        except OSError:
+    is_dedicated = bool(os.environ.get("HARNESS_LOOP_RUN_JOB_SUBPROC") == "1" or (len(sys.argv) >= 2 and sys.argv[1] == "_run-job"))
+    if is_dedicated and os.getpgrp() != os.getpid():
+        for fn in (os.setsid, lambda: os.setpgid(0, 0)):
             try:
-                os.setpgid(0, 0)
+                fn()
+                break
             except OSError:
                 pass
-    share_wrapper_pgid = bool(is_dedicated_run_job and os.getpgrp() == os.getpid())
+    share_wrapper_pgid = bool(is_dedicated and os.getpgrp() == os.getpid())
     early_pgid = os.getpgrp() if share_wrapper_pgid else 0
 
-    # Dekker step 1: publish wrapper pid_file (including immutable wrapper PGID) BEFORE checking cancel/claim gate!
     if pid_file is not None and not pid_file.exists():
-        try:
-            _atomic_write_text(
-                pid_file,
-                json.dumps(
-                    {
-                        "wrapper_pid": os.getpid(),
-                        "child_pid": 0,
-                        "child_pgid": early_pgid,
-                        "spawn_token": spawn_token,
-                        "started_at": now_iso(),
-                    },
-                    ensure_ascii=False,
-                ),
-            )
-        except OSError:
-            pass
+        _write_exit_file_best_effort(
+            pid_file,
+            {"wrapper_pid": os.getpid(), "child_pid": 0, "child_pgid": early_pgid, "spawn_token": spawn_token, "started_at": now_iso()},
+        )
 
     def _is_runner_lease_valid() -> tuple[bool, str]:
         if not require_active_slot:
@@ -5599,140 +5004,71 @@ def cmd__run_job(args: argparse.Namespace) -> int:
         rd_check = Path(run_dir_str)
         if not rd_check.exists():
             return False, "run_dir missing"
-        if _is_dispatch_slot_cancelled(
-            rd_check,
-            job_id=job_id,
-            spawn_token=spawn_token,
-            force=spec_force,
-            require_existing=True,
-        ):
+        if _is_dispatch_slot_cancelled(rd_check, job_id=job_id, spawn_token=spawn_token, force=spec_force, require_existing=True):
             return False, "dispatch slot cancelled, terminal, or missing"
-        if spec_mode == "write" and repo_str:
-            if not _writer_claim_matches(Path(repo_str), workdir, job_id=job_id, spawn_token=spawn_token):
-                return False, "workdir writer claim no longer owned by this job"
+        if spec_mode == "write" and repo_str and not _writer_claim_matches(Path(repo_str), workdir, job_id=job_id, spawn_token=spawn_token):
+            return False, "workdir writer claim no longer owned by this job"
         return True, ""
 
-    # Dekker step 2 (Lease-Before-Exec gate + atomic versioned claim & runtime lease promotion):
-    # Verify slot, bump writer claim version AND bump runtime lease version BEFORE Popen!
+    def _promote_leases(*, cpid: int | None = None, pgid: int = early_pgid, stage: str) -> tuple[bool, str]:
+        if runtime_dir_str:
+            rt_kw: dict[str, Any] = {
+                "expected_job_id": job_id, "require_unreleased": True, "state": "RUNNING",
+                "wrapper_pid": os.getpid(), "worker_pgid": pgid,
+            }
+            if cpid is not None:
+                rt_kw["worker_pid"] = cpid
+            else:
+                rt_kw["pid_file"] = str(pid_file) if pid_file else ""
+            if not pf.update_runtime_lease(runtime_dir_str, **rt_kw):
+                return False, f"runtime lease {stage}"
+        if require_active_slot and spec_mode == "write" and repo_str:
+            cl_kw: dict[str, Any] = {
+                "job_id": job_id, "spawn_token": spawn_token, "state": "RUNNING",
+                "pgid": pgid, "wrapper_pid": os.getpid(),
+                "pid_file": str(pid_file) if pid_file else "", "exit_file": str(exit_file) if exit_file else "",
+            }
+            if cpid is not None:
+                cl_kw["pid"] = cpid
+            if not _update_workdir_writer_claim(Path(repo_str), workdir, **cl_kw):
+                return False, f"workdir writer claim {stage}"
+        return True, ""
+
     lease_ok, lease_err = _is_runner_lease_valid()
-    if lease_ok and runtime_dir_str:
-        rt_ok = pf.update_runtime_lease(
-            runtime_dir_str,
-            expected_job_id=job_id,
-            require_unreleased=True,
-            state="RUNNING",
-            wrapper_pid=os.getpid(),
-            worker_pgid=early_pgid,
-            pid_file=str(pid_file) if pid_file else "",
-        )
-        if not rt_ok:
-            lease_ok = False
-            lease_err = "runtime lease missing, released, or revoked before exec"
-    if lease_ok and require_active_slot and spec_mode == "write" and repo_str:
-        promoted_pre = _update_workdir_writer_claim(
-            Path(repo_str),
-            workdir,
-            job_id=job_id,
-            spawn_token=spawn_token,
-            state="RUNNING",
-            pgid=early_pgid,
-            wrapper_pid=os.getpid(),
-            pid_file=str(pid_file) if pid_file else "",
-            exit_file=str(exit_file) if exit_file else "",
-        )
-        if not promoted_pre:
-            lease_ok = False
-            lease_err = "workdir writer claim lost before exec"
+    if lease_ok:
+        lease_ok, lease_err = _promote_leases(stage="missing, released, or revoked before exec")
     if not lease_ok:
         if raw_reply_file is not None:
             pf.cleanup_private_reply_path(raw_reply_file)
         if runtime_dir_str:
             pf.release_runtime_lease(runtime_dir_str, job_id=job_id)
-        if exit_file is not None:
-            try:
-                _atomic_write_text(
-                    exit_file,
-                    json.dumps(
-                        {
-                            "exit_code": 143,
-                            "outcome": "CANCELLED",
-                            "group_stopped": True,
-                            "child_pid": 0,
-                            "child_pgid": 0,
-                            "wrapper_pid": os.getpid(),
-                            "signal": int(signal.SIGTERM),
-                            "timed_out": False,
-                            "killed_hard": False,
-                            "error": f"dispatch slot cancelled before worker exec ({lease_err})",
-                            "elapsed_sec": 0.0,
-                            "finished_at": now_iso(),
-                        },
-                        ensure_ascii=False,
-                    ),
-                )
-            except OSError:
-                pass
+        _write_exit_file_best_effort(exit_file, {
+            "exit_code": 143, "outcome": "CANCELLED", "group_stopped": True, "child_pid": 0, "child_pgid": 0,
+            "wrapper_pid": os.getpid(), "signal": int(signal.SIGTERM), "timed_out": False, "killed_hard": False,
+            "error": f"dispatch slot cancelled before worker exec ({lease_err})", "elapsed_sec": 0.0, "finished_at": now_iso(),
+        })
         return 143
 
     def _on_spawn_update_lease(cpid: int, cpgid: int) -> None:
-        if runtime_dir_str:
-            if not pf.update_runtime_lease(
-                runtime_dir_str,
-                expected_job_id=job_id,
-                require_unreleased=True,
-                state="RUNNING",
-                worker_pid=cpid,
-                worker_pgid=cpgid,
-                wrapper_pid=os.getpid(),
-            ):
-                raise RuntimeError("runtime lease lost during spawn")
-        if require_active_slot and spec_mode == "write" and repo_str:
-            promoted_post = _update_workdir_writer_claim(
-                Path(repo_str),
-                workdir,
-                job_id=job_id,
-                spawn_token=spawn_token,
-                state="RUNNING",
-                pid=cpid,
-                pgid=cpgid,
-                wrapper_pid=os.getpid(),
-                pid_file=str(pid_file) if pid_file else "",
-                exit_file=str(exit_file) if exit_file else "",
-            )
-            if not promoted_post:
-                raise RuntimeError("workdir writer claim lost during spawn")
-        # Post-spawn TOCTOU barrier: if slot or writer claim was revoked between pre-exec check and Popen,
-        # raising here forces `_run_supervised_process` to immediately terminate the entire new process group!
+        ok_p, err_p = _promote_leases(cpid=cpid, pgid=cpgid, stage="lost during spawn")
+        if not ok_p:
+            raise RuntimeError(err_p)
         ok_post, err_post = _is_runner_lease_valid()
         if not ok_post:
             raise RuntimeError(f"dispatch lease revoked during spawn: {err_post}")
 
     res = _run_supervised_process(
-        argv,
-        workdir=workdir,
-        env=env,
-        harness=harness,
-        stdout_log=stdout_log,
-        stderr_log=stderr_log,
-        pid_file=pid_file,
-        exit_file=exit_file,
-        raw_reply_file=raw_reply_file,
-        public_reply_file=public_reply_file,
-        spawn_token=spawn_token,
-        quiet_console=quiet_console,
-        prompt_stdin_file=prompt_stdin_file,
-        on_spawn=_on_spawn_update_lease,
-        share_wrapper_pgid=share_wrapper_pgid,
+        argv, workdir=workdir, env=env, harness=harness, stdout_log=stdout_log, stderr_log=stderr_log,
+        pid_file=pid_file, exit_file=exit_file, raw_reply_file=raw_reply_file, public_reply_file=public_reply_file,
+        spawn_token=spawn_token, quiet_console=quiet_console, prompt_stdin_file=prompt_stdin_file,
+        on_spawn=_on_spawn_update_lease, share_wrapper_pgid=share_wrapper_pgid,
     )
     if runtime_dir_str and res.get("group_stopped", False):
         pf.release_runtime_lease(runtime_dir_str, job_id=job_id)
-
     rc = int(res["exit_code"])
-    elapsed = res["elapsed_sec"]
     if not quiet_console:
-        print("\n" + "=" * 72)
         err_suffix = f" | error={res['error']}" if res.get("error") else ""
-        print(f"[harness-loop] Job {job_id} 结束 | exit_code={rc} | elapsed={elapsed}s{err_suffix}")
+        print(f"\n{'=' * 72}\n[harness-loop] Job {job_id} 结束 | exit_code={rc} | elapsed={res['elapsed_sec']}s{err_suffix}")
         if resume_hint:
             print(f"继续/查看: {resume_hint}")
         print("=" * 72, flush=True)
@@ -6230,6 +5566,9 @@ def cmd_tmux_stop(args: argparse.Namespace) -> int:
     return 0 if ok_all else 1
 
 
+_AGY_EFFORT_SUFFIX_RE = re.compile(r"-(low|medium|high|xhigh|max)$")
+
+
 def _build_codex_exec_argv(
     binary: str,
     repo: Path,
@@ -6243,35 +5582,72 @@ def _build_codex_exec_argv(
 ) -> list[str]:
     """Construct `codex exec` or `codex exec ... resume` argv preserving workdir & sandbox mode."""
     effort = (reasoning_effort or "").strip().lower()
+    argv = [binary, "exec", "-C", str(repo), "-s", sandbox]
     if session_id:
-        argv = [
-            binary,
-            "exec",
-            "-C",
-            str(repo),
-            "-s",
-            sandbox,
-            "resume",
-            "--json",
-            "-o",
-            out_target,
-            "-c",
-            f'sandbox_mode="{sandbox}"',
-        ]
-        if model:
-            argv.extend(["-m", model])
-        if effort:
-            argv.extend(["-c", f'model_reasoning_effort="{effort}"'])
-        if prompt_text.startswith("-") and prompt_text != "-":
-            argv.append("--")
-        argv.extend([session_id, prompt_text])
-        return argv
-    argv = [binary, "exec", "-C", str(repo), "-s", sandbox, "--json", "-o", out_target]
+        argv.extend(["resume", "--json", "-o", out_target, "-c", f'sandbox_mode="{sandbox}"'])
+    else:
+        argv.extend(["--json", "-o", out_target])
     if model:
         argv.extend(["-m", model])
     if effort:
         argv.extend(["-c", f'model_reasoning_effort="{effort}"'])
     if prompt_text.startswith("-") and prompt_text != "-":
+        argv.append("--")
+    if session_id:
+        argv.append(session_id)
+    argv.append(prompt_text)
+    return argv
+
+
+def _build_agy_argv(
+    binary: str,
+    prompt_text: str,
+    *,
+    write: bool,
+    model: str = "",
+    session_id: str = "",
+    reasoning_effort: str = "",
+    timeout: int = 0,
+) -> list[str]:
+    # Read-only strictly uses --mode plan --sandbox; write uses --mode accept-edits --dangerously-skip-permissions.
+    argv = [
+        binary,
+        "--mode",
+        "accept-edits" if write else "plan",
+        "--dangerously-skip-permissions" if write else "--sandbox",
+        "--output-format",
+        "stream-json",
+    ]
+    if timeout and timeout > 0:
+        argv.extend(["--print-timeout", f"{int(timeout)}s"])
+    if model:
+        argv.extend(["--model", model])
+    if reasoning_effort and not _AGY_EFFORT_SUFFIX_RE.search(model):
+        argv.extend(["--effort", reasoning_effort])
+    if session_id:
+        argv.extend(["--conversation", session_id])
+    if prompt_text.startswith("-"):
+        argv.append(f"-p={prompt_text}")
+    else:
+        argv.extend(["-p", prompt_text])
+    return argv
+
+
+def _append_claude_common_argv(
+    argv: list[str],
+    prompt_text: str,
+    *,
+    model: str = "",
+    reasoning_effort: str = "",
+    claude_settings_file: str = "",
+) -> list[str]:
+    if model:
+        argv.extend(["--model", model])
+    if reasoning_effort and reasoning_effort in REASONING_EFFORTS:
+        argv.extend(["--effort", reasoning_effort])
+    if claude_settings_file:
+        argv.extend(["--setting-sources", "project,local", "--settings", claude_settings_file])
+    if prompt_text.startswith("-"):
         argv.append("--")
     argv.append(prompt_text)
     return argv
@@ -6292,48 +5668,21 @@ def build_consult_argv(
     """Construct read-only consultation CLI argv for agy, claude, or codex."""
     binary = harness_bin(to_harness) or to_harness
     if to_harness == "agy":
-        # Read-only consult strictly uses --mode plan --sandbox and NEVER passes --dangerously-skip-permissions
-        argv = [binary, "--mode", "plan", "--sandbox", "--output-format", "stream-json"]
-        if timeout and timeout > 0:
-            argv.extend(["--print-timeout", f"{int(timeout)}s"])
-        if model:
-            argv.extend(["--model", model])
-        if reasoning_effort and not re.search(r"-(low|medium|high|xhigh|max)$", model):
-            argv.extend(["--effort", reasoning_effort])
-        if session_id:
-            argv.extend(["--conversation", session_id])
-        if prompt_text.startswith("-"):
-            argv.append(f"-p={prompt_text}")
-        else:
-            argv.extend(["-p", prompt_text])
-        return argv
-
+        return _build_agy_argv(
+            binary, prompt_text, write=False, model=model, session_id=session_id,
+            reasoning_effort=reasoning_effort, timeout=timeout,
+        )
     if to_harness == "claude":
         argv = [binary, "-p", "--permission-mode", "plan", "--output-format", "stream-json", "--verbose"]
-        if model:
-            argv.extend(["--model", model])
-        if reasoning_effort and reasoning_effort in REASONING_EFFORTS:
-            argv.extend(["--effort", reasoning_effort])
-        if claude_settings_file:
-            argv.extend(["--setting-sources", "project,local", "--settings", claude_settings_file])
         if session_id:
             argv.extend(["--resume", session_id])
-        if prompt_text.startswith("-"):
-            argv.append("--")
-        argv.append(prompt_text)
-        return argv
-
-    # codex read-only
+        return _append_claude_common_argv(
+            argv, prompt_text, model=model, reasoning_effort=reasoning_effort, claude_settings_file=claude_settings_file
+        )
     out_target = str(reply_file) if reply_file else f"/tmp/codex-consult-reply-{os.getpid()}-{secrets.token_hex(4)}.md"
     return _build_codex_exec_argv(
-        binary,
-        repo,
-        prompt_text,
-        sandbox="read-only",
-        out_target=out_target,
-        model=model,
-        session_id=session_id,
-        reasoning_effort=reasoning_effort,
+        binary, repo, prompt_text, sandbox="read-only", out_target=out_target,
+        model=model, session_id=session_id, reasoning_effort=reasoning_effort,
     )
 
 
@@ -6356,59 +5705,28 @@ def build_delegate_argv(
     """Construct execution/write CLI argv for agy, claude, or codex."""
     binary = harness_bin(to_harness) or to_harness
     if to_harness == "claude":
-        if sync:
-            argv = [binary, "-p", "--permission-mode", "acceptEdits", "--output-format", "stream-json", "--verbose"]
-            if session_id:
-                argv.extend(["--resume", session_id])
-                if fork_session:
-                    argv.append("--fork-session")
-        else:
-            argv = [binary, "--bg"]
-            if session_id:
-                argv.extend(["--resume", session_id])
-                if fork_session:
-                    argv.append("--fork-session")
-            elif session_name:
-                argv.extend(["-n", session_name])
-        if model:
-            argv.extend(["--model", model])
-        if reasoning_effort and reasoning_effort in REASONING_EFFORTS:
-            argv.extend(["--effort", reasoning_effort])
-        if claude_settings_file:
-            argv.extend(["--setting-sources", "project,local", "--settings", claude_settings_file])
-        if prompt_text.startswith("-"):
-            argv.append("--")
-        argv.append(prompt_text)
-        return argv
-
+        argv = (
+            [binary, "-p", "--permission-mode", "acceptEdits", "--output-format", "stream-json", "--verbose"]
+            if sync
+            else [binary, "--bg"]
+        )
+        if session_id:
+            argv.extend(["--resume", session_id] + (["--fork-session"] if fork_session else []))
+        elif not sync and session_name:
+            argv.extend(["-n", session_name])
+        return _append_claude_common_argv(
+            argv, prompt_text, model=model, reasoning_effort=reasoning_effort, claude_settings_file=claude_settings_file
+        )
     if to_harness == "codex":
         out_target = str(last_msg_file) if last_msg_file else f"/tmp/codex-delegate-reply-{os.getpid()}-{secrets.token_hex(4)}.md"
         return _build_codex_exec_argv(
-            binary,
-            repo,
-            prompt_text,
-            sandbox=sandbox,
-            out_target=out_target,
-            model=model,
-            session_id=session_id,
-            reasoning_effort=reasoning_effort,
+            binary, repo, prompt_text, sandbox=sandbox, out_target=out_target,
+            model=model, session_id=session_id, reasoning_effort=reasoning_effort,
         )
-
-    # agy non-interactive write execution requires --dangerously-skip-permissions to avoid tool approval hangs
-    argv = [binary, "--mode", "accept-edits", "--dangerously-skip-permissions", "--output-format", "stream-json"]
-    if timeout and timeout > 0:
-        argv.extend(["--print-timeout", f"{int(timeout)}s"])
-    if model:
-        argv.extend(["--model", model])
-    if reasoning_effort and not re.search(r"-(low|medium|high|xhigh|max)$", model):
-        argv.extend(["--effort", reasoning_effort])
-    if session_id:
-        argv.extend(["--conversation", session_id])
-    if prompt_text.startswith("-"):
-        argv.append(f"-p={prompt_text}")
-    else:
-        argv.extend(["-p", prompt_text])
-    return argv
+    return _build_agy_argv(
+        binary, prompt_text, write=True, model=model, session_id=session_id,
+        reasoning_effort=reasoning_effort, timeout=timeout,
+    )
 
 
 def extract_reply_and_session(
@@ -6851,6 +6169,18 @@ def _is_job_unreconciled_or_active(job: dict[str, Any], *, repo: Path | None = N
     return False
 
 
+def _manifest_expects_git(repo: Path | None, manifest: dict[str, Any]) -> bool:
+    return bool(
+        repo
+        and (
+            str(manifest.get("base_commit") or "").strip() not in ("", "NO_GIT")
+            or bool(str(manifest.get("base_commit_full") or "").strip())
+            or (repo / ".git").exists()
+            or resolve_git_common_dir(repo) is not None
+        )
+    )
+
+
 def _evaluate_signoff_gate(
     manifest: dict[str, Any],
     events: list[dict[str, Any]],
@@ -6866,7 +6196,6 @@ def _evaluate_signoff_gate(
 ) -> tuple[bool, list[str], dict[str, Any]]:
     """Enforce hard completion checks before recording signoff (DONE)."""
     blockers: list[str] = []
-
     cur_verdict = str(manifest.get("verdict") or "PENDING")
     if cur_verdict != "PASS":
         blockers.append(f"终审结论当前为 {cur_verdict}，需先通过 verifier_audit 并记录 --verdict PASS")
@@ -6879,28 +6208,14 @@ def _evaluate_signoff_gate(
         cur_head_short = git_head_short(repo) if repo else ""
     verdict_head_full = str(manifest.get("verdict_head_full") or "").strip()
     verdict_event = str(manifest.get("verdict_event") or "").strip()
-    expects_git = bool(
-        repo
-        and (
-            str(manifest.get("base_commit") or "").strip() not in ("", "NO_GIT")
-            or bool(str(manifest.get("base_commit_full") or "").strip())
-            or (repo / ".git").exists()
-            or resolve_git_common_dir(repo) is not None
-        )
-    )
-    if expects_git and not cur_head_full:
+    if _manifest_expects_git(repo, manifest) and not cur_head_full:
         blockers.append("无法读取主仓库当前 git HEAD，拒绝在 HEAD 不可读状态下放行结项")
 
-    # Invariant (#6/#9 / R35 #1): audit-only late events (after terminal phase OR after job completion/delivery)
-    # MUST NOT act as delivery boundaries or contribute valid PASS / UX evidence!
     effective_events = [
         ev for ev in events
         if isinstance(ev, dict) and not ev.get("late_after_terminal") and not ev.get("late_dispatch_log")
     ]
-    last_dispatch_idx = -1
-    for idx, ev in enumerate(effective_events):
-        if ev.get("event") in DELIVERY_GENERATION_EVENTS:
-            last_dispatch_idx = idx
+    last_dispatch_idx = max((i for i, ev in enumerate(effective_events) if ev.get("event") in DELIVERY_GENERATION_EVENTS), default=-1)
     gen_events = effective_events[last_dispatch_idx + 1 :]
 
     def _is_strict_int(val: Any) -> bool:
@@ -6914,45 +6229,29 @@ def _evaluate_signoff_gate(
         cur_gen = raw_cur_gen
     verdict_gen_raw = manifest.get("verdict_generation")
 
-    def _ev_matches_head(ev: dict[str, Any]) -> bool:
+    def _ev_valid(ev: dict[str, Any]) -> bool:
+        if cur_gen is None or not (_is_strict_int(ev.get("delivery_generation")) and ev.get("delivery_generation") == cur_gen):
+            return False
         if not cur_head_full:
             return True
-        # Strict invariant: in git repos, every signoff evidence event MUST carry an exact 40-char full HEAD SHA!
         ev_full = str(ev.get("git_head_full") or "").strip()
-        return bool(len(ev_full) == 40 and ev_full == cur_head_full)
+        return len(ev_full) == 40 and ev_full == cur_head_full
 
-    def _ev_matches_gen(ev: dict[str, Any]) -> bool:
-        # Strict invariant: every signoff evidence event MUST explicitly carry strict integer delivery_generation == cur_gen!
-        if cur_gen is None:
-            return False
-        ev_gen = ev.get("delivery_generation")
-        return _is_strict_int(ev_gen) and ev_gen == cur_gen
-
-    # Verify PASS genuinely originated from a `verifier_audit` event bound to CURRENT delivery_generation AND full HEAD
     has_verifier_pass_event = any(
-        isinstance(ev, dict)
-        and ev.get("event") == "verifier_audit"
-        and ev.get("verdict") == "PASS"
-        and _ev_matches_head(ev)
-        and _ev_matches_gen(ev)
-        for ev in gen_events
+        ev.get("event") == "verifier_audit" and ev.get("verdict") == "PASS" and _ev_valid(ev) for ev in gen_events
     )
     if cur_verdict == "PASS":
         if verdict_event and verdict_event != "verifier_audit":
             blockers.append(f"当前 PASS 结论来源为 {verdict_event} 而非 verifier_audit，拒绝放行")
         elif verdict_gen_raw is not None and (not _is_strict_int(verdict_gen_raw) or cur_gen is None or verdict_gen_raw != cur_gen):
-            blockers.append(
-                f"当前 PASS 对应旧或非整数交付代次 (gen={verdict_gen_raw!r} != cur={cur_gen!r})，请针对最新交付重新执行 verifier_audit"
-            )
+            blockers.append(f"当前 PASS 对应旧或非整数交付代次 (gen={verdict_gen_raw!r} != cur={cur_gen!r})，请针对最新交付重新执行 verifier_audit")
         elif not has_verifier_pass_event:
             blockers.append("缺少当前交付轮次针对当前提交的 verifier_audit PASS 审计事件（交付前或旧提交结论不可复用）")
         if repo and cur_head_full:
             if not verdict_head_full:
                 blockers.append("终审 PASS 缺少完整 40 位 HEAD 提交哈希，请针对当前 HEAD 重新执行 verifier_audit")
             elif verdict_head_full != cur_head_full:
-                blockers.append(
-                    f"当前 HEAD ({cur_head_short}) 与终审 PASS 时的提交 ({verdict_head_full[:7]}) 不一致，请重新终审"
-                )
+                blockers.append(f"当前 HEAD ({cur_head_short}) 与终审 PASS 时的提交 ({verdict_head_full[:7]}) 不一致，请重新终审")
 
     dirty_files: list[str] = []
     if repo and cur_head_full and not allow_dirty:
@@ -6970,18 +6269,11 @@ def _evaluate_signoff_gate(
     statuses_by_id: dict[str, str] = {}
 
     for idx, j in enumerate(jobs):
-        recorded_st = str(j.get("status") or "").strip()
-        mode_j = str(j.get("mode") or "write")
-        # Invariant (#9): NEVER let an un-reconciled wrapper exit_file synthesize COMPLETED for a write job
-        # before watch/delegate has reconciled manifest and atomically advanced delivery_generation!
-        if mode_j == "write" and recorded_st not in terminal_set:
-            st = recorded_st or "RUNNING"
-        else:
-            st = _summarize_job_status(j)
+        recorded_st, mode_j = str(j.get("status") or "").strip(), str(j.get("mode") or "write")
+        st = (recorded_st or "RUNNING") if (mode_j == "write" and recorded_st not in terminal_set) else _summarize_job_status(j)
         job_statuses.append(st)
         jid = str(j.get("job_id") or f"idx-{idx}")
-        jobs_by_id[jid] = j
-        statuses_by_id[jid] = st
+        jobs_by_id[jid], statuses_by_id[jid] = j, st
         if st == "COMPLETED" and mode_j == "write":
             wd_k = _canonical_workdir_key(str(j.get("workdir") or ""))
             if wd_k:
@@ -6995,52 +6287,37 @@ def _evaluate_signoff_gate(
     repo_key = _canonical_workdir_key(repo) if repo else ""
     base_full = str(manifest.get("base_commit_full") or "").strip()
     base_ref = base_full or str(manifest.get("base_commit") or "").strip()
-    if repo and base_ref and base_ref != "NO_GIT" and cur_head_full:
-        if not is_git_ancestor(repo, base_ref, cur_head_full):
-            blockers.append(
-                f"当前 HEAD ({cur_head_full[:12]}) 不包含本 run 基线提交 ({base_ref[:12]})，可能已回退或切至历史/无关分支"
-            )
+    if repo and base_ref and base_ref != "NO_GIT" and cur_head_full and not is_git_ancestor(repo, base_ref, cur_head_full):
+        blockers.append(f"当前 HEAD ({cur_head_full[:12]}) 不包含本 run 基线提交 ({base_ref[:12]})，可能已回退或切至历史/无关分支")
     has_claude_write = any(j.get("harness") == "claude" and j.get("mode", "write") == "write" for j in jobs)
     claude_all_checked = query_claude_agents_checked(None) if has_claude_write else None
 
     for idx, (j, st) in enumerate(zip(jobs, job_statuses)):
-        jid = str(j.get("job_id") or "-")
-        mode = str(j.get("mode") or "write")
+        jid, mode = str(j.get("job_id") or "-"), str(j.get("mode") or "write")
         wd = _safe_resolve_path(str(j.get("workdir") or ""))
         wd_key = _canonical_workdir_key(wd) if wd else ""
         if st == "CANCELLED":
             continue
         if st not in terminal_set or str(j.get("failover_state") or "") == "IN_PROGRESS":
-            if mode == "write" and _summarize_job_status(j) in terminal_set:
-                active_jobs.append(f"{jid}({st}:unreconciled_exit)")
-            else:
-                active_jobs.append(f"{jid}({st})")
+            active_jobs.append(f"{jid}({st}:unreconciled_exit)" if (mode == "write" and _summarize_job_status(j) in terminal_set) else f"{jid}({st})")
             continue
         if mode != "write":
             continue
-        # Live-probe ALL write jobs (including COMPLETED!) to ensure no lingering worker process group survives!
         live_st, live_det = _probe_job_liveness(j, repo=repo, claude_agents_checked=claude_all_checked)
         if live_st != "STOPPED":
             active_jobs.append(f"{jid}({st}:live={live_st}" + (f":{live_det}" if live_det else "") + ")")
             continue
+        superseded = (bool(wd_key) and completed_idx_by_workdir.get(wd_key, -1) > idx) or _job_has_completed_lineage(jid, jobs_by_id, statuses_by_id)
         if st == "FAILOVER_SWITCHED":
-            has_successor = _job_has_completed_lineage(jid, jobs_by_id, statuses_by_id) or (
-                bool(wd_key) and completed_idx_by_workdir.get(wd_key, -1) > idx
-            )
-            if not has_successor:
+            if not superseded:
                 unresolved_failed_jobs.append(f"{jid}(FAILOVER_SWITCHED_NO_SUCCESSOR)")
         elif st in ("BLOCKED_OR_FAILED", "PROCESS_EXITED_FAILED", "STALLED", "TIMEOUT", "STOPPED"):
-            superseded = (bool(wd_key) and completed_idx_by_workdir.get(wd_key, -1) > idx) or _job_has_completed_lineage(
-                jid, jobs_by_id, statuses_by_id
-            )
             if not superseded:
                 unresolved_failed_jobs.append(f"{jid}({st})")
         elif st == "COMPLETED" and repo and cur_head_full and wd:
             recorded_sha = str(j.get("delivery_commit_full") or "").strip()
             expects_git_delivery = bool(base_ref and base_ref != "NO_GIT")
             if wd_key == repo_key:
-                # Invariant (#4/#5): main-repo completed Git write deliveries MUST bind a verifiable delivery SHA
-                # and remain ancestors of signoff HEAD (NEVER skip ancestry check on missing delivery SHA)!
                 if not allow_squashed and expects_git_delivery:
                     if not recorded_sha:
                         unmerged_worktrees.append(f"{jid}(main:missing_delivery_sha)")
@@ -7064,11 +6341,7 @@ def _evaluate_signoff_gate(
                             unmerged_worktrees.append(f"{jid}({wt_path.name}:missing_delivery_sha)")
                         elif live_wt_head != base_full and not is_git_ancestor(repo, live_wt_head, cur_head_full):
                             unmerged_worktrees.append(f"{jid}({wt_path.name}:live={live_wt_head[:7]})")
-                        elif (
-                            recorded_sha != live_wt_head
-                            and recorded_sha != base_full
-                            and not is_git_ancestor(repo, recorded_sha, cur_head_full)
-                        ):
+                        elif recorded_sha != live_wt_head and recorded_sha != base_full and not is_git_ancestor(repo, recorded_sha, cur_head_full):
                             unmerged_worktrees.append(f"{jid}({wt_path.name}:delivery={recorded_sha[:7]})")
                 elif not allow_squashed and expects_git_delivery:
                     if not recorded_sha:
@@ -7081,25 +6354,14 @@ def _evaluate_signoff_gate(
     if unresolved_failed_jobs:
         blockers.append(f"存在未闭环的失败/卡死/中止任务: {', '.join(unresolved_failed_jobs)}")
     if dirty_worktrees:
-        blockers.append(
-            f"以下独立 worktree 存在未提交改动或无法检查状态: {', '.join(dirty_worktrees)}（请提交/清理或传 --allow-dirty）"
-        )
+        blockers.append(f"以下独立 worktree 存在未提交改动或无法检查状态: {', '.join(dirty_worktrees)}（请提交/清理或传 --allow-dirty）")
     if unmerged_worktrees:
-        blockers.append(
-            f"以下独立 worktree 写任务提交尚未合并至当前 HEAD 或缺少证据: {', '.join(unmerged_worktrees)}（若已 squash 合并请传 --allow-squashed）"
-        )
-
+        blockers.append(f"以下独立 worktree 写任务提交尚未合并至当前 HEAD 或缺少证据: {', '.join(unmerged_worktrees)}（若已 squash 合并请传 --allow-squashed）")
     if audit_result is not None and not audit_result.get("ok"):
         failed_names = [c.get("name") for c in (audit_result.get("checks") or []) if not c.get("passed")]
         blockers.append(f"audit_commits 未通过: {', '.join(str(x) for x in failed_names) or audit_result.get('error') or 'failed'}")
 
-    has_ux = any(
-        isinstance(ev, dict)
-        and ev.get("event") == "ux_walkthrough"
-        and _ev_matches_head(ev)
-        and _ev_matches_gen(ev)
-        for ev in gen_events
-    )
+    has_ux = any(ev.get("event") == "ux_walkthrough" and _ev_valid(ev) for ev in gen_events)
     if not skip_ux and not has_ux:
         blockers.append("缺少当前交付代次且匹配当前 HEAD 的实机体验记录 (event=ux_walkthrough)；纯后端/脚本任务可显式传 --skip-ux")
 
@@ -7107,10 +6369,7 @@ def _evaluate_signoff_gate(
     open_blocking_findings: list[dict[str, Any]] = []
     if run_dir is not None:
         ok_contract, contract_blockers, contract_details = ep_mod.check_contract_signoff_gate(
-            run_dir,
-            manifest,
-            cur_head_full=cur_head_full,
-            cur_gen=cur_gen,
+            run_dir, manifest, cur_head_full=cur_head_full, cur_gen=cur_gen,
         )
         if not ok_contract:
             blockers.extend(contract_blockers)
@@ -7118,28 +6377,99 @@ def _evaluate_signoff_gate(
             open_blocking_findings = wb_mod.count_open_blocking_findings(run_dir)
             if open_blocking_findings:
                 f_ids = ", ".join(str(f.get("id") or "?") for f in open_blocking_findings[:10])
-                blockers.append(
-                    f"任务板仍有 {len(open_blocking_findings)} 条未闭环 [BLOCKING] 审查项（{f_ids}），请先修复并 task finding-resolve 后再结项"
-                )
+                blockers.append(f"任务板仍有 {len(open_blocking_findings)} 条未闭环 [BLOCKING] 审查项（{f_ids}），请先修复并 task finding-resolve 后再结项")
 
-    details = {
-        "verdict": cur_verdict,
-        "verdict_event": verdict_event,
-        "has_verifier_pass_event": has_verifier_pass_event,
-        "verdict_head_full": verdict_head_full,
-        "current_head_full": cur_head_full,
-        "dirty_files": dirty_files,
-        "dirty_worktrees": dirty_worktrees,
-        "active_jobs": active_jobs,
-        "unresolved_failed_jobs": unresolved_failed_jobs,
-        "unmerged_worktrees": unmerged_worktrees,
-        "audit_result": audit_result,
-        "has_ux_walkthrough": has_ux,
-        "skip_ux": skip_ux,
-        "contract": contract_details,
-        "open_blocking_findings": open_blocking_findings,
+    return len(blockers) == 0, blockers, {
+        "verdict": cur_verdict, "verdict_event": verdict_event, "has_verifier_pass_event": has_verifier_pass_event,
+        "verdict_head_full": verdict_head_full, "current_head_full": cur_head_full,
+        "dirty_files": dirty_files, "dirty_worktrees": dirty_worktrees, "active_jobs": active_jobs,
+        "unresolved_failed_jobs": unresolved_failed_jobs, "unmerged_worktrees": unmerged_worktrees,
+        "audit_result": audit_result, "has_ux_walkthrough": has_ux, "skip_ux": skip_ux,
+        "contract": contract_details, "open_blocking_findings": open_blocking_findings,
     }
-    return len(blockers) == 0, blockers, details
+
+
+_DISPATCH_ESCALATE_CODES = frozenset({
+    "CAPABILITY_BOUNDARY", "CONTRACT_DRIFT", "WALL_TIMEOUT", "CIRCUIT_OPEN",
+    "SAME_ROOT_CAUSE", "NO_PROGRESS", "REGRESSION", "MAX_INFRA_RETRIES", "REACTION_ESCALATED",
+})
+
+
+def _check_dispatch_loop_guards_impl(
+    repo: Path,
+    run_dir: Path,
+    manifest: dict[str, Any],
+    *,
+    from_role: str,
+    is_rework: bool,
+    force: bool,
+    persist_escalation: bool,
+    check_exit_policy: bool = True,
+    save_exit_policy_on_escalate: bool = False,
+) -> tuple[bool, int | None, dict[str, Any]]:
+    """Shared phase, exit-policy, and rework-cap guard used by preview & atomic slot reservation."""
+    cur_phase = str(manifest.get("phase") or "")
+    if cur_phase in BLOCKED_DISPATCH_PHASES and not force:
+        return False, 2, {
+            "ok": False, "dispatched": False, "reason": "run_already_terminal",
+            "phase": cur_phase, "terminal_reason": manifest.get("terminal_reason", ""),
+            "hint": "当前闭环已处于终态或中止中，需用户确认后加 --force 才能重新派活。",
+        }
+
+    if not force and check_exit_policy:
+        exit_eval = ep_mod.evaluate_exit_policy(run_dir, manifest, cur_head_full=git_head_full(repo))
+        reason_code = str(exit_eval.get("exit_reason_code") or "")
+        if exit_eval.get("action") == "ESCALATE" and reason_code in _DISPATCH_ESCALATE_CODES:
+            esc_ctx = exit_eval.get("escalation_context") or {}
+            blockers_list = exit_eval.get("blockers") or [reason_code]
+            if persist_escalation:
+                if save_exit_policy_on_escalate:
+                    ep_state = ep_mod.ensure_exit_policy(manifest)
+                    ep_state["exit_reason_code"] = reason_code
+                    ep_state["escalation_context"] = esc_ctx
+                    save_manifest(run_dir, manifest)
+                append_event(
+                    repo, run_dir, role=from_role, event="escalate",
+                    summary=f"退出策略拦截派活 [{reason_code}]：{blockers_list[0]}",
+                    body=json.dumps(esc_ctx, ensure_ascii=False, indent=2),
+                    phase="ESCALATED", terminal_reason=f"{reason_code}: {blockers_list[0]}",
+                    extra={"exit_reason_code": reason_code, "escalation_context": esc_ctx},
+                )
+            return False, 2, {
+                "ok": False, "dispatched": False, "reason": "exit_policy_escalated",
+                "exit_reason_code": reason_code, "circuit_state": exit_eval.get("circuit_state", ""),
+                "phase": "ESCALATED" if persist_escalation else cur_phase,
+                "blockers": blockers_list, "escalation_context": esc_ctx,
+                "hint": "退出策略/熔断器已触发停机升级，请先解决根因或经用户确认后加 --force 放行。",
+            }
+
+    if is_rework:
+        cur_round = int(manifest.get("round", 0))
+        max_rounds = int(manifest.get("max_rounds", DEFAULT_MAX_ROUNDS))
+        if cur_round >= max_rounds and not force:
+            summary_txt = f"达到自动返工上限 ({cur_round}/{max_rounds})，强制停机升级用户裁决"
+            esc_ctx = ep_mod.build_escalation_context(
+                manifest, exit_reason_code="MAX_ROUNDS", summary=summary_txt, category="max_rounds", attempts=cur_round
+            )
+            if persist_escalation:
+                ep_state = ep_mod.ensure_exit_policy(manifest)
+                ep_state["exit_reason_code"] = "MAX_ROUNDS"
+                ep_state["escalation_context"] = esc_ctx
+                save_manifest(run_dir, manifest)
+                append_event(
+                    repo, run_dir, role=from_role, event="escalate", summary=summary_txt,
+                    body=f"自动返工轮次已达上限 ({cur_round}/{max_rounds})，停止继续自动打回，等待用户决策或明确授权 --force。",
+                    phase="ESCALATED", terminal_reason=f"auto_rework_cap ({cur_round}/{max_rounds})",
+                    extra={"exit_reason_code": "MAX_ROUNDS", "escalation_context": esc_ctx},
+                )
+            return False, 2, {
+                "ok": False, "dispatched": False, "reason": "max_rework_rounds_reached",
+                "exit_reason_code": "MAX_ROUNDS", "round": cur_round, "max_rounds": max_rounds,
+                "phase": "ESCALATED" if persist_escalation else cur_phase, "escalation_context": esc_ctx,
+                "hint": "已达自动返工上限，请升级用户决定，或经用户授权后加 --force 放行。",
+            }
+
+    return True, None, {}
 
 
 def _enforce_dispatch_loop_guards(
@@ -7153,118 +6483,13 @@ def _enforce_dispatch_loop_guards(
     dry_run: bool,
 ) -> tuple[bool, int | None]:
     """Preview/check terminal phase or max_rounds guard (atomic reservation uses _reserve_dispatch_slot)."""
-    cur_phase = str(manifest.get("phase") or "")
-    if cur_phase in BLOCKED_DISPATCH_PHASES and not force:
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "dispatched": False,
-                    "reason": "run_already_terminal",
-                    "phase": cur_phase,
-                    "terminal_reason": manifest.get("terminal_reason", ""),
-                    "hint": "当前闭环已处于终态或中止中，需用户确认后加 --force 才能重新派活。",
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-        return False, 2
-
-    if not force:
-        exit_eval = ep_mod.evaluate_exit_policy(run_dir, manifest, cur_head_full=git_head_full(repo))
-        if exit_eval.get("action") == "ESCALATE" and exit_eval.get("exit_reason_code") in (
-            "CAPABILITY_BOUNDARY",
-            "CONTRACT_DRIFT",
-            "WALL_TIMEOUT",
-            "CIRCUIT_OPEN",
-            "SAME_ROOT_CAUSE",
-            "NO_PROGRESS",
-            "REGRESSION",
-            "MAX_INFRA_RETRIES",
-            "REACTION_ESCALATED",
-        ):
-            reason_code = str(exit_eval["exit_reason_code"])
-            esc_ctx = exit_eval.get("escalation_context") or {}
-            blockers_list = exit_eval.get("blockers") or [reason_code]
-            if not dry_run:
-                append_event(
-                    repo,
-                    run_dir,
-                    role=from_role,
-                    event="escalate",
-                    summary=f"退出策略拦截派活 [{reason_code}]：{blockers_list[0]}",
-                    body=json.dumps(esc_ctx, ensure_ascii=False, indent=2),
-                    phase="ESCALATED",
-                    terminal_reason=f"{reason_code}: {blockers_list[0]}",
-                    extra={"exit_reason_code": reason_code, "escalation_context": esc_ctx},
-                )
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "dispatched": False,
-                        "reason": "exit_policy_escalated",
-                        "exit_reason_code": reason_code,
-                        "circuit_state": exit_eval.get("circuit_state", ""),
-                        "phase": "ESCALATED" if not dry_run else cur_phase,
-                        "blockers": blockers_list,
-                        "escalation_context": esc_ctx,
-                        "hint": "退出策略/熔断器已触发停机升级，请先解决根因或经用户确认后加 --force 放行。",
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
-            return False, 2
-
-    if is_rework:
-        cur_round = int(manifest.get("round", 0))
-        max_rounds = int(manifest.get("max_rounds", DEFAULT_MAX_ROUNDS))
-        if cur_round >= max_rounds and not force:
-            esc_ctx = ep_mod.build_escalation_context(
-                manifest,
-                exit_reason_code="MAX_ROUNDS",
-                summary=f"达到自动返工上限 ({cur_round}/{max_rounds})，强制停机升级用户裁决",
-                category="max_rounds",
-                attempts=cur_round,
-            )
-            if not dry_run:
-                ep_state = ep_mod.ensure_exit_policy(manifest)
-                ep_state["exit_reason_code"] = "MAX_ROUNDS"
-                ep_state["escalation_context"] = esc_ctx
-                save_manifest(run_dir, manifest)
-                append_event(
-                    repo,
-                    run_dir,
-                    role=from_role,
-                    event="escalate",
-                    summary=f"达到自动返工上限 ({cur_round}/{max_rounds})，强制停机升级用户裁决",
-                    body=f"自动返工轮次已达上限 ({cur_round}/{max_rounds})，停止继续自动打回，等待用户决策或明确授权 --force。",
-                    phase="ESCALATED",
-                    terminal_reason=f"auto_rework_cap ({cur_round}/{max_rounds})",
-                    extra={"exit_reason_code": "MAX_ROUNDS", "escalation_context": esc_ctx},
-                )
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "dispatched": False,
-                        "reason": "max_rework_rounds_reached",
-                        "exit_reason_code": "MAX_ROUNDS",
-                        "round": cur_round,
-                        "max_rounds": max_rounds,
-                        "phase": "ESCALATED" if not dry_run else cur_phase,
-                        "escalation_context": esc_ctx,
-                        "hint": "已达自动返工上限，请升级用户决定，或经用户授权后加 --force 放行。",
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
-            return False, 2
-
-    return True, None
+    ok, rc, err = _check_dispatch_loop_guards_impl(
+        repo, run_dir, manifest, from_role=from_role, is_rework=is_rework,
+        force=force, persist_escalation=not dry_run,
+    )
+    if not ok:
+        _emit_json(err)
+    return ok, rc
 
 
 def _reserve_dispatch_slot(
@@ -7299,152 +6524,50 @@ def _reserve_dispatch_slot(
     """Atomically validate phase + rework cap, reserve round, bump delivery_generation, and register STARTING job."""
     with _manifest_lock(run_dir):
         manifest = load_manifest(run_dir)
-        cur_phase = str(manifest.get("phase") or "")
-        if cur_phase in BLOCKED_DISPATCH_PHASES and not force:
-            err = {
-                "ok": False,
-                "dispatched": False,
-                "reason": "run_already_terminal",
-                "phase": cur_phase,
-                "terminal_reason": manifest.get("terminal_reason", ""),
-                "hint": "当前闭环已处于终态或中止中，需用户确认后加 --force 才能重新派活。",
-            }
-            return False, 2, int(manifest.get("round", 0)), err
+        cur_round = int(manifest.get("round", 0))
         if failover_parent_token is not None:
             fo_pid_id, fo_tok_exp = failover_parent_token
             parent_j = _find_job_in_manifest(manifest, fo_pid_id)
             parent_st = str((parent_j or {}).get("status") or "").strip().upper()
-            if (
-                parent_j is None
-                or parent_j.get("failover_token") != fo_tok_exp
-                or parent_st in MONOTONIC_FINAL_JOB_STATUSES
-            ):
-                err_fo = {
-                    "ok": False,
-                    "dispatched": False,
+            if str(manifest.get("phase") or "") in BLOCKED_DISPATCH_PHASES and not force:
+                ok_g, rc_g, err_g = _check_dispatch_loop_guards_impl(
+                    repo, run_dir, manifest, from_role=from_role, is_rework=False, force=False,
+                    persist_escalation=False, check_exit_policy=False,
+                )
+                return ok_g, rc_g, cur_round, err_g
+            if parent_j is None or parent_j.get("failover_token") != fo_tok_exp or parent_st in MONOTONIC_FINAL_JOB_STATUSES:
+                return False, 1, cur_round, {
+                    "ok": False, "dispatched": False,
                     "reason": "failover_parent_already_terminal" if parent_st in MONOTONIC_FINAL_JOB_STATUSES else "failover_cas_lost",
-                    "parent_job_id": fo_pid_id,
-                    "parent_status": parent_st,
+                    "parent_job_id": fo_pid_id, "parent_status": parent_st,
                 }
-                return False, 1, int(manifest.get("round", 0)), err_fo
+        ok_g, rc_g, err_g = _check_dispatch_loop_guards_impl(
+            repo, run_dir, manifest, from_role=from_role, is_rework=is_rework, force=force,
+            persist_escalation=True, check_exit_policy=(failover_parent_token is None),
+            save_exit_policy_on_escalate=True,
+        )
+        if not ok_g:
+            return False, rc_g, cur_round, err_g
 
-        if not force and failover_parent_token is None:
-            exit_eval = ep_mod.evaluate_exit_policy(run_dir, manifest, cur_head_full=git_head_full(repo))
-            if exit_eval.get("action") == "ESCALATE" and exit_eval.get("exit_reason_code") in (
-                "CAPABILITY_BOUNDARY",
-                "CONTRACT_DRIFT",
-                "WALL_TIMEOUT",
-                "CIRCUIT_OPEN",
-                "SAME_ROOT_CAUSE",
-                "NO_PROGRESS",
-                "REGRESSION",
-                "MAX_INFRA_RETRIES",
-                "REACTION_ESCALATED",
-            ):
-                reason_code = str(exit_eval["exit_reason_code"])
-                esc_ctx = exit_eval.get("escalation_context") or {}
-                blockers_list = exit_eval.get("blockers") or [reason_code]
-                ep_state = ep_mod.ensure_exit_policy(manifest)
-                ep_state["exit_reason_code"] = reason_code
-                ep_state["escalation_context"] = esc_ctx
-                save_manifest(run_dir, manifest)
-                append_event(
-                    repo,
-                    run_dir,
-                    role=from_role,
-                    event="escalate",
-                    summary=f"退出策略拦截派活 [{reason_code}]：{blockers_list[0]}",
-                    body=json.dumps(esc_ctx, ensure_ascii=False, indent=2),
-                    phase="ESCALATED",
-                    terminal_reason=f"{reason_code}: {blockers_list[0]}",
-                    extra={"exit_reason_code": reason_code, "escalation_context": esc_ctx},
-                )
-                err_ep = {
-                    "ok": False,
-                    "dispatched": False,
-                    "reason": "exit_policy_escalated",
-                    "exit_reason_code": reason_code,
-                    "circuit_state": exit_eval.get("circuit_state", ""),
-                    "phase": "ESCALATED",
-                    "blockers": blockers_list,
-                    "escalation_context": esc_ctx,
-                    "hint": "退出策略/熔断器已触发停机升级，请先解决根因或经用户确认后加 --force 放行。",
-                }
-                return False, 2, int(manifest.get("round", 0)), err_ep
-
-        cur_round = int(manifest.get("round", 0))
-        max_rounds = int(manifest.get("max_rounds", DEFAULT_MAX_ROUNDS))
-        reserved_round = cur_round
+        reserved_round = cur_round + (1 if is_rework else 0)
         if is_rework:
-            if cur_round >= max_rounds and not force:
-                esc_ctx = ep_mod.build_escalation_context(
-                    manifest,
-                    exit_reason_code="MAX_ROUNDS",
-                    summary=f"达到自动返工上限 ({cur_round}/{max_rounds})，强制停机升级用户裁决",
-                    category="max_rounds",
-                    attempts=cur_round,
-                )
-                ep_state = ep_mod.ensure_exit_policy(manifest)
-                ep_state["exit_reason_code"] = "MAX_ROUNDS"
-                ep_state["escalation_context"] = esc_ctx
-                save_manifest(run_dir, manifest)
-                append_event(
-                    repo,
-                    run_dir,
-                    role=from_role,
-                    event="escalate",
-                    summary=f"达到自动返工上限 ({cur_round}/{max_rounds})，强制停机升级用户裁决",
-                    body=f"自动返工轮次已达上限 ({cur_round}/{max_rounds})，停止继续自动打回，等待用户决策或明确授权 --force。",
-                    phase="ESCALATED",
-                    terminal_reason=f"auto_rework_cap ({cur_round}/{max_rounds})",
-                    extra={"exit_reason_code": "MAX_ROUNDS", "escalation_context": esc_ctx},
-                )
-                err = {
-                    "ok": False,
-                    "dispatched": False,
-                    "reason": "max_rework_rounds_reached",
-                    "exit_reason_code": "MAX_ROUNDS",
-                    "round": cur_round,
-                    "max_rounds": max_rounds,
-                    "phase": "ESCALATED",
-                    "escalation_context": esc_ctx,
-                    "hint": "已达自动返工上限，请升级用户决定，或经用户授权后加 --force 放行。",
-                }
-                return False, 2, cur_round, err
-            reserved_round = cur_round + 1
             manifest["round"] = reserved_round
-
         resolved_backend = (backend or "").strip() or ("claude_bg" if harness == "claude" else "wrapper")
         if mode == "write":
             _bump_delivery_generation(manifest, force=force)
 
         placeholder: dict[str, Any] = {
-            "job_id": job_id,
-            "wave": wave,
-            "label": label,
-            "track": track,
-            "harness": harness,
-            "backend": resolved_backend,
-            "role_name": role_name,
-            "mode": mode,
-            "workdir": str(workdir.resolve()),
-            "branch": branch,
-            "sandbox": sandbox,
-            "pid": 0,
-            "child_pgid": 0,
-            "launcher_pid": os.getpid(),
-            "spawn_token": spawn_token,
+            "job_id": job_id, "wave": wave, "label": label, "track": track,
+            "harness": harness, "backend": resolved_backend, "role_name": role_name,
+            "mode": mode, "workdir": str(workdir.resolve()), "branch": branch, "sandbox": sandbox,
+            "pid": 0, "child_pgid": 0, "launcher_pid": os.getpid(), "spawn_token": spawn_token,
             "name": session_name,
             "pid_file": str(pid_file or "") if resolved_backend == "wrapper" else "",
             "exit_file": str(exit_file or "") if resolved_backend == "wrapper" else "",
             "stdout_jsonl": str(stdout_jsonl or "") if resolved_backend == "wrapper" else "",
-            "runtime_dir": str(runtime_dir or ""),
-            "raw_reply_file": str(raw_reply_file or ""),
-            "last_msg_file": str(last_msg_file or ""),
-            "cancel_requested": False,
-            "status": "STARTING",
-            "rework_reserved": is_rework,
-            "started_at": now_iso(),
+            "runtime_dir": str(runtime_dir or ""), "raw_reply_file": str(raw_reply_file or ""),
+            "last_msg_file": str(last_msg_file or ""), "cancel_requested": False,
+            "status": "STARTING", "rework_reserved": is_rework, "started_at": now_iso(),
         }
         if failover_from:
             placeholder["failover_from"] = failover_from
@@ -7502,23 +6625,6 @@ def _pid_is_managed_run_job(pid: int, job_id: str) -> bool:
         return False
 
 
-def _pid_command_contains(pid: int, needle: str) -> bool:
-    """Return True if process `pid` currently has `needle` in its command line."""
-    if not pid or pid <= 0 or not needle:
-        return False
-    try:
-        r = subprocess.run(
-            ["ps", "-o", "command=", "-p", str(pid)],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-        return r.returncode == 0 and needle in (r.stdout or "")
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
 def _parse_claude_bg_launch_stdout(stdout: str) -> tuple[str, str]:
     """Parse `(bg_id, session_id)` from `claude --bg` stdout (supports both text and JSON output)."""
     s = (stdout or "").strip()
@@ -7557,26 +6663,18 @@ def _mark_slot_cancel_and_verify_uncertain_launch(
     pre_existing_claude_ids: set[str] | tuple[str, ...] = (),
     pre_claude_snapshot_ok: bool = False,
 ) -> tuple[bool, str]:
-    """Handle lost/timed-out launch ACK (e.g. tmux new-window or claude --bg timeout).
+    """Dekker-synchronized lost-ACK cancellation and positive verification that no worker survives."""
+    def _patch_slot(**updates: Any) -> dict[str, Any] | None:
+        with _manifest_lock(run_dir):
+            m = load_manifest(run_dir)
+            j = _find_job_in_manifest(m, job_id)
+            if j is not None:
+                j.update(updates)
+                save_manifest(run_dir, m)
+                return dict(j)
+        return None
 
-    Dekker-synchronized with `cmd__run_job`:
-    1. Immediately sets cancel_requested=True under `_manifest_lock` BEFORE inspecting pid_file/tmux so any
-       delayed `_run-job` that has not yet written `pid_file` is guaranteed to see cancel_requested and exit 143.
-    2. Matches tmux windows STRICTLY by unique `{job_id}.spec.json` identity (NEVER by non-unique `win_name`!)
-       and Claude agents ONLY when identity (bg_id / session_id / unique session_name) is positively verified —
-       if an unverified new busy Claude agent appears in `workdir`, refuse to stop it AND fail closed so unrelated
-       user sessions are NEVER killed while this job's claim/runtime remain protected!
-    3. Returns (confirmed_stopped, detail): ONLY returns True when positively verified that no worker survives!
-    """
-    with _manifest_lock(run_dir):
-        m = load_manifest(run_dir)
-        for j in m.get("jobs") or []:
-            if isinstance(j, dict) and j.get("job_id") == job_id:
-                j["cancel_requested"] = True
-                break
-        save_manifest(run_dir, m)
-
-    # Brief pause so any wrapper already forked by tmux/Popen can write its early pid_file or self-cancel
+    _patch_slot(cancel_requested=True)
     time.sleep(0.25)
 
     if harness == "claude" and backend != "wrapper":
@@ -7585,7 +6683,7 @@ def _mark_slot_cancel_and_verify_uncertain_launch(
             return False, f"lost claude --bg ACK and agents query failed: {err_q}"
         wd_res = workdir.resolve()
         pre_ids = {str(x) for x in pre_existing_claude_ids if str(x)}
-        verified_by_bg: list[dict[str, Any]] = []
+        verified_agents: list[dict[str, Any]] = []
         ambiguous_agents: list[dict[str, Any]] = []
         for a in agents:
             a_cwd = str(a.get("cwd") or "")
@@ -7595,101 +6693,41 @@ def _mark_slot_cancel_and_verify_uncertain_launch(
                         continue
                 except OSError:
                     continue
-            a_id = str(a.get("id") or "")
-            a_sid = str(a.get("sessionId") or "")
-            is_active = _is_claude_agent_active(a)
-            # Invariant (#6): ONLY an exact fresh `bg_id` returned from THIS launch proves Claude ownership!
-            # On a lost launch ACK (`bg_id == ""`), NEVER infer ownership from a generic `session_name` or shared
-            # `sid`, NEVER stop or persist an unverified agent, and NEVER release the claim on an empty lookup
-            # (the external claude daemon has no Dekker flag and may publish a delayed worker after lookup)!
+            a_id, a_sid = str(a.get("id") or ""), str(a.get("sessionId") or "")
             if bg_id and a_id == bg_id and (not pre_claude_snapshot_ok or a_id not in pre_ids):
-                verified_by_bg.append(a)
-            elif is_active and (
-                not pre_claude_snapshot_ok
-                or (a_id and a_id not in pre_ids)
-                or (sid and a_sid == sid)
-            ):
+                verified_agents.append(a)
+            elif _is_claude_agent_active(a) and (not pre_claude_snapshot_ok or (a_id and a_id not in pre_ids) or (sid and a_sid == sid)):
                 ambiguous_agents.append(a)
 
-        verified_agents: list[dict[str, Any]] = list(verified_by_bg)
-        # Invariant (#4/#6): persist positively verified exact bg_id handles BEFORE attempting stop so even if
-        # the first stop fails (leaving STOP_FAILED), later retries hold the exact bg_id/session_id!
         if verified_agents:
-            first_ag = verified_agents[0]
-            v_bg = str(first_ag.get("id") or "")
-            v_sid = str(first_ag.get("sessionId") or sid)
-            rt_for_persist = ""
+            v_bg = str(verified_agents[0].get("id") or "")
+            v_sid = str(verified_agents[0].get("sessionId") or sid)
             if v_bg or v_sid:
-                _update_workdir_writer_claim(
-                    repo,
-                    workdir,
-                    job_id=job_id,
-                    spawn_token=spawn_token,
-                    bg_id=v_bg,
-                    session_id=v_sid,
-                )
-                with _manifest_lock(run_dir):
-                    m_p = load_manifest(run_dir)
-                    for j_p in m_p.get("jobs") or []:
-                        if isinstance(j_p, dict) and j_p.get("job_id") == job_id:
-                            if v_bg:
-                                j_p["bg_id"] = v_bg
-                                j_p["attach_bg_id"] = v_bg
-                            if v_sid:
-                                j_p["session_id"] = v_sid
-                            rt_for_persist = str(j_p.get("runtime_dir") or "")
-                            break
-                    save_manifest(run_dir, m_p)
+                _update_workdir_writer_claim(repo, workdir, job_id=job_id, spawn_token=spawn_token, bg_id=v_bg, session_id=v_sid)
+                upd_p = {**({"bg_id": v_bg, "attach_bg_id": v_bg} if v_bg else {}), **({"session_id": v_sid} if v_sid else {})}
+                patched = _patch_slot(**upd_p)
+                rt_for_persist = str((patched or {}).get("runtime_dir") or "")
                 if rt_for_persist:
-                    pf.update_runtime_lease(
-                        rt_for_persist,
-                        expected_job_id=job_id,
-                        bg_id=v_bg,
-                        session_id=v_sid,
-                    )
+                    pf.update_runtime_lease(rt_for_persist, expected_job_id=job_id, bg_id=v_bg, session_id=v_sid)
+
         errors_c: list[str] = []
         for ag in verified_agents:
+            ag_id, ag_sid = str(ag.get("id") or ""), str(ag.get("sessionId") or sid)
             probe_meta = {
-                "job_id": job_id,
-                "harness": "claude",
-                "backend": backend,
-                "workdir": str(workdir),
-                "bg_id": str(ag.get("id") or ""),
-                "attach_bg_id": str(ag.get("id") or ""),
-                "session_id": str(ag.get("sessionId") or sid),
+                "job_id": job_id, "harness": "claude", "backend": backend, "workdir": str(workdir),
+                "bg_id": ag_id, "attach_bg_id": ag_id, "session_id": ag_sid,
             }
-            s_ok, _, s_err = _stop_job_worker_checked(probe_meta, "claude", workdir, str(ag.get("sessionId") or sid))
+            s_ok, _, s_err = _stop_job_worker_checked(probe_meta, "claude", workdir, ag_sid)
             if not s_ok:
                 errors_c.append(s_err or f"failed to stop claude agent {ag.get('id')}")
         if ambiguous_agents:
             amb_ids = ", ".join(str(a.get("id") or a.get("sessionId") or "?") for a in ambiguous_agents)
-            errors_c.append(
-                f"ambiguous_claude_agent_after_lost_ack: refusing to stop unverified busy agent(s) ({amb_ids}) in {wd_res}"
-            )
+            errors_c.append(f"ambiguous_claude_agent_after_lost_ack: refusing to stop unverified busy agent(s) ({amb_ids}) in {wd_res}")
         if not bg_id:
-            # Invariant (#2): ALWAYS persist `launch_identity_unverified=True` onto BOTH manifest slot AND
-            # writer claim whenever `bg_id` is absent (even if `ambiguous_agents` is non-empty!) so retries,
-            # explicit stop, abort, and claim probes NEVER treat a pre-existing resumed `session_id` as this
-            # dispatch's verified handle!
-            _update_workdir_writer_claim(
-                repo,
-                workdir,
-                job_id=job_id,
-                spawn_token=spawn_token,
-                state="STARTING",
-                launch_identity_unverified=True,
-            )
-            with _manifest_lock(run_dir):
-                m_u = load_manifest(run_dir)
-                for j_u in m_u.get("jobs") or []:
-                    if isinstance(j_u, dict) and j_u.get("job_id") == job_id:
-                        j_u["launch_identity_unverified"] = True
-                        break
-                save_manifest(run_dir, m_u)
+            _update_workdir_writer_claim(repo, workdir, job_id=job_id, spawn_token=spawn_token, state="STARTING", launch_identity_unverified=True)
+            _patch_slot(launch_identity_unverified=True)
             if not ambiguous_agents:
-                errors_c.append(
-                    f"uncertain_claude_bg_launch_without_bg_id: lost claude --bg ACK without parseable bg_id in {wd_res}; refusing to release claim"
-                )
+                errors_c.append(f"uncertain_claude_bg_launch_without_bg_id: lost claude --bg ACK without parseable bg_id in {wd_res}; refusing to release claim")
         return len(errors_c) == 0, "; ".join(errors_c)
 
     matched_targets: list[dict[str, Any]] = []
@@ -7698,70 +6736,32 @@ def _mark_slot_cancel_and_verify_uncertain_launch(
         if not ok_lw:
             return False, f"lost tmux launch ACK and tmux verification failed: {err_lw}"
         for w in windows:
-            w_hl_jid = str(w.get("hl_job_id") or "").strip()
-            w_hl_tok = str(w.get("hl_spawn_token") or "").strip()
-            if w_hl_jid and w_hl_jid != job_id:
+            w_hl_jid, w_hl_tok = str(w.get("hl_job_id") or "").strip(), str(w.get("hl_spawn_token") or "").strip()
+            if (w_hl_jid and w_hl_jid != job_id) or (w_hl_tok and spawn_token and w_hl_tok != spawn_token):
                 continue
-            if w_hl_tok and spawn_token and w_hl_tok != spawn_token:
-                continue
-            start_cmd = str(w.get("pane_start_command") or "")
             ppid = int(w.get("pane_pid") or 0)
-            # Invariant (#6): NEVER infer wrapper ownership from a raw filename substring (e.g. `vim <job_id>.spec.json`)!
-            # Require strict `loopctl.py _run-job ... <job_id>.spec.json` proof, and ONLY persist/signal `wrapper_pid`
-            # when live `ps` positively confirms `ppid` is running THIS job's `_run-job` wrapper!
-            cmd_matches = _is_managed_run_job_cmd(start_cmd, job_id)
             pid_verified = ppid > 0 and _pid_is_managed_run_job(ppid, job_id)
-            if cmd_matches or pid_verified:
-                matched_targets.append(
-                    {
-                        "job_id": job_id,
-                        "harness": harness,
-                        "backend": "wrapper",
-                        "workdir": str(workdir),
-                        "pid": 0,
-                        "child_pgid": 0,
-                        "wrapper_pid": ppid if pid_verified else 0,
-                        "pid_file": str(pid_file) if pid_file else "",
-                        "tmux_window_id": str(w.get("window_id") or ""),
-                        "tmux_target": "",
-                        "spawn_token": spawn_token,
-                    }
-                )
+            if _is_managed_run_job_cmd(str(w.get("pane_start_command") or ""), job_id) or pid_verified:
+                matched_targets.append({
+                    "job_id": job_id, "harness": harness, "backend": "wrapper", "workdir": str(workdir),
+                    "pid": 0, "child_pgid": 0, "wrapper_pid": ppid if pid_verified else 0,
+                    "pid_file": str(pid_file) if pid_file else "",
+                    "tmux_window_id": str(w.get("window_id") or ""), "tmux_target": "", "spawn_token": spawn_token,
+                })
 
     if matched_targets:
-        first_t = matched_targets[0]
-        t_wpid = int(first_t.get("wrapper_pid") or 0)
-        t_wid = str(first_t.get("tmux_window_id") or "")
+        t_wpid, t_wid = int(matched_targets[0].get("wrapper_pid") or 0), str(matched_targets[0].get("tmux_window_id") or "")
         if t_wpid > 0:
-            _update_workdir_writer_claim(
-                repo, workdir, job_id=job_id, spawn_token=spawn_token, wrapper_pid=t_wpid,
-            )
-        with _manifest_lock(run_dir):
-            m_t = load_manifest(run_dir)
-            for j_t in m_t.get("jobs") or []:
-                if isinstance(j_t, dict) and j_t.get("job_id") == job_id:
-                    if t_wpid > 0:
-                        j_t["wrapper_pid"] = t_wpid
-                    if t_wid:
-                        j_t["tmux_window_id"] = t_wid
-                    break
-            save_manifest(run_dir, m_t)
-
-    if not matched_targets:
-        matched_targets.append(
-            {
-                "job_id": job_id,
-                "harness": harness,
-                "backend": "wrapper",
-                "workdir": str(workdir),
-                "pid": 0,
-                "child_pgid": 0,
-                "wrapper_pid": 0,
-                "pid_file": str(pid_file) if pid_file else "",
-                "tmux_window_id": "",
-                "tmux_target": "",
-            }
-        )
+            _update_workdir_writer_claim(repo, workdir, job_id=job_id, spawn_token=spawn_token, wrapper_pid=t_wpid)
+        upd_t = {**({"wrapper_pid": t_wpid} if t_wpid > 0 else {}), **({"tmux_window_id": t_wid} if t_wid else {})}
+        if upd_t:
+            _patch_slot(**upd_t)
+    else:
+        matched_targets.append({
+            "job_id": job_id, "harness": harness, "backend": "wrapper", "workdir": str(workdir),
+            "pid": 0, "child_pgid": 0, "wrapper_pid": 0,
+            "pid_file": str(pid_file) if pid_file else "", "tmux_window_id": "", "tmux_target": "",
+        })
 
     for probe_meta_w in matched_targets:
         stop_ok, _, stop_err = _stop_job_worker_checked(probe_meta_w, harness, workdir, sid)
@@ -8036,6 +7036,20 @@ def cmd_record(args: argparse.Namespace) -> int:
     if args.verdict == "PASS" and args.event != "verifier_audit":
         raise ValueError("Cannot set `--verdict PASS` outside `--event verifier_audit`")
 
+    def _emit_signoff_block(reason_val: str, blockers_list: list[str], *, details: dict[str, Any] | None = None, stderr_msg: str = "") -> int:
+        payload: dict[str, Any] = {"ok": False, "reason": reason_val, "blockers": blockers_list}
+        if details is not None:
+            payload["details"] = details
+        if args.json:
+            _emit_json(payload)
+        elif stderr_msg:
+            print(stderr_msg, file=sys.stderr)
+        else:
+            print("[signoff 拦截] 尚不满足闭环结束条件：")
+            for b in blockers_list:
+                print(f"  - {b}")
+        return 2
+
     if args.event == "signoff":
         skip_ux = bool(getattr(args, "skip_ux", False))
         allow_dirty = bool(getattr(args, "allow_dirty", False))
@@ -8044,40 +7058,22 @@ def cmd_record(args: argparse.Namespace) -> int:
         force = bool(getattr(args, "force", False))
 
         pre_manifest = load_manifest(run_dir)
-        expects_git_signoff = bool(
-            str(pre_manifest.get("base_commit") or "").strip() not in ("", "NO_GIT")
-            or bool(str(pre_manifest.get("base_commit_full") or "").strip())
-            or (repo / ".git").exists()
-            or resolve_git_common_dir(repo) is not None
-        )
-        # Invariant (#12): pin a single immutable 40-char HEAD SHA upfront; if initial pin fails in a git repo,
-        # abort immediately rather than letting downstream audit/gate/commit independently re-read drifting HEADs!
+        expects_git_signoff = _manifest_expects_git(repo, pre_manifest)
         pinned_head_full = git_head_full(repo)
         if expects_git_signoff and not pinned_head_full and not force:
-            err_payload = {
-                "ok": False,
-                "reason": "unreadable_git_head",
-                "blockers": ["结项初始固定 git HEAD 失败或超时，拒绝继续审计或写入 DONE，请重试 signoff"],
-            }
-            if args.json:
-                print(json.dumps(err_payload, ensure_ascii=False, indent=2))
-            else:
-                print("[signoff 拦截] 无法固定主仓库当前 git HEAD，请重试 signoff", file=sys.stderr)
-            return 2
+            return _emit_signoff_block(
+                "unreadable_git_head",
+                ["结项初始固定 git HEAD 失败或超时，拒绝继续审计或写入 DONE，请重试 signoff"],
+                stderr_msg="[signoff 拦截] 无法固定主仓库当前 git HEAD，请重试 signoff",
+            )
 
         audit_res = _run_signoff_audit(
-            repo,
-            pre_manifest,
-            audit_stage,
-            allow_dirty=allow_dirty,
-            pinned_head_full=pinned_head_full,
-            strict_pinned_head=expects_git_signoff,
+            repo, pre_manifest, audit_stage, allow_dirty=allow_dirty,
+            pinned_head_full=pinned_head_full, strict_pinned_head=expects_git_signoff,
         )
-
         with _writers_lock(repo, repo):
             with _manifest_lock(run_dir):
-                manifest = load_manifest(run_dir)
-                events = load_events(run_dir)
+                manifest, events = load_manifest(run_dir), load_events(run_dir)
                 post_head_full = git_head_full(repo)
                 head_moved = bool(pinned_head_full and post_head_full != pinned_head_full)
                 if head_moved:
@@ -8087,36 +7083,16 @@ def cmd_record(args: argparse.Namespace) -> int:
                         "audited_head_full": pinned_head_full,
                     }
                 ok_gate, blockers, gate_details = _evaluate_signoff_gate(
-                    manifest,
-                    events,
-                    repo=repo,
-                    run_dir=run_dir,
-                    skip_ux=skip_ux,
-                    allow_dirty=allow_dirty,
-                    allow_squashed=allow_squashed,
-                    audit_result=audit_res,
-                    pinned_head_full=pinned_head_full,
-                    strict_pinned_head=expects_git_signoff,
+                    manifest, events, repo=repo, run_dir=run_dir, skip_ux=skip_ux, allow_dirty=allow_dirty,
+                    allow_squashed=allow_squashed, audit_result=audit_res,
+                    pinned_head_full=pinned_head_full, strict_pinned_head=expects_git_signoff,
                 )
                 if head_moved and not any("HEAD moved during signoff" in b for b in blockers):
-                    blockers.append(
-                        f"结项审计期间主仓库 HEAD 发生变更 ({pinned_head_full[:12]} -> {post_head_full[:12]})，拒绝写入 DONE"
-                    )
+                    blockers.append(f"结项审计期间主仓库 HEAD 发生变更 ({pinned_head_full[:12]} -> {post_head_full[:12]})，拒绝写入 DONE")
                     ok_gate = False
                 if not ok_gate and not force:
-                    err_payload = {
-                        "ok": False,
-                        "reason": "signoff_gate_failed",
-                        "blockers": blockers,
-                        "details": gate_details,
-                    }
-                    if args.json:
-                        print(json.dumps(err_payload, ensure_ascii=False, indent=2))
-                    else:
-                        print("[signoff 拦截] 尚不满足闭环结束条件：")
-                        for b in blockers:
-                            print(f"  - {b}")
-                    return 2
+                    return _emit_signoff_block("signoff_gate_failed", blockers, details=gate_details)
+
                 phase = phase or "DONE"
                 terminal_reason = "completed" if ok_gate else "forced_signoff"
                 exit_reason_code = "COMPLETED" if ok_gate else "FORCED_SIGNOFF"
@@ -8135,39 +7111,18 @@ def cmd_record(args: argparse.Namespace) -> int:
                 if pinned_head_full:
                     extra["signed_off_head_full"] = pinned_head_full
                 if force and not ok_gate:
-                    extra["forced_signoff"] = True
-                    extra["bypassed_blockers"] = blockers
+                    extra["forced_signoff"], extra["bypassed_blockers"] = True, blockers
                 try:
                     entry = append_event(
-                        repo,
-                        run_dir,
-                        role=args.role,
-                        event=args.event,
-                        summary=args.summary,
-                        body=body,
-                        phase=phase,
-                        verdict=args.verdict,
-                        terminal_reason=terminal_reason,
-                        commits=args.commits,
-                        extra=extra or None,
-                        force_phase=True,
-                        pinned_head_full=pinned_head_full,
+                        repo, run_dir, role=args.role, event=args.event, summary=args.summary, body=body,
+                        phase=phase, verdict=args.verdict, terminal_reason=terminal_reason, commits=args.commits,
+                        extra=extra or None, force_phase=True, pinned_head_full=pinned_head_full,
                         expected_live_head_full="" if force else pinned_head_full,
                     )
                 except RuntimeError as exc:
-                    err_payload = {
-                        "ok": False,
-                        "reason": "signoff_head_moved_during_commit",
-                        "blockers": [str(exc)],
-                        "details": gate_details,
-                    }
-                    if args.json:
-                        print(json.dumps(err_payload, ensure_ascii=False, indent=2))
-                    else:
-                        print(f"[signoff 拦截] {exc}", file=sys.stderr)
-                    return 2
+                    return _emit_signoff_block("signoff_head_moved_during_commit", [str(exc)], details=gate_details, stderr_msg=f"[signoff 拦截] {exc}")
         if args.json:
-            print(json.dumps({"ok": True, "event": entry}, ensure_ascii=False, indent=2))
+            _emit_json({"ok": True, "event": entry})
         else:
             print(f"[{entry['role']}] {entry['event']} -> {entry['dialogue_md']}")
         return 0
@@ -8186,30 +7141,23 @@ def cmd_record(args: argparse.Namespace) -> int:
             already_handled: set[str] = set()
             for _pass in range(2):
                 with _manifest_lock(run_dir):
-                    cur_m = load_manifest(run_dir)
                     all_write_jobs = [
-                        dict(j)
-                        for j in (cur_m.get("jobs") or [])
-                        if isinstance(j, dict)
-                        and j.get("mode", "write") == "write"
+                        dict(j) for j in (load_manifest(run_dir).get("jobs") or [])
+                        if isinstance(j, dict) and j.get("mode", "write") == "write"
                         and str(j.get("job_id") or "") not in already_handled
                         and str(j.get("status") or "") not in ("FAILOVER_SWITCHED", "CANCELLED")
                     ]
                 active_writers = [
-                    j
-                    for j in all_write_jobs
-                    if str(j.get("status") or "") not in TERMINAL_JOB_STATUSES
-                    or _probe_job_liveness(j, repo=repo)[0] != "STOPPED"
+                    j for j in all_write_jobs
+                    if str(j.get("status") or "") not in TERMINAL_JOB_STATUSES or _probe_job_liveness(j, repo=repo)[0] != "STOPPED"
                 ]
                 if not active_writers:
                     break
-                # Stop jobs with an explicit verified Claude bg_id BEFORE legacy SID-only jobs on the same session!
                 active_writers.sort(key=lambda wj: (0 if _verified_claude_bg_id(wj) else 1))
                 saw_starting = False
                 for wj in active_writers:
                     jid = str(wj.get("job_id") or "")
-                    if str(wj.get("status") or "").upper() == "STARTING":
-                        saw_starting = True
+                    saw_starting = saw_starting or str(wj.get("status") or "").upper() == "STARTING"
                     ok_s, detail_s = _request_cancel_and_stop_job(repo, run_dir, jid, wait_launcher_sec=2.0)
                     already_handled.add(jid)
                     if ok_s:
@@ -8222,50 +7170,34 @@ def cmd_record(args: argparse.Namespace) -> int:
             with _manifest_lock(run_dir):
                 render_dialogue(repo, run_dir)
                 if failed_stops:
-                    extra["stopped_jobs"] = stopped_jobs
-                    extra["failed_stops"] = failed_stops
+                    extra.update({"stopped_jobs": stopped_jobs, "failed_stops": failed_stops})
                     entry = append_event(
-                        repo,
-                        run_dir,
-                        role=args.role,
-                        event="abort",
-                        summary=f"中止部分失败：{args.summary}",
+                        repo, run_dir, role=args.role, event="abort", summary=f"中止部分失败：{args.summary}",
                         body=body or json.dumps({"stopped_jobs": stopped_jobs, "failed_stops": failed_stops}, ensure_ascii=False, indent=2),
-                        phase="ABORT_FAILED",
-                        terminal_reason=f"abort_failed: {', '.join(x['job_id'] for x in failed_stops)}",
-                        extra=extra,
-                        force_phase=True,
+                        phase="ABORT_FAILED", terminal_reason=f"abort_failed: {', '.join(x['job_id'] for x in failed_stops)}",
+                        extra=extra, force_phase=True,
                     )
                     if args.json:
-                        print(json.dumps({"ok": False, "reason": "abort_stop_failed", "stopped_jobs": stopped_jobs, "failed_stops": failed_stops, "event": entry}, ensure_ascii=False, indent=2))
+                        _emit_json({"ok": False, "reason": "abort_stop_failed", "stopped_jobs": stopped_jobs, "failed_stops": failed_stops, "event": entry})
                     else:
                         print(f"[abort:FAILED] 无法确认停止任务: {failed_stops}", file=sys.stderr)
                     return 1
             extra["stopped_jobs"] = stopped_jobs
-        phase = phase or "ABORTED"
-        terminal_reason = args.summary
-        extra["exit_reason_code"] = "USER_ABORTED"
+        phase, terminal_reason, extra["exit_reason_code"] = phase or "ABORTED", args.summary, "USER_ABORTED"
         with _manifest_lock(run_dir):
             m_ab = load_manifest(run_dir)
             ep_mod.ensure_exit_policy(m_ab)["exit_reason_code"] = "USER_ABORTED"
             save_manifest(run_dir, m_ab)
     elif args.event == "escalate":
-        phase = phase or "ESCALATED"
-        terminal_reason = args.summary
+        phase, terminal_reason = phase or "ESCALATED", args.summary
         erc = str(getattr(args, "exit_reason_code", "") or "").strip() or "MANUAL_ESCALATION"
         extra["exit_reason_code"] = erc
         with _manifest_lock(run_dir):
             m_esc = load_manifest(run_dir)
             ep_esc = ep_mod.ensure_exit_policy(m_esc)
             ep_esc["exit_reason_code"] = erc
-            esc_ctx = ep_mod.build_escalation_context(
-                m_esc,
-                exit_reason_code=erc,
-                summary=args.summary,
-                last_error=body or args.summary,
-            )
-            ep_esc["escalation_context"] = esc_ctx
-            extra["escalation_context"] = esc_ctx
+            esc_ctx = ep_mod.build_escalation_context(m_esc, exit_reason_code=erc, summary=args.summary, last_error=body or args.summary)
+            ep_esc["escalation_context"] = extra["escalation_context"] = esc_ctx
             save_manifest(run_dir, m_esc)
 
     exit_decision_info: dict[str, Any] | None = None
@@ -8274,42 +7206,26 @@ def cmd_record(args: argparse.Namespace) -> int:
             m_va = load_manifest(run_dir)
             if args.verdict == "PASS":
                 sup = ep_mod.apply_superseding_event(m_va, "verifier_pass")
-                extra["superseded_categories"] = sup.get("cleared_categories", [])
-                extra["circuit_state"] = sup.get("circuit_state", "")
+                extra.update({"superseded_categories": sup.get("cleared_categories", []), "circuit_state": sup.get("circuit_state", "")})
             else:
-                fp_arg = str(getattr(args, "error_fingerprint", "") or "").strip()
-                cat_arg = str(getattr(args, "category", "") or "").strip() or "verifier_needs_fix"
-                rx = ep_mod.record_reaction(
-                    m_va,
-                    category=cat_arg,
-                    summary=args.summary,
-                    error_text=body or args.summary,
-                    scope="verifier_audit",
-                    fingerprint=fp_arg,
+                extra["reaction"] = ep_mod.record_reaction(
+                    m_va, category=str(getattr(args, "category", "") or "").strip() or "verifier_needs_fix",
+                    summary=args.summary, error_text=body or args.summary, scope="verifier_audit",
+                    fingerprint=str(getattr(args, "error_fingerprint", "") or "").strip(),
                 )
-                extra["reaction"] = rx
                 exit_decision_info = ep_mod.evaluate_exit_policy(run_dir, m_va, cur_head_full=git_head_full(repo))
             save_manifest(run_dir, m_va)
 
     entry = append_event(
-        repo,
-        run_dir,
-        role=args.role,
-        event=args.event,
-        summary=args.summary,
-        body=body,
-        phase=phase,
-        verdict=args.verdict,
-        terminal_reason=terminal_reason,
-        commits=args.commits,
-        extra=extra or None,
-        force_phase=(args.event == "abort"),
+        repo, run_dir, role=args.role, event=args.event, summary=args.summary, body=body,
+        phase=phase, verdict=args.verdict, terminal_reason=terminal_reason, commits=args.commits,
+        extra=extra or None, force_phase=(args.event == "abort"),
     )
     if args.json:
         out_rec: dict[str, Any] = {"ok": True, "event": entry}
         if exit_decision_info is not None:
             out_rec["exit_decision"] = exit_decision_info
-        print(json.dumps(out_rec, ensure_ascii=False, indent=2))
+        _emit_json(out_rec)
     else:
         print(f"[{entry['role']}] {entry['event']} -> {entry['dialogue_md']}")
     return 0
@@ -8349,150 +7265,359 @@ def _is_signal_terminated_rc(rc: int | None) -> bool:
     return isinstance(rc, int) and (rc < 0 or (128 < rc <= 192))
 
 
+def _wait_proc_quiet(proc: subprocess.Popen[Any] | None, timeout: float = 2.0) -> None:
+    if proc is not None:
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _cleanup_job_runtime(
+    runtime_dir: str,
+    job_id: str,
+    *,
+    raw_reply_file: Path | None = None,
+    remove_dir: bool = True,
+) -> None:
+    if raw_reply_file is not None:
+        pf.cleanup_private_reply_path(raw_reply_file)
+    if runtime_dir:
+        pf.release_runtime_lease(runtime_dir, job_id=job_id)
+        if remove_dir:
+            try:
+                pf.cleanup_runtime_dir(runtime_dir)
+            except (OSError, ValueError):
+                pass
+
+
+def _build_worker_env(
+    next_env: dict[str, str],
+    runtime_info: dict[str, Any] | None,
+    spawn_token: str,
+) -> tuple[list[str], list[str], dict[str, str], dict[str, str]]:
+    rt = runtime_info or {}
+    env_unset = [str(k) for k in (rt.get("env_unset") or ())]
+    env_unset_prefixes = [str(p) for p in (rt.get("env_unset_prefixes") or ())]
+    env_overrides: dict[str, str] = {str(k): str(v) for k, v in (rt.get("env_overrides") or {}).items()}
+    env_overrides["HARNESS_LOOP_DEPTH"] = next_env["HARNESS_LOOP_DEPTH"]
+    env_overrides["AGY_LOOP_DEPTH"] = next_env["AGY_LOOP_DEPTH"]
+    env_overrides["HARNESS_LOOP_JOB_TOKEN"] = spawn_token
+    proc_env = _apply_provider_env(
+        next_env, env_unset=env_unset, env_unset_prefixes=env_unset_prefixes, env_overrides=env_overrides
+    )
+    return env_unset, env_unset_prefixes, env_overrides, proc_env
+
+
+def _build_run_job_spec(
+    *,
+    job_id: str,
+    wave: str,
+    label: str,
+    harness: str,
+    model: str,
+    provider_name: str,
+    reasoning_effort: str,
+    mode: str,
+    workdir: Path,
+    branch: str,
+    argv: list[str],
+    env_unset: list[str],
+    env_unset_prefixes: list[str],
+    env_overrides: dict[str, str],
+    spawn_token: str,
+    runtime_dir: str,
+    repo: Path,
+    run_dir: Path,
+    force: bool,
+    quiet_console: bool,
+    prompt_file: Path,
+    stdout_log: Path,
+    raw_reply_file: Path | None,
+    last_msg_file: Path,
+    pid_file: Path,
+    exit_file: Path,
+    resume_hint: str = "",
+) -> dict[str, Any]:
+    return {
+        "job_id": job_id, "wave": wave or "-", "label": label, "harness": harness, "model": model,
+        "provider_name": provider_name, "reasoning_effort": reasoning_effort, "mode": mode,
+        "workdir": str(workdir), "branch": branch, "argv": argv,
+        "env_unset": env_unset, "env_unset_prefixes": env_unset_prefixes, "env_overrides": env_overrides,
+        "spawn_token": spawn_token, "runtime_dir": runtime_dir, "repo": str(repo), "run_dir": str(run_dir),
+        "force": force, "require_active_slot": True, "quiet_console": quiet_console,
+        "prompt_file": str(prompt_file), "stdout_jsonl": str(stdout_log),
+        "raw_reply_file": str(raw_reply_file) if raw_reply_file else "",
+        "last_msg_file": str(last_msg_file), "pid_file": str(pid_file), "exit_file": str(exit_file),
+        "resume_hint": resume_hint,
+    }
+
+
+def _launch_wrapper_process(
+    spec_file: Path,
+    *,
+    use_tmux: bool,
+    tmux_sess: str,
+    repo: Path,
+    win_name: str,
+    workdir: Path,
+    pid_file: Path,
+    exit_file: Path,
+    run_id: str,
+    proc_env: dict[str, str],
+    poll_sec: float = 2.0,
+    cancel_check: Callable[[], bool] | None = None,
+    read_lstarts: bool = False,
+    on_popen: Callable[[subprocess.Popen[bytes]], None] | None = None,
+) -> tuple[dict[str, Any], subprocess.Popen[bytes] | None, int, int, int, str, str]:
+    """Launch `_run-job` either inside tmux or as a detached wrapper process and collect PID/PGID handles."""
+    wrapper_lstart = child_lstart = ""
+    if use_tmux:
+        tmux_info = _launch_in_tmux(
+            tmux_sess, repo, spec_path=spec_file, win_name=win_name, workdir=workdir,
+            pid_file=pid_file, wait_for_child_pid=True, run_id=run_id, cancel_check=cancel_check,
+        )
+        t_pid = tmux_info["child_pid"] or tmux_info["tmux_pane_pid"]
+        t_pgid = int(tmux_info.get("child_pgid") or 0)
+        w_pid = int(tmux_info.get("tmux_pane_pid") or 0)
+        if read_lstarts:
+            pdata = _common.read_json_dict(pid_file)
+            wrapper_lstart = str(pdata.get("wrapper_lstart") or "").strip()
+            child_lstart = str(pdata.get("child_lstart") or "").strip()
+            if not wrapper_lstart and w_pid > 0:
+                _, wrapper_lstart = _read_pid_lstart(w_pid)
+        return tmux_info, None, t_pid, t_pgid, w_pid, wrapper_lstart, child_lstart
+
+    wrapper_proc = subprocess.Popen(
+        [sys.executable, "-B", str(Path(__file__).resolve()), "_run-job", "--spec", str(spec_file)],
+        cwd=str(workdir), env=proc_env,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    if on_popen is not None:
+        on_popen(wrapper_proc)
+    w_pid = t_pid = wrapper_proc.pid
+    t_pgid = 0 if read_lstarts else w_pid
+    if read_lstarts:
+        _, wrapper_lstart = _read_pid_lstart(w_pid)
+    deadline = time.monotonic() + poll_sec
+    while time.monotonic() < deadline:
+        if cancel_check is not None and cancel_check():
+            break
+        pdata = _common.read_json_dict(pid_file)
+        if pdata:
+            try:
+                cpid = int(pdata.get("child_pid") or 0)
+                cpgid = int(pdata.get("child_pgid") or 0)
+            except ValueError:
+                cpid = cpgid = 0
+            if read_lstarts:
+                if pdata.get("wrapper_lstart"):
+                    wrapper_lstart = str(pdata["wrapper_lstart"]).strip()
+                if pdata.get("child_lstart"):
+                    child_lstart = str(pdata["child_lstart"]).strip()
+            elif cpgid > 1:
+                t_pgid = cpgid
+            if cpid > 0:
+                t_pid = cpid
+                if read_lstarts:
+                    t_pgid = cpgid or cpid
+                break
+        if exit_file.exists() or wrapper_proc.poll() is not None:
+            break
+        time.sleep(0.05)
+    return {}, wrapper_proc, t_pid, t_pgid, w_pid, wrapper_lstart, child_lstart
+
+
+def _read_strict_stdio(stdout_log: Path, returncode: int) -> tuple[str, str, int]:
+    ok_so, stdout_text, err_so = _safe_read_job_artifact_strict(stdout_log)
+    ok_se, stderr_text, err_se = _safe_read_job_artifact_strict(stdout_log.with_suffix(".stderr.log"))
+    for ok_s, err_s in ((ok_so, err_so), (ok_se, err_se)):
+        if not ok_s:
+            stderr_text = f"{stderr_text}\n{err_s}".strip() if stderr_text else err_s
+            if returncode == 0:
+                returncode = 1
+    return stdout_text, stderr_text, returncode
+
+
+def _validate_and_redact_public_reply(
+    reply_file: Path,
+    *,
+    pub_ok: bool,
+    pub_err: str,
+    stderr_text: str,
+    returncode: int,
+) -> tuple[Path | None, str, int]:
+    if not pub_ok:
+        err_m = str(pub_err or "reply publish rejected")
+        return None, (f"{stderr_text}\n{err_m}".strip() if stderr_text else err_m), (returncode or 1)
+    if not reply_file.exists():
+        return reply_file, stderr_text, returncode
+    ok_rf, reason_rf = _validate_public_reply_path(reply_file)
+    if not ok_rf:
+        err_m = f"refusing untrusted/symlinked public reply path ({reason_rf}): {reply_file}"
+        return None, (f"{stderr_text}\n{err_m}".strip() if stderr_text else err_m), (returncode or 1)
+    try:
+        raw_rf = _read_public_reply_text(reply_file)
+        safe_rf = pf.redact_secret_like_strings(raw_rf)
+        if safe_rf != raw_rf:
+            _atomic_write_text(reply_file, safe_rf)
+    except (OSError, RuntimeError):
+        return None, stderr_text, returncode
+    return reply_file, stderr_text, returncode
+
+
+def _stop_uncommitted_cc_job(
+    repo: Path,
+    run_dir: Path,
+    job_meta: dict[str, Any],
+    *,
+    job_id: str,
+    spawn_token: str,
+    sid: str,
+    key_name: str,
+) -> int:
+    stop_ok, _, stop_err = _stop_job_worker_checked(job_meta, "claude", repo, sid)
+    _cancel_reserved_dispatch_slot(
+        repo, run_dir, job_id=job_id, spawn_token=spawn_token,
+        final_status="STOPPED" if stop_ok else "STOP_FAILED", job_updates=job_meta,
+    )
+    if stop_ok:
+        _release_workdir_writer_claim(repo, repo, job_id=job_id, spawn_token=spawn_token)
+    _emit_json({
+        "ok": False, key_name: False,
+        "reason": "run_aborted_during_spawn" if stop_ok else "run_aborted_during_spawn_stop_unconfirmed",
+        "stopped_ok": stop_ok, "stop_error": stop_err, "job_id": job_id,
+    })
+    return 2
+
+
+def _teardown_cc_bg_exception(
+    repo: Path,
+    run_dir: Path,
+    *,
+    job_id: str,
+    spawn_token: str,
+    launched_meta: dict[str, Any] | None,
+    pre_exec_failed: bool,
+    rollback_round: bool = False,
+    uncertain_updates: dict[str, Any] | None = None,
+    sid: str = "",
+    session_name: str = "",
+    pre_existing_ids: set[str] = set(),
+    pre_claude_snapshot_ok: bool = False,
+) -> None:
+    with _SyncSignalGuard():
+        if launched_meta is not None:
+            _cancel_reserved_dispatch_slot(
+                repo, run_dir, job_id=job_id, spawn_token=spawn_token,
+                final_status="STOP_FAILED", job_updates=launched_meta,
+            )
+            stop_ok, _, _ = _stop_job_worker_checked(
+                launched_meta, "claude", repo, str(launched_meta.get("session_id") or sid)
+            )
+        elif pre_exec_failed:
+            stop_ok = True
+        else:
+            _cancel_reserved_dispatch_slot(
+                repo, run_dir, job_id=job_id, spawn_token=spawn_token,
+                final_status="STOP_FAILED", job_updates=uncertain_updates,
+            )
+            stop_ok, _ = _mark_slot_cancel_and_verify_uncertain_launch(
+                repo, run_dir, repo, job_id=job_id, spawn_token=spawn_token,
+                harness="claude", backend="claude_bg", sid=sid, session_name=session_name,
+                pre_existing_claude_ids=pre_existing_ids, pre_claude_snapshot_ok=pre_claude_snapshot_ok,
+            )
+        if stop_ok:
+            _cancel_reserved_dispatch_slot(
+                repo, run_dir, job_id=job_id, spawn_token=spawn_token,
+                rollback_round=rollback_round and launched_meta is None,
+                final_status="STOPPED" if launched_meta else "CANCELLED",
+                job_updates=launched_meta,
+            )
+            _release_workdir_writer_claim(repo, repo, job_id=job_id, spawn_token=spawn_token)
+
+
 def cmd_dispatch_cc(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     run_dir = resolve_run_dir(repo, args.run_id)
     manifest = load_manifest(run_dir)
     ok_guard, guard_rc = _enforce_dispatch_loop_guards(
-        repo,
-        run_dir,
-        manifest,
-        from_role="agy",
-        is_rework=False,
-        force=bool(args.force),
-        dry_run=bool(args.dry_run),
+        repo, run_dir, manifest, from_role="agy", is_rework=False, force=bool(args.force), dry_run=bool(args.dry_run)
     )
     if not ok_guard:
         return int(guard_rc or 2)
 
     prompt_text = read_prompt_or_body(args.prompt, args.prompt_file)
     if not prompt_text.strip():
-        print(json.dumps({"ok": False, "error": "empty prompt"}, ensure_ascii=False), file=sys.stderr)
+        _emit_json({"ok": False, "error": "empty prompt"}, stderr=True, indent=None)
         return 1
 
-    use_ultracode = (
-        args.ultracode
-        if args.ultracode is not None
-        else manifest.get("complexity", "complex") == "complex"
-    )
+    use_ultracode = args.ultracode if args.ultracode is not None else manifest.get("complexity", "complex") == "complex"
     prompt_text = apply_ultracode_prefix(prompt_text, use_ultracode)
     job_id = f"claude-dispatch-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
     session_name = args.name or f"AGY-Loop: {manifest.get('slug')} [{job_id[-4:]}]"
     prompt_file = run_dir / "LAUNCH-PROMPT.md"
 
     if args.dry_run:
-        out = {
-            "ok": True,
-            "dispatched": False,
-            "dry_run": True,
-            "ultracode": use_ultracode,
-            "prompt_file": str(prompt_file),
-            "session_name": session_name,
-        }
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        _emit_json({"ok": True, "dispatched": False, "dry_run": True, "ultracode": use_ultracode, "prompt_file": str(prompt_file), "session_name": session_name})
         return 0
 
     binary = claude_bin()
     if not binary:
-        print(json.dumps({"ok": False, "error": "claude CLI not found"}, ensure_ascii=False), file=sys.stderr)
+        _emit_json({"ok": False, "error": "claude CLI not found"}, stderr=True, indent=None)
         return 1
 
     agents_checked = query_claude_agents_checked(repo)
-    pre_claude_snapshot_ok = bool(agents_checked[0])
     pre_existing_ids = {str(a.get("id") or "") for a in agents_checked[1] if a.get("id")}
     ok_claim, claim_conflicts, spawn_token = _acquire_workdir_writer_claim(
-        repo,
-        repo,
-        run_id=str(manifest.get("run_id") or run_dir.name),
-        job_id=job_id,
-        harness="claude",
-        backend="claude_bg",
-        session_name=session_name,
-        claude_agents_checked=agents_checked,
-        force=bool(args.force),
+        repo, repo, run_id=str(manifest.get("run_id") or run_dir.name), job_id=job_id,
+        harness="claude", backend="claude_bg", session_name=session_name,
+        claude_agents_checked=agents_checked, force=bool(args.force),
     )
     if not ok_claim:
-        payload = {"ok": False, "dispatched": False, "reason": "busy_session_exists", "busy_sessions": claim_conflicts}
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        _emit_json({"ok": False, "dispatched": False, "reason": "busy_session_exists", "busy_sessions": claim_conflicts})
         return 2
 
     ok_res, res_rc, _, res_err = _reserve_dispatch_slot(
-        repo,
-        run_dir,
-        job_id=job_id,
-        harness="claude",
-        workdir=repo,
-        branch=resolve_worktree_branch(repo),
-        spawn_token=spawn_token,
-        from_role="agy",
-        is_rework=False,
-        force=bool(args.force),
-        label="dispatch-cc",
-        session_name=session_name,
-        backend="claude_bg",
+        repo, run_dir, job_id=job_id, harness="claude", workdir=repo, branch=resolve_worktree_branch(repo),
+        spawn_token=spawn_token, from_role="agy", is_rework=False, force=bool(args.force),
+        label="dispatch-cc", session_name=session_name, backend="claude_bg",
     )
     if not ok_res:
         _release_workdir_writer_claim(repo, repo, job_id=job_id, spawn_token=spawn_token)
-        print(json.dumps(res_err, ensure_ascii=False, indent=2))
+        _emit_json(res_err)
         return int(res_rc or 2)
 
     launched_meta: dict[str, Any] | None = None
+    pre_exec_failed = False
     try:
         if _is_dispatch_slot_cancelled(run_dir, job_id=job_id, spawn_token=spawn_token, force=bool(args.force)):
             _cancel_reserved_dispatch_slot(repo, run_dir, job_id=job_id, spawn_token=spawn_token, final_status="CANCELLED")
             _release_workdir_writer_claim(repo, repo, job_id=job_id, spawn_token=spawn_token)
-            print(json.dumps({"ok": False, "dispatched": False, "reason": "run_aborted_during_spawn", "job_id": job_id}, ensure_ascii=False, indent=2))
+            _emit_json({"ok": False, "dispatched": False, "reason": "run_aborted_during_spawn", "job_id": job_id})
             return 2
         dispatch_ts = round(time.time(), 3)
-        argv = [binary, "--bg", "-n", session_name]
-        if prompt_text.startswith("-"):
-            argv.append("--")
-        argv.append(prompt_text)
-        pre_exec_failed = False
+        argv = [binary, "--bg", "-n", session_name] + (["--"] if prompt_text.startswith("-") else []) + [prompt_text]
         try:
-            proc = subprocess.run(
-                argv,
-                cwd=str(repo),
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
+            proc = subprocess.run(argv, cwd=str(repo), capture_output=True, text=True, timeout=30, check=False)
         except OSError:
             pre_exec_failed = True
             raise
-        stdout = proc.stdout.strip()
-        stderr = proc.stderr.strip()
+        stdout, stderr = proc.stdout.strip(), proc.stderr.strip()
         if _is_signal_terminated_rc(proc.returncode):
-            raise RuntimeError(
-                f"claude --bg terminated by signal (rc={proc.returncode}); launch outcome uncertain"
-            )
+            raise RuntimeError(f"claude --bg terminated by signal (rc={proc.returncode}); launch outcome uncertain")
         if proc.returncode != 0:
             _cancel_reserved_dispatch_slot(repo, run_dir, job_id=job_id, spawn_token=spawn_token)
             _release_workdir_writer_claim(repo, repo, job_id=job_id, spawn_token=spawn_token)
-            out = {
-                "ok": False,
-                "dispatched": False,
-                "returncode": proc.returncode,
-                "stdout": pf.redact_secret_like_strings(stdout),
-                "stderr": pf.redact_secret_like_strings(stderr),
-            }
-            print(json.dumps(out, ensure_ascii=False, indent=2))
+            _emit_json({"ok": False, "dispatched": False, "returncode": proc.returncode, "stdout": pf.redact_secret_like_strings(stdout), "stderr": pf.redact_secret_like_strings(stderr)})
             return 1
 
         bg_id, parsed_sid_d = _parse_claude_bg_launch_stdout(stdout)
         launched_meta = {
-            "job_id": job_id,
-            "harness": "claude",
-            "backend": "claude_bg",
-            "mode": "write",
-            "workdir": str(repo),
-            "bg_id": bg_id,
-            "attach_bg_id": bg_id,
-            "session_id": parsed_sid_d,
-            "name": session_name,
-            "spawn_token": spawn_token,
-            "launch_identity_unverified": not bool(bg_id),
+            "job_id": job_id, "harness": "claude", "backend": "claude_bg", "mode": "write",
+            "workdir": str(repo), "bg_id": bg_id, "attach_bg_id": bg_id, "session_id": parsed_sid_d,
+            "name": session_name, "spawn_token": spawn_token, "launch_identity_unverified": not bool(bg_id),
         }
         _atomic_write_text(prompt_file, prompt_text)
         time.sleep(1.5)
@@ -8500,151 +7625,55 @@ def cmd_dispatch_cc(args: argparse.Namespace) -> int:
         matched = next((a for a in agents if bg_id and a.get("id") == bg_id), None)
         sid = (matched.get("sessionId") if matched else "") or parsed_sid_d
         matched_bg = (matched.get("id") if matched else "") or bg_id
-        # Invariant (#6): NEVER report launch success with no usable bg_id/session_id handle (and NEVER guess
-        # ownership from a non-unique user-supplied `--name`)!
         if not matched_bg and not sid:
             launched_meta = None
-            raise RuntimeError(
-                "claude --bg exited 0 without parseable bg_id; refusing to claim unverified agent or report handle-less success"
-            )
+            raise RuntimeError("claude --bg exited 0 without parseable bg_id; refusing to claim unverified agent or report handle-less success")
         matched_name = (matched.get("name") if matched else "") or session_name
         matched_kind = (matched.get("kind") if matched else "") or "background"
-        launched_meta["bg_id"] = matched_bg
-        launched_meta["attach_bg_id"] = matched_bg
-        launched_meta["session_id"] = sid
-        launched_meta["launch_identity_unverified"] = not bool(matched_bg)
+        launched_meta.update({"bg_id": matched_bg, "attach_bg_id": matched_bg, "session_id": sid, "launch_identity_unverified": not bool(matched_bg)})
         jsonl = find_cc_jsonl(repo, sid or matched_bg) if (sid or matched_bg) else None
-
         _update_workdir_writer_claim(
-            repo,
-            repo,
-            job_id=job_id,
-            spawn_token=spawn_token,
-            state="RUNNING" if matched_bg else "STARTING",
-            bg_id=matched_bg,
-            session_id=sid if matched_bg else "",
-            launch_identity_unverified=not bool(matched_bg),
+            repo, repo, job_id=job_id, spawn_token=spawn_token,
+            state="RUNNING" if matched_bg else "STARTING", bg_id=matched_bg,
+            session_id=sid if matched_bg else "", launch_identity_unverified=not bool(matched_bg),
         )
         job_meta = {
-            "job_id": job_id,
-            "wave": "",
-            "label": "dispatch-cc",
-            "harness": "claude",
-            "backend": "claude_bg",
-            "role_name": "executor",
-            "mode": "write",
-            "workdir": str(repo),
-            "branch": resolve_worktree_branch(repo),
-            "sandbox": "workspace-write",
-            "pid": 0,
-            "bg_id": matched_bg,
-            "attach_bg_id": matched_bg,
-            "session_id": sid,
-            "name": matched_name,
-            "kind": matched_kind,
-            "spawn_token": spawn_token,
-            "dispatch_ts": dispatch_ts,
-            "launch_identity_unverified": not bool(matched_bg),
-            "stdout_jsonl": str(jsonl) if jsonl else "",
-            "prompt_file": str(prompt_file),
-            "status": "RUNNING",
-            "started_at": now_iso(),
+            **launched_meta, "wave": "", "label": "dispatch-cc", "role_name": "executor",
+            "branch": resolve_worktree_branch(repo), "sandbox": "workspace-write", "pid": 0,
+            "name": matched_name, "kind": matched_kind, "dispatch_ts": dispatch_ts,
+            "stdout_jsonl": str(jsonl) if jsonl else "", "prompt_file": str(prompt_file),
+            "status": "RUNNING", "started_at": now_iso(),
         }
         launched_meta = job_meta
         committed, updated_manifest = _commit_started_job(
-            repo,
-            run_dir,
-            job_meta,
-            harness="claude",
-            spawn_token=spawn_token,
-            session_id=sid,
-            bg_id=matched_bg,
-            name=matched_name,
-            kind=matched_kind,
-            log_path=str(jsonl) if jsonl else "",
-            dispatch_ts=dispatch_ts,
-            force=bool(args.force),
+            repo, run_dir, job_meta, harness="claude", spawn_token=spawn_token, session_id=sid,
+            bg_id=matched_bg, name=matched_name, kind=matched_kind, log_path=str(jsonl) if jsonl else "",
+            dispatch_ts=dispatch_ts, force=bool(args.force),
         )
         if not committed:
-            stop_ok, _, stop_err = _stop_job_worker_checked(job_meta, "claude", repo, sid)
-            if stop_ok:
-                _cancel_reserved_dispatch_slot(repo, run_dir, job_id=job_id, spawn_token=spawn_token, final_status="STOPPED", job_updates=job_meta)
-                _release_workdir_writer_claim(repo, repo, job_id=job_id, spawn_token=spawn_token)
-            else:
-                _cancel_reserved_dispatch_slot(repo, run_dir, job_id=job_id, spawn_token=spawn_token, final_status="STOP_FAILED", job_updates=job_meta)
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "dispatched": False,
-                        "reason": "run_aborted_during_spawn" if stop_ok else "run_aborted_during_spawn_stop_unconfirmed",
-                        "stopped_ok": stop_ok,
-                        "stop_error": stop_err,
-                        "job_id": job_id,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
-            return 2
+            return _stop_uncommitted_cc_job(repo, run_dir, job_meta, job_id=job_id, spawn_token=spawn_token, sid=sid, key_name="dispatched")
 
-        dispatch_verdict = "PENDING" if updated_manifest.get("verdict") == "PASS" else None
         append_event(
-            repo,
-            run_dir,
-            role="agy",
-            event="handoff_to_cc",
+            repo, run_dir, role="agy", event="handoff_to_cc",
             summary=f"向 Claude Code 派发执行任务（会话名：{session_name}，ultracode={use_ultracode}）",
-            body=prompt_text,
-            phase="CC_EXECUTING",
-            verdict=dispatch_verdict,
-            extra={"job_id": job_id, "workdir": str(repo)},
-            force_phase=bool(args.force),
+            body=prompt_text, phase="CC_EXECUTING",
+            verdict="PENDING" if updated_manifest.get("verdict") == "PASS" else None,
+            extra={"job_id": job_id, "workdir": str(repo)}, force_phase=bool(args.force),
         )
-        out = {
-            "ok": True,
-            "dispatched": True,
-            "job_id": job_id,
-            "ultracode": use_ultracode,
-            "bg_id": updated_manifest.get("cc_bg_id") or bg_id,
-            "session_id": updated_manifest.get("cc_session_id"),
-            "session_name": session_name,
-            "commands": format_cc_commands(updated_manifest),
-            "prompt_file": str(prompt_file),
-            "dialogue_md": str(run_dir / DIALOGUE_FILE),
+        _emit_json({
+            "ok": True, "dispatched": True, "job_id": job_id, "ultracode": use_ultracode,
+            "bg_id": updated_manifest.get("cc_bg_id") or bg_id, "session_id": updated_manifest.get("cc_session_id"),
+            "session_name": session_name, "commands": format_cc_commands(updated_manifest),
+            "prompt_file": str(prompt_file), "dialogue_md": str(run_dir / DIALOGUE_FILE),
             "raw_stdout": pf.redact_secret_like_strings(stdout),
-        }
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        })
         return 0
     except BaseException:
-        with _SyncSignalGuard():
-            if launched_meta is not None:
-                _cancel_reserved_dispatch_slot(
-                    repo, run_dir, job_id=job_id, spawn_token=spawn_token,
-                    final_status="STOP_FAILED", job_updates=launched_meta,
-                )
-                stop_ok_ex, _, _ = _stop_job_worker_checked(launched_meta, "claude", repo, str(launched_meta.get("session_id") or ""))
-            elif locals().get("pre_exec_failed"):
-                # Known pre-exec OS error (e.g. E2BIG / ENOENT): claude binary never started!
-                stop_ok_ex = True
-            else:
-                _cancel_reserved_dispatch_slot(
-                    repo, run_dir, job_id=job_id, spawn_token=spawn_token,
-                    final_status="STOP_FAILED",
-                )
-                stop_ok_ex, _ = _mark_slot_cancel_and_verify_uncertain_launch(
-                    repo, run_dir, repo, job_id=job_id, spawn_token=spawn_token,
-                    harness="claude", backend="claude_bg", session_name=session_name,
-                    pre_existing_claude_ids=pre_existing_ids,
-                    pre_claude_snapshot_ok=pre_claude_snapshot_ok,
-                )
-            if stop_ok_ex:
-                _cancel_reserved_dispatch_slot(
-                    repo, run_dir, job_id=job_id, spawn_token=spawn_token,
-                    final_status="STOPPED" if launched_meta else "CANCELLED",
-                    job_updates=launched_meta,
-                )
-                _release_workdir_writer_claim(repo, repo, job_id=job_id, spawn_token=spawn_token)
+        _teardown_cc_bg_exception(
+            repo, run_dir, job_id=job_id, spawn_token=spawn_token, launched_meta=launched_meta,
+            pre_exec_failed=pre_exec_failed, session_name=session_name,
+            pre_existing_ids=pre_existing_ids, pre_claude_snapshot_ok=bool(agents_checked[0]),
+        )
         raise
 
 
@@ -8653,582 +7682,243 @@ def cmd_send_cc(args: argparse.Namespace) -> int:
     run_dir = resolve_run_dir(repo, args.run_id)
     manifest = load_manifest(run_dir)
     is_rework = args.event == "rework_to_cc"
+    force_flag = bool(getattr(args, "force", False))
     ok_guard, guard_rc = _enforce_dispatch_loop_guards(
-        repo,
-        run_dir,
-        manifest,
-        from_role="agy",
-        is_rework=is_rework,
-        force=bool(getattr(args, "force", False)),
-        dry_run=bool(args.dry_run),
+        repo, run_dir, manifest, from_role="agy", is_rework=is_rework, force=force_flag, dry_run=bool(args.dry_run)
     )
     if not ok_guard:
         return int(guard_rc or 2)
 
     prompt_text = read_prompt_or_body(args.prompt, args.prompt_file)
     if not prompt_text.strip():
-        print(json.dumps({"ok": False, "error": "empty prompt"}, ensure_ascii=False), file=sys.stderr)
+        _emit_json({"ok": False, "error": "empty prompt"}, stderr=True, indent=None)
         return 1
 
-    default_ultra = (
-        manifest.get("complexity", "complex") == "complex"
-        if args.event == "handoff_to_cc"
-        else False
-    )
+    default_ultra = manifest.get("complexity", "complex") == "complex" if args.event == "handoff_to_cc" else False
     use_ultracode = args.ultracode if args.ultracode is not None else default_ultra
     prompt_text = apply_ultracode_prefix(prompt_text, use_ultracode)
-
     round_num = int(manifest.get("round", 0)) + (1 if is_rework else 0)
     prompt_file = run_dir / f"ROUND-{round_num}-PROMPT.md"
     sid = args.session_id or manifest.get("cc_session_id") or ""
     if sid and _is_consult_session_id(run_dir, manifest, sid):
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "sent": False,
-                    "reason": "consult_session_write_forbidden",
-                    "session_id": sid,
-                    "hint": "该会话来自只读咨询（consult / cross_feedback），禁止向其发送写入或返工指令；请改用写入会话 ID 或重新 delegate。",
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        _emit_json({
+            "ok": False, "sent": False, "reason": "consult_session_write_forbidden", "session_id": sid,
+            "hint": "该会话来自只读咨询（consult / cross_feedback），禁止向其发送写入或返工指令；请改用写入会话 ID 或重新 delegate。",
+        })
         return 2
     send_verdict = "NEEDS_FIX" if is_rework else ("PENDING" if manifest.get("verdict") == "PASS" else None)
 
     if args.dry_run:
-        out = {
-            "ok": True,
-            "sent": False,
-            "dry_run": True,
-            "ultracode": use_ultracode,
-            "session_id": sid,
-            "round": round_num,
-            "prompt_file": str(prompt_file),
-        }
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        _emit_json({"ok": True, "sent": False, "dry_run": True, "ultracode": use_ultracode, "session_id": sid, "round": round_num, "prompt_file": str(prompt_file)})
         return 0
 
     agents_checked = query_claude_agents_checked(repo)
     agents = agents_checked[1] if agents_checked[0] else []
     matched = next((a for a in agents if sid and a.get("sessionId") == sid), None)
-
     if matched and _is_claude_agent_active(matched):
-        out = {
-            "ok": True,
-            "sent": False,
-            "reason": "session_busy",
-            "ultracode": use_ultracode,
-            "session_id": sid,
-            "prompt_file": str(prompt_file),
-        }
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        _emit_json({"ok": True, "sent": False, "reason": "session_busy", "ultracode": use_ultracode, "session_id": sid, "prompt_file": str(prompt_file)})
         return 0
 
     if matched and matched.get("kind") == "interactive":
         if args.cmux_target and os.environ.get("CMUX_SURFACE_ID"):
             cmux_bin = "/Applications/cmux.app/Contents/Resources/bin/cmux"
             cmux_job_id = f"claude-cmux-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
-            ok_cl_cmux, cmux_conflicts, cmux_tok = _acquire_workdir_writer_claim(
-                repo,
-                repo,
-                run_id=str(manifest.get("run_id") or run_dir.name),
-                job_id=cmux_job_id,
-                harness="claude",
-                backend="cmux",
-                claude_agents_checked=agents_checked,
-                force=bool(getattr(args, "force", False)),
+            ok_cl, cmux_conflicts, cmux_tok = _acquire_workdir_writer_claim(
+                repo, repo, run_id=str(manifest.get("run_id") or run_dir.name), job_id=cmux_job_id,
+                harness="claude", backend="cmux", claude_agents_checked=agents_checked, force=force_flag,
             )
-            if not ok_cl_cmux:
-                print(json.dumps({"ok": False, "sent": False, "reason": "active_writer_conflict", "conflicts": cmux_conflicts}, ensure_ascii=False, indent=2))
+            if not ok_cl:
+                _emit_json({"ok": False, "sent": False, "reason": "active_writer_conflict", "conflicts": cmux_conflicts})
                 return 2
             ok_res_c, res_rc_c, round_num, res_err_c = _reserve_dispatch_slot(
-                repo,
-                run_dir,
-                job_id=cmux_job_id,
-                harness="claude",
-                workdir=repo,
-                branch=resolve_worktree_branch(repo),
-                spawn_token=cmux_tok,
-                from_role="agy",
-                is_rework=is_rework,
-                force=bool(getattr(args, "force", False)),
-                label=f"cmux-round-{round_num}",
-                backend="cmux",
+                repo, run_dir, job_id=cmux_job_id, harness="claude", workdir=repo, branch=resolve_worktree_branch(repo),
+                spawn_token=cmux_tok, from_role="agy", is_rework=is_rework, force=force_flag,
+                label=f"cmux-round-{round_num}", backend="cmux",
             )
             if not ok_res_c:
                 _release_workdir_writer_claim(repo, repo, job_id=cmux_job_id, spawn_token=cmux_tok)
-                print(json.dumps(res_err_c, ensure_ascii=False, indent=2))
+                _emit_json(res_err_c)
                 return int(res_rc_c or 2)
             prompt_file = run_dir / f"ROUND-{round_num}-PROMPT.md"
             cmux_launch_attempted = False
             cmux_meta_partial: dict[str, Any] = {
-                "job_id": cmux_job_id,
-                "harness": "claude",
-                "backend": "cmux",
-                "mode": "write",
-                "workdir": str(repo),
-                "session_id": sid,
-                "spawn_token": cmux_tok,
+                "job_id": cmux_job_id, "harness": "claude", "backend": "cmux", "mode": "write",
+                "workdir": str(repo), "session_id": sid, "spawn_token": cmux_tok,
             }
             try:
-                if _is_dispatch_slot_cancelled(run_dir, job_id=cmux_job_id, spawn_token=cmux_tok, force=bool(getattr(args, "force", False))):
+                if _is_dispatch_slot_cancelled(run_dir, job_id=cmux_job_id, spawn_token=cmux_tok, force=force_flag):
                     _cancel_reserved_dispatch_slot(repo, run_dir, job_id=cmux_job_id, spawn_token=cmux_tok, rollback_round=is_rework, final_status="CANCELLED")
                     _release_workdir_writer_claim(repo, repo, job_id=cmux_job_id, spawn_token=cmux_tok)
-                    print(json.dumps({"ok": False, "sent": False, "reason": "run_aborted_during_spawn", "job_id": cmux_job_id}, ensure_ascii=False, indent=2))
+                    _emit_json({"ok": False, "sent": False, "reason": "run_aborted_during_spawn", "job_id": cmux_job_id})
                     return 2
                 cmux_base_log_path, cmux_base_log_off = _extract_job_log_offset("claude", repo, sid, None)
                 dispatch_ts = round(time.time(), 3)
-                # Invariant (#1/#2): persist `session_id` + transcript baseline + `dispatch_ts` onto BOTH the
-                # writer claim and STARTING manifest slot BEFORE invoking `cmux`, so even a timeout + secondary
-                # Ctrl-C or SIGKILL NEVER leaves an unindexed STARTING slot missing `session_id`!
-                cmux_meta_partial["dispatch_ts"] = dispatch_ts
-                cmux_meta_partial["baseline_log_path"] = cmux_base_log_path
-                cmux_meta_partial["baseline_log_offset"] = cmux_base_log_off
+                anchors = {"session_id": sid, "dispatch_ts": dispatch_ts, "baseline_log_path": cmux_base_log_path, "baseline_log_offset": cmux_base_log_off}
+                cmux_meta_partial.update(anchors)
                 if sid:
                     _update_workdir_writer_claim(repo, repo, job_id=cmux_job_id, spawn_token=cmux_tok, state="STARTING", session_id=sid)
-                _persist_starting_slot_updates(
-                    run_dir,
-                    job_id=cmux_job_id,
-                    spawn_token=cmux_tok,
-                    updates={
-                        "session_id": sid,
-                        "dispatch_ts": dispatch_ts,
-                        "baseline_log_path": cmux_base_log_path,
-                        "baseline_log_offset": cmux_base_log_off,
-                    },
-                )
+                _persist_starting_slot_updates(run_dir, job_id=cmux_job_id, spawn_token=cmux_tok, updates=anchors)
                 cmux_launch_attempted = True
                 try:
-                    proc = subprocess.run(
-                        [cmux_bin, "agent", "message", args.cmux_target, "--from", "AGY-Verifier", prompt_text],
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
-                        check=False,
-                    )
+                    proc = subprocess.run([cmux_bin, "agent", "message", args.cmux_target, "--from", "AGY-Verifier", prompt_text], capture_output=True, text=True, timeout=10, check=False)
                 except OSError:
-                    # Pre-exec OSError (e.g. E2BIG/ENOENT): cmux never executed; safe to roll back slot, round, and claim.
                     cmux_launch_attempted = False
                     raise
                 if proc.returncode == 0:
                     _atomic_write_text(prompt_file, prompt_text)
                     _update_workdir_writer_claim(repo, repo, job_id=cmux_job_id, spawn_token=cmux_tok, state="RUNNING", session_id=sid)
                     cmux_meta = {
-                        "job_id": cmux_job_id,
-                        "wave": "",
-                        "label": f"cmux-round-{round_num}",
-                        "harness": "claude",
-                        "backend": "cmux",
-                        "role_name": "executor",
-                        "mode": "write",
-                        "workdir": str(repo),
-                        "branch": resolve_worktree_branch(repo),
-                        "sandbox": "workspace-write",
-                        "pid": 0,
-                        "session_id": sid,
-                        "spawn_token": cmux_tok,
-                        "dispatch_ts": dispatch_ts,
-                        "baseline_log_path": cmux_base_log_path,
-                        "baseline_log_offset": cmux_base_log_off,
-                        "prompt_file": str(prompt_file),
-                        "status": "RUNNING",
-                        "started_at": now_iso(),
+                        **cmux_meta_partial, "wave": "", "label": f"cmux-round-{round_num}", "role_name": "executor",
+                        "branch": resolve_worktree_branch(repo), "sandbox": "workspace-write", "pid": 0,
+                        "prompt_file": str(prompt_file), "status": "RUNNING", "started_at": now_iso(),
                     }
                     cmux_meta_partial = cmux_meta
-                    committed, _ = _commit_started_job(
-                        repo, run_dir, cmux_meta, harness="claude", spawn_token=cmux_tok,
-                        session_id=sid, dispatch_ts=dispatch_ts, force=bool(getattr(args, "force", False)),
-                    )
+                    committed, _ = _commit_started_job(repo, run_dir, cmux_meta, harness="claude", spawn_token=cmux_tok, session_id=sid, dispatch_ts=dispatch_ts, force=force_flag)
                     if not committed:
-                        # Interactive cmux message was ALREADY sent! NEVER blindly release writer claim while
-                        # interactive session may be executing writes!
-                        stop_ok, _, stop_err = _stop_job_worker_checked(cmux_meta, "claude", repo, sid)
-                        if stop_ok:
-                            _cancel_reserved_dispatch_slot(repo, run_dir, job_id=cmux_job_id, spawn_token=cmux_tok, final_status="STOPPED", job_updates=cmux_meta)
-                            _release_workdir_writer_claim(repo, repo, job_id=cmux_job_id, spawn_token=cmux_tok)
-                        else:
-                            _cancel_reserved_dispatch_slot(repo, run_dir, job_id=cmux_job_id, spawn_token=cmux_tok, final_status="STOP_FAILED", job_updates=cmux_meta)
-                        print(
-                            json.dumps(
-                                {
-                                    "ok": False,
-                                    "sent": False,
-                                    "reason": "run_aborted_during_spawn" if stop_ok else "run_aborted_during_spawn_stop_unconfirmed",
-                                    "stopped_ok": stop_ok,
-                                    "stop_error": stop_err,
-                                    "job_id": cmux_job_id,
-                                },
-                                ensure_ascii=False,
-                                indent=2,
-                            )
-                        )
-                        return 2
+                        return _stop_uncommitted_cc_job(repo, run_dir, cmux_meta, job_id=cmux_job_id, spawn_token=cmux_tok, sid=sid, key_name="sent")
                     append_event(
-                        repo,
-                        run_dir,
-                        role="agy",
-                        event=args.event,
+                        repo, run_dir, role="agy", event=args.event,
                         summary=args.summary or f"第 {round_num} 轮指令发送给 Claude Code",
-                        body=prompt_text,
-                        phase="CC_EXECUTING",
-                        verdict=send_verdict,
-                        terminal_reason="",
-                        extra={"job_id": cmux_job_id, "round": round_num},
-                        skip_round_increment=is_rework,
-                        force_phase=bool(getattr(args, "force", False)),
+                        body=prompt_text, phase="CC_EXECUTING", verdict=send_verdict, terminal_reason="",
+                        extra={"job_id": cmux_job_id, "round": round_num}, skip_round_increment=is_rework, force_phase=force_flag,
                     )
-                    print(json.dumps({"ok": True, "sent": True, "job_id": cmux_job_id, "delivery_mode": "cmux_agent_message", "ultracode": use_ultracode, "session_id": sid, "prompt_file": str(prompt_file)}, ensure_ascii=False, indent=2))
+                    _emit_json({"ok": True, "sent": True, "job_id": cmux_job_id, "delivery_mode": "cmux_agent_message", "ultracode": use_ultracode, "session_id": sid, "prompt_file": str(prompt_file)})
                     return 0
                 if _is_signal_terminated_rc(proc.returncode):
-                    # Invariant (#4): signal-terminated cmux client (e.g. -15 SIGTERM / -9 SIGKILL) may have
-                    # ALREADY enqueued the message before dying! NEVER mark CANCELLED, release writer lock, or
-                    # emit manual paste instructions — retain job, transcript baseline, and writer claim!
                     with _SyncSignalGuard():
-                        # Persist STOP_FAILED + anchors FIRST before interruptible stop probe
-                        _cancel_reserved_dispatch_slot(
-                            repo,
-                            run_dir,
-                            job_id=cmux_job_id,
-                            spawn_token=cmux_tok,
-                            rollback_round=False,
-                            final_status="STOP_FAILED",
-                            job_updates=cmux_meta_partial,
-                        )
+                        _cancel_reserved_dispatch_slot(repo, run_dir, job_id=cmux_job_id, spawn_token=cmux_tok, rollback_round=False, final_status="STOP_FAILED", job_updates=cmux_meta_partial)
                         stop_ok_sig, _, stop_err_sig = _stop_job_worker_checked(cmux_meta_partial, "claude", repo, sid)
                         if stop_ok_sig:
-                            _cancel_reserved_dispatch_slot(
-                                repo,
-                                run_dir,
-                                job_id=cmux_job_id,
-                                spawn_token=cmux_tok,
-                                rollback_round=False,
-                                final_status="STOPPED",
-                                job_updates=cmux_meta_partial,
-                            )
+                            _cancel_reserved_dispatch_slot(repo, run_dir, job_id=cmux_job_id, spawn_token=cmux_tok, rollback_round=False, final_status="STOPPED", job_updates=cmux_meta_partial)
                             _release_workdir_writer_claim(repo, repo, job_id=cmux_job_id, spawn_token=cmux_tok)
-                    print(
-                        json.dumps(
-                            {
-                                "ok": False,
-                                "sent": False,
-                                "delivery_mode": "cmux_agent_message",
-                                "reason": "cmux_send_uncertain_signal",
-                                "returncode": proc.returncode,
-                                "stopped_ok": stop_ok_sig,
-                                "stop_error": stop_err_sig,
-                                "job_id": cmux_job_id,
-                                "session_id": sid,
-                            },
-                            ensure_ascii=False,
-                            indent=2,
-                        )
-                    )
+                    _emit_json({"ok": False, "sent": False, "delivery_mode": "cmux_agent_message", "reason": "cmux_send_uncertain_signal", "returncode": proc.returncode, "stopped_ok": stop_ok_sig, "stop_error": stop_err_sig, "job_id": cmux_job_id, "session_id": sid})
                     return 1
                 _cancel_reserved_dispatch_slot(repo, run_dir, job_id=cmux_job_id, spawn_token=cmux_tok, rollback_round=is_rework, final_status="CANCELLED")
                 _release_workdir_writer_claim(repo, repo, job_id=cmux_job_id, spawn_token=cmux_tok)
             except BaseException:
                 with _SyncSignalGuard():
                     if not cmux_launch_attempted:
-                        _cancel_reserved_dispatch_slot(
-                            repo, run_dir, job_id=cmux_job_id, spawn_token=cmux_tok,
-                            rollback_round=is_rework, final_status="CANCELLED",
-                        )
+                        _cancel_reserved_dispatch_slot(repo, run_dir, job_id=cmux_job_id, spawn_token=cmux_tok, rollback_round=is_rework, final_status="CANCELLED")
                         _release_workdir_writer_claim(repo, repo, job_id=cmux_job_id, spawn_token=cmux_tok)
                     else:
-                        # Invariant (#2): persist STOP_FAILED + session_id/anchors FIRST under _SyncSignalGuard
-                        # before interruptible stop verification; only upgrade to STOPPED + release claim if stop succeeds!
-                        _cancel_reserved_dispatch_slot(
-                            repo, run_dir, job_id=cmux_job_id, spawn_token=cmux_tok,
-                            rollback_round=False,
-                            final_status="STOP_FAILED",
-                            job_updates=cmux_meta_partial,
-                        )
+                        _cancel_reserved_dispatch_slot(repo, run_dir, job_id=cmux_job_id, spawn_token=cmux_tok, rollback_round=False, final_status="STOP_FAILED", job_updates=cmux_meta_partial)
                         stop_ok_cx, _, _ = _stop_job_worker_checked(cmux_meta_partial, "claude", repo, sid)
                         if stop_ok_cx:
-                            _cancel_reserved_dispatch_slot(
-                                repo, run_dir, job_id=cmux_job_id, spawn_token=cmux_tok,
-                                rollback_round=False,
-                                final_status="STOPPED",
-                                job_updates=cmux_meta_partial,
-                            )
+                            _cancel_reserved_dispatch_slot(repo, run_dir, job_id=cmux_job_id, spawn_token=cmux_tok, rollback_round=False, final_status="STOPPED", job_updates=cmux_meta_partial)
                             _release_workdir_writer_claim(repo, repo, job_id=cmux_job_id, spawn_token=cmux_tok)
                 raise
         _atomic_write_text(prompt_file, prompt_text)
-        out = {
-            "ok": True,
-            "sent": False,
-            "delivery_mode": "manual_paste_to_interactive_session",
-            "ultracode": use_ultracode,
-            "session_id": sid,
-            "resume_cmd": f"claude --resume {sid}" if sid else "",
-            "prompt_file": str(prompt_file),
-        }
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        _emit_json({"ok": True, "sent": False, "delivery_mode": "manual_paste_to_interactive_session", "ultracode": use_ultracode, "session_id": sid, "resume_cmd": f"claude --resume {sid}" if sid else "", "prompt_file": str(prompt_file)})
         return 0
 
     if not sid:
-        out = {"ok": True, "sent": False, "dry_run": False, "ultracode": use_ultracode, "session_id": sid, "prompt_file": str(prompt_file)}
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        _emit_json({"ok": True, "sent": False, "dry_run": False, "ultracode": use_ultracode, "session_id": sid, "prompt_file": str(prompt_file)})
         return 0
 
     binary = claude_bin()
     if not binary:
-        print(json.dumps({"ok": False, "error": "claude CLI not found"}, ensure_ascii=False), file=sys.stderr)
+        _emit_json({"ok": False, "error": "claude CLI not found"}, stderr=True, indent=None)
         return 1
 
     job_id = f"claude-send-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
     ok_claim, claim_conflicts, spawn_token = _acquire_workdir_writer_claim(
-        repo,
-        repo,
-        run_id=str(manifest.get("run_id") or run_dir.name),
-        job_id=job_id,
-        harness="claude",
-        backend="claude_bg",
-        claude_agents_checked=agents_checked,
-        force=bool(getattr(args, "force", False)),
+        repo, repo, run_id=str(manifest.get("run_id") or run_dir.name), job_id=job_id,
+        harness="claude", backend="claude_bg", claude_agents_checked=agents_checked, force=force_flag,
     )
     if not ok_claim:
-        print(json.dumps({"ok": False, "sent": False, "reason": "active_writer_conflict", "conflicts": claim_conflicts}, ensure_ascii=False, indent=2))
+        _emit_json({"ok": False, "sent": False, "reason": "active_writer_conflict", "conflicts": claim_conflicts})
         return 2
 
     ok_res, res_rc, round_num, res_err = _reserve_dispatch_slot(
-        repo,
-        run_dir,
-        job_id=job_id,
-        harness="claude",
-        workdir=repo,
-        branch=resolve_worktree_branch(repo),
-        spawn_token=spawn_token,
-        from_role="agy",
-        is_rework=is_rework,
-        force=bool(getattr(args, "force", False)),
-        label=f"round-{round_num}",
-        backend="claude_bg",
+        repo, run_dir, job_id=job_id, harness="claude", workdir=repo, branch=resolve_worktree_branch(repo),
+        spawn_token=spawn_token, from_role="agy", is_rework=is_rework, force=force_flag,
+        label=f"round-{round_num}", backend="claude_bg",
     )
     if not ok_res:
         _release_workdir_writer_claim(repo, repo, job_id=job_id, spawn_token=spawn_token)
-        print(json.dumps(res_err, ensure_ascii=False, indent=2))
+        _emit_json(res_err)
         return int(res_rc or 2)
     prompt_file = run_dir / f"ROUND-{round_num}-PROMPT.md"
 
     launched_meta: dict[str, Any] | None = None
     send_meta_base: dict[str, Any] = {"session_id": sid}
     pre_claude_ids_send = {str(a.get("id") or "") for a in agents if a.get("id")}
+    pre_exec_failed = False
     try:
-        if _is_dispatch_slot_cancelled(run_dir, job_id=job_id, spawn_token=spawn_token, force=bool(getattr(args, "force", False))):
+        if _is_dispatch_slot_cancelled(run_dir, job_id=job_id, spawn_token=spawn_token, force=force_flag):
             _cancel_reserved_dispatch_slot(repo, run_dir, job_id=job_id, spawn_token=spawn_token, rollback_round=is_rework, final_status="CANCELLED")
             _release_workdir_writer_claim(repo, repo, job_id=job_id, spawn_token=spawn_token)
-            print(json.dumps({"ok": False, "sent": False, "reason": "run_aborted_during_spawn", "job_id": job_id}, ensure_ascii=False, indent=2))
+            _emit_json({"ok": False, "sent": False, "reason": "run_aborted_during_spawn", "job_id": job_id})
             return 2
         send_base_log_path, send_base_log_off = _extract_job_log_offset("claude", repo, sid, None)
         dispatch_ts = round(time.time(), 3)
-        send_meta_base = {
-            "session_id": sid,
-            "dispatch_ts": dispatch_ts,
-            "baseline_log_path": send_base_log_path,
-            "baseline_log_offset": send_base_log_off,
-            "launch_identity_unverified": True,
-        }
-        # Invariant (#2): for `claude_bg` resume, NEVER write the old resumed `session_id` onto the STARTING
-        # writer claim before a fresh `bg_id` is returned; mark claim unverified and persist transcript anchors
-        # + `launch_identity_unverified=True` onto the manifest slot!
-        _update_workdir_writer_claim(
-            repo, repo, job_id=job_id, spawn_token=spawn_token, state="STARTING", launch_identity_unverified=True
-        )
+        send_meta_base = {"session_id": sid, "dispatch_ts": dispatch_ts, "baseline_log_path": send_base_log_path, "baseline_log_offset": send_base_log_off, "launch_identity_unverified": True}
+        _update_workdir_writer_claim(repo, repo, job_id=job_id, spawn_token=spawn_token, state="STARTING", launch_identity_unverified=True)
         _persist_starting_slot_updates(run_dir, job_id=job_id, spawn_token=spawn_token, updates=send_meta_base)
-        argv = [binary, "--bg", "--resume", sid]
-        if prompt_text.startswith("-"):
-            argv.append("--")
-        argv.append(prompt_text)
-        pre_exec_failed = False
+        argv = [binary, "--bg", "--resume", sid] + (["--"] if prompt_text.startswith("-") else []) + [prompt_text]
         try:
-            proc = subprocess.run(
-                argv,
-                cwd=str(repo),
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
+            proc = subprocess.run(argv, cwd=str(repo), capture_output=True, text=True, timeout=30, check=False)
         except OSError:
             pre_exec_failed = True
             raise
         if _is_signal_terminated_rc(proc.returncode):
-            raise RuntimeError(
-                f"claude --bg --resume terminated by signal (rc={proc.returncode}); launch outcome uncertain"
-            )
+            raise RuntimeError(f"claude --bg --resume terminated by signal (rc={proc.returncode}); launch outcome uncertain")
         if proc.returncode != 0:
             _cancel_reserved_dispatch_slot(repo, run_dir, job_id=job_id, spawn_token=spawn_token, rollback_round=is_rework)
             _release_workdir_writer_claim(repo, repo, job_id=job_id, spawn_token=spawn_token)
-            out = {
-                "ok": False,
-                "sent": False,
-                "delivery_mode": "claude_bg_resume",
-                "ultracode": use_ultracode,
-                "session_id": sid,
-                "prompt_file": str(prompt_file),
+            _emit_json({
+                "ok": False, "sent": False, "delivery_mode": "claude_bg_resume", "ultracode": use_ultracode,
+                "session_id": sid, "prompt_file": str(prompt_file),
                 "raw_stdout": pf.redact_secret_like_strings(proc.stdout.strip()),
                 "raw_stderr": pf.redact_secret_like_strings(proc.stderr.strip()),
-            }
-            print(json.dumps(out, ensure_ascii=False, indent=2))
+            })
             return 1
 
         bg_id, parsed_sid_s = _parse_claude_bg_launch_stdout(proc.stdout.strip())
         if parsed_sid_s and not sid:
             sid = parsed_sid_s
         launched_meta = {
-            "job_id": job_id,
-            "harness": "claude",
-            "backend": "claude_bg",
-            "mode": "write",
-            "workdir": str(repo),
-            "bg_id": bg_id,
-            "attach_bg_id": bg_id,
-            "session_id": sid,
-            "spawn_token": spawn_token,
-            "dispatch_ts": dispatch_ts,
-            "baseline_log_path": send_base_log_path,
-            "baseline_log_offset": send_base_log_off,
+            "job_id": job_id, "harness": "claude", "backend": "claude_bg", "mode": "write",
+            "workdir": str(repo), "bg_id": bg_id, "attach_bg_id": bg_id, "session_id": sid,
+            "spawn_token": spawn_token, "dispatch_ts": dispatch_ts,
+            "baseline_log_path": send_base_log_path, "baseline_log_offset": send_base_log_off,
             "launch_identity_unverified": not bool(bg_id),
         }
         _atomic_write_text(prompt_file, prompt_text)
         _update_workdir_writer_claim(
-            repo,
-            repo,
-            job_id=job_id,
-            spawn_token=spawn_token,
-            state="RUNNING" if bg_id else "STARTING",
-            bg_id=bg_id,
-            session_id=sid if bg_id else "",
-            launch_identity_unverified=not bool(bg_id),
+            repo, repo, job_id=job_id, spawn_token=spawn_token,
+            state="RUNNING" if bg_id else "STARTING", bg_id=bg_id,
+            session_id=sid if bg_id else "", launch_identity_unverified=not bool(bg_id),
         )
         job_meta = {
-            "job_id": job_id,
-            "wave": "",
-            "label": f"round-{round_num}",
-            "harness": "claude",
-            "backend": "claude_bg",
-            "role_name": "executor",
-            "mode": "write",
-            "workdir": str(repo),
-            "branch": resolve_worktree_branch(repo),
-            "sandbox": "workspace-write",
-            "pid": 0,
-            "bg_id": bg_id,
-            "attach_bg_id": bg_id,
-            "session_id": sid,
-            "spawn_token": spawn_token,
-            "dispatch_ts": dispatch_ts,
-            "baseline_log_path": send_base_log_path,
-            "baseline_log_offset": send_base_log_off,
-            "launch_identity_unverified": not bool(bg_id),
-            "prompt_file": str(prompt_file),
-            "status": "RUNNING",
-            "started_at": now_iso(),
+            **launched_meta, "wave": "", "label": f"round-{round_num}", "role_name": "executor",
+            "branch": resolve_worktree_branch(repo), "sandbox": "workspace-write", "pid": 0,
+            "prompt_file": str(prompt_file), "status": "RUNNING", "started_at": now_iso(),
         }
         launched_meta = job_meta
-        committed, _ = _commit_started_job(
-            repo,
-            run_dir,
-            job_meta,
-            harness="claude",
-            spawn_token=spawn_token,
-            session_id=sid,
-            bg_id=bg_id,
-            dispatch_ts=dispatch_ts,
-            force=bool(getattr(args, "force", False)),
-        )
+        committed, _ = _commit_started_job(repo, run_dir, job_meta, harness="claude", spawn_token=spawn_token, session_id=sid, bg_id=bg_id, dispatch_ts=dispatch_ts, force=force_flag)
         if not committed:
-            stop_ok, _, stop_err = _stop_job_worker_checked(job_meta, "claude", repo, sid)
-            if stop_ok:
-                _cancel_reserved_dispatch_slot(repo, run_dir, job_id=job_id, spawn_token=spawn_token, final_status="STOPPED", job_updates=job_meta)
-                _release_workdir_writer_claim(repo, repo, job_id=job_id, spawn_token=spawn_token)
-            else:
-                _cancel_reserved_dispatch_slot(repo, run_dir, job_id=job_id, spawn_token=spawn_token, final_status="STOP_FAILED", job_updates=job_meta)
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "sent": False,
-                        "reason": "run_aborted_during_spawn" if stop_ok else "run_aborted_during_spawn_stop_unconfirmed",
-                        "stopped_ok": stop_ok,
-                        "stop_error": stop_err,
-                        "job_id": job_id,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
-            return 2
+            return _stop_uncommitted_cc_job(repo, run_dir, job_meta, job_id=job_id, spawn_token=spawn_token, sid=sid, key_name="sent")
 
         append_event(
-            repo,
-            run_dir,
-            role="agy",
-            event=args.event,
+            repo, run_dir, role="agy", event=args.event,
             summary=args.summary or f"第 {round_num} 轮指令发送给 Claude Code",
-            body=prompt_text,
-            phase="CC_EXECUTING",
-            verdict=send_verdict,
-            terminal_reason="",
-            extra={"job_id": job_id, "round": round_num},
-            skip_round_increment=is_rework,
-            force_phase=bool(getattr(args, "force", False)),
+            body=prompt_text, phase="CC_EXECUTING", verdict=send_verdict, terminal_reason="",
+            extra={"job_id": job_id, "round": round_num}, skip_round_increment=is_rework, force_phase=force_flag,
         )
-        out = {
-            "ok": True,
-            "sent": True,
-            "job_id": job_id,
-            "delivery_mode": "claude_bg_resume",
-            "ultracode": use_ultracode,
-            "session_id": sid,
-            "prompt_file": str(prompt_file),
+        _emit_json({
+            "ok": True, "sent": True, "job_id": job_id, "delivery_mode": "claude_bg_resume",
+            "ultracode": use_ultracode, "session_id": sid, "prompt_file": str(prompt_file),
             "raw_stdout": pf.redact_secret_like_strings(proc.stdout.strip()),
             "raw_stderr": pf.redact_secret_like_strings(proc.stderr.strip()),
-        }
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        })
         return 0
     except BaseException:
-        with _SyncSignalGuard():
-            if launched_meta is not None:
-                _cancel_reserved_dispatch_slot(
-                    repo, run_dir, job_id=job_id, spawn_token=spawn_token,
-                    final_status="STOP_FAILED", job_updates=launched_meta,
-                )
-                stop_ok_ex, _, _ = _stop_job_worker_checked(launched_meta, "claude", repo, sid)
-            elif locals().get("pre_exec_failed"):
-                stop_ok_ex = True
-            else:
-                _cancel_reserved_dispatch_slot(
-                    repo, run_dir, job_id=job_id, spawn_token=spawn_token,
-                    final_status="STOP_FAILED", job_updates=send_meta_base,
-                )
-                stop_ok_ex, _ = _mark_slot_cancel_and_verify_uncertain_launch(
-                    repo,
-                    run_dir,
-                    repo,
-                    job_id=job_id,
-                    spawn_token=spawn_token,
-                    harness="claude",
-                    backend="claude_bg",
-                    sid=sid,
-                    pre_existing_claude_ids=pre_claude_ids_send,
-                    pre_claude_snapshot_ok=bool(agents_checked[0]),
-                )
-            if stop_ok_ex:
-                _cancel_reserved_dispatch_slot(
-                    repo,
-                    run_dir,
-                    job_id=job_id,
-                    spawn_token=spawn_token,
-                    rollback_round=is_rework and launched_meta is None,
-                    final_status="STOPPED" if launched_meta else "CANCELLED",
-                    job_updates=launched_meta,
-                )
-                _release_workdir_writer_claim(repo, repo, job_id=job_id, spawn_token=spawn_token)
+        _teardown_cc_bg_exception(
+            repo, run_dir, job_id=job_id, spawn_token=spawn_token, launched_meta=launched_meta,
+            pre_exec_failed=pre_exec_failed, rollback_round=is_rework, uncertain_updates=send_meta_base,
+            sid=sid, pre_existing_ids=pre_claude_ids_send, pre_claude_snapshot_ok=bool(agents_checked[0]),
+        )
         raise
 
 
@@ -9452,7 +8142,7 @@ def _spawn_worker_job(
     """Unified background/tmux launcher used by both `cmd_delegate` and `_execute_failover`."""
     jobs_dir = run_dir / JOBS_DIR
     jobs_dir.mkdir(parents=True, exist_ok=True)
-    run_id_str_early = str(manifest.get("run_id") or run_dir.name)
+    run_id_str = str(manifest.get("run_id") or run_dir.name)
     extra = dict(extra_job_fields or {})
     pre_raw_reply = str(extra.pop("raw_reply_file", "") or "").strip()
     stdout_log = jobs_dir / f"{job_id}.jsonl"
@@ -9460,11 +8150,7 @@ def _spawn_worker_job(
     raw_reply_file = (
         Path(pre_raw_reply)
         if pre_raw_reply
-        else (
-            pf.get_private_reply_path(run_id_str_early, job_id, "last.raw.tmp")
-            if to_harness == "codex"
-            else None
-        )
+        else (pf.get_private_reply_path(run_id_str, job_id, "last.raw.tmp") if to_harness == "codex" else None)
     )
     pid_file = jobs_dir / f"{job_id}.pid.json"
     exit_file = jobs_dir / f"{job_id}.exit.json"
@@ -9473,32 +8159,11 @@ def _spawn_worker_job(
     rt = runtime_info or {}
     claude_settings_file = str(rt.get("settings_file") or "")
     argv = build_delegate_argv(
-        to_harness,
-        workdir,
-        prompt_text,
-        model=cli_model,
-        session_id=sid,
-        session_name=session_name,
-        sandbox=sandbox,
-        last_msg_file=raw_reply_file or last_msg_file,
-        sync=False,
-        reasoning_effort=reasoning_effort,
-        claude_settings_file=claude_settings_file,
+        to_harness, workdir, prompt_text,
+        model=cli_model, session_id=sid, session_name=session_name, sandbox=sandbox,
+        last_msg_file=raw_reply_file or last_msg_file, sync=False,
+        reasoning_effort=reasoning_effort, claude_settings_file=claude_settings_file,
         fork_session=fork_session,
-    )
-
-    env_unset = [str(k) for k in (rt.get("env_unset") or ())]
-    env_unset_prefixes = [str(p) for p in (rt.get("env_unset_prefixes") or ())]
-    env_overrides: dict[str, str] = {
-        str(k): str(v) for k, v in (rt.get("env_overrides") or {}).items()
-    }
-    env_overrides["HARNESS_LOOP_DEPTH"] = next_env["HARNESS_LOOP_DEPTH"]
-    env_overrides["AGY_LOOP_DEPTH"] = next_env["AGY_LOOP_DEPTH"]
-    proc_env = _apply_provider_env(
-        next_env,
-        env_unset=env_unset,
-        env_unset_prefixes=env_unset_prefixes,
-        env_overrides=env_overrides,
     )
 
     prov_id = str((provider_summary or {}).get("id") or "")
@@ -9511,41 +8176,124 @@ def _spawn_worker_job(
     has_pre_claude_snap_flag = "pre_claude_snapshot_ok" in extra
     pre_claude_snapshot_ok = bool(extra.pop("pre_claude_snapshot_ok", False))
     pre_existing_claude_ids = set(extra.pop("pre_existing_claude_ids", ()))
-    env_overrides["HARNESS_LOOP_JOB_TOKEN"] = spawn_token
-    proc_env["HARNESS_LOOP_JOB_TOKEN"] = spawn_token
-    run_id_str = str(manifest.get("run_id") or run_dir.name)
     explicit_tmux = bool(extra.pop("explicit_tmux_session", False))
+    env_unset, env_unset_prefixes, env_overrides, proc_env = _build_worker_env(next_env, rt, spawn_token)
 
     if _is_dispatch_slot_cancelled(run_dir, job_id=job_id, spawn_token=spawn_token, force=force_commit):
         _cancel_reserved_dispatch_slot(repo, run_dir, job_id=job_id, spawn_token=spawn_token, final_status="CANCELLED")
         _release_workdir_writer_claim(repo, workdir, job_id=job_id, spawn_token=spawn_token)
-        if raw_reply_file is not None:
-            pf.cleanup_private_reply_path(raw_reply_file)
-        if runtime_dir:
-            pf.release_runtime_lease(runtime_dir, job_id=job_id)
+        _cleanup_job_runtime(runtime_dir, job_id, raw_reply_file=raw_reply_file, remove_dir=False)
         return {
-            "ok": False,
-            "launched": False,
-            "aborted_mid_spawn": True,
-            "stopped_ok": True,
-            "returncode": 2,
-            "stderr": "dispatch slot cancelled before launching worker",
-            "stdout": "",
-            "job_id": job_id,
+            "ok": False, "launched": False, "aborted_mid_spawn": True, "stopped_ok": True,
+            "returncode": 2, "stderr": "dispatch slot cancelled before launching worker",
+            "stdout": "", "job_id": job_id,
         }
 
+    def _teardown_on_error(
+        exc: BaseException,
+        *,
+        launched_meta: dict[str, Any] | None,
+        fallback_meta: dict[str, Any] | None,
+        backend: str,
+        interrupted_prefix: str = "teardown interrupted",
+        publish_reply: bool = False,
+        uncertain_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        # Invariant (#1): shield teardown with _SyncSignalGuard AND attach `_harness_loop_spawn_state` even
+        # if a second KeyboardInterrupt/BaseException interrupts teardown, so callers NEVER drop claim!
+        meta_out = launched_meta if launched_meta is not None else fallback_meta
+        try:
+            with _SyncSignalGuard():
+                if launched_meta is not None:
+                    stop_ok, _, stop_err = _stop_job_worker_checked(
+                        launched_meta, to_harness, workdir, str(launched_meta.get("session_id") or sid)
+                    )
+                else:
+                    stop_ok, stop_err = _mark_slot_cancel_and_verify_uncertain_launch(
+                        repo, run_dir, workdir,
+                        job_id=job_id, spawn_token=spawn_token, harness=to_harness,
+                        backend=backend, sid=sid, **(uncertain_kwargs or {}),
+                    )
+                if stop_ok:
+                    if publish_reply:
+                        _publish_redacted_reply_file(raw_reply_file, last_msg_file)
+                    _release_workdir_writer_claim(repo, workdir, job_id=job_id, spawn_token=spawn_token)
+                    if runtime_dir:
+                        pf.release_runtime_lease(runtime_dir, job_id=job_id)
+        except BaseException as inner_exc:
+            setattr(inner_exc, "_harness_loop_spawn_state", {
+                "launched": True, "stopped_ok": False,
+                "stop_error": f"{interrupted_prefix}: {inner_exc!r}", "job_meta": meta_out,
+            })
+            raise
+        setattr(exc, "_harness_loop_spawn_state", {
+            "launched": True, "stopped_ok": stop_ok, "stop_error": stop_err, "job_meta": meta_out,
+        })
+
+    def _abort_uncommitted(job_meta: dict[str, Any], *, sid_val: str, publish_reply: bool = False) -> dict[str, Any]:
+        try:
+            with _SyncSignalGuard():
+                stop_ok, _, stop_err = _stop_job_worker_checked(job_meta, to_harness, workdir, sid_val)
+        except BaseException as inner_exc:
+            setattr(inner_exc, "_harness_loop_spawn_state", {
+                "launched": True, "stopped_ok": False,
+                "stop_error": f"mid-spawn abort teardown interrupted: {inner_exc!r}", "job_meta": job_meta,
+            })
+            raise
+        if stop_ok:
+            if publish_reply:
+                _publish_redacted_reply_file(raw_reply_file, last_msg_file)
+            _cancel_reserved_dispatch_slot(
+                repo, run_dir, job_id=job_id, spawn_token=spawn_token, final_status="STOPPED", job_updates=job_meta,
+            )
+            _release_workdir_writer_claim(repo, workdir, job_id=job_id, spawn_token=spawn_token)
+            if runtime_dir:
+                pf.release_runtime_lease(runtime_dir, job_id=job_id)
+        else:
+            _cancel_reserved_dispatch_slot(
+                repo, run_dir, job_id=job_id, spawn_token=spawn_token, final_status="STOP_FAILED", job_updates=job_meta,
+            )
+        return {
+            "ok": False, "launched": True, "aborted_mid_spawn": True, "stopped_ok": stop_ok,
+            "stop_error": stop_err, "returncode": 2,
+            "stderr": "run transitioned to ABORTING/ABORTED/DONE during spawn",
+            "stdout": "", "job_id": job_id, "job_meta": job_meta,
+        }
+
+    base_log_path = str(extra.get("baseline_log_path") or "")
+    base_log_off = int(extra.get("baseline_log_offset") or 0)
+    if sid and not base_log_path:
+        base_log_path, base_log_off = _extract_job_log_offset(to_harness, workdir, sid, None)
+    dispatch_ts = round(time.time(), 3)
+
+    def _make_job_meta(tmux_info_val: dict[str, Any], **overrides: Any) -> dict[str, Any]:
+        jm: dict[str, Any] = {
+            "job_id": job_id, "wave": wave, "label": label or win_name, "track": track,
+            "harness": to_harness, "role_name": role_name, "mode": "write",
+            "workdir": str(workdir), "branch": branch, "sandbox": sandbox,
+            "pid": 0, "child_pgid": 0, "spawn_token": spawn_token,
+            "model": display_model, "cli_model": cli_model, "reasoning_effort": reasoning_effort,
+            "provider_id": prov_id, "provider_name": prov_name, "provider_base_url": prov_url,
+            "runtime_dir": runtime_dir, "fallback_providers": list(fallback_providers or []),
+            "dispatch_ts": dispatch_ts, "baseline_log_path": base_log_path, "baseline_log_offset": base_log_off,
+            "prompt_file": str(prompt_file),
+            "tmux_session": tmux_info_val.get("tmux_session", ""),
+            "tmux_window_index": tmux_info_val.get("tmux_window_index"),
+            "tmux_window_id": tmux_info_val.get("tmux_window_id", ""),
+            "tmux_window_name": tmux_info_val.get("tmux_window_name", ""),
+            "tmux_pane_id": tmux_info_val.get("tmux_pane_id", ""),
+            "tmux_pane_pid": tmux_info_val.get("tmux_pane_pid", 0),
+            "tmux_target": tmux_info_val.get("tmux_target", ""),
+            "explicit_tmux_session": explicit_tmux, "status": "RUNNING", "started_at": now_iso(),
+        }
+        jm.update(overrides)
+        jm.update({k: v for k, v in extra.items() if k != "fast_test"})
+        return jm
+
     if to_harness == "claude":
-        cc_base_log_path = str(extra.get("baseline_log_path") or "")
-        cc_base_log_off = int(extra.get("baseline_log_offset") or 0)
-        if sid and not cc_base_log_path:
-            cc_base_log_path, cc_base_log_off = _extract_job_log_offset("claude", workdir, sid, None)
-        dispatch_ts = round(time.time(), 3)
         cc_anchor_meta: dict[str, Any] = {
-            "job_id": job_id,
-            "session_id": sid,
-            "dispatch_ts": dispatch_ts,
-            "baseline_log_path": cc_base_log_path,
-            "baseline_log_offset": cc_base_log_off,
+            "job_id": job_id, "session_id": sid, "dispatch_ts": dispatch_ts,
+            "baseline_log_path": base_log_path, "baseline_log_offset": base_log_off,
             "launch_identity_unverified": True,
         }
         if not has_pre_claude_snap_flag:
@@ -9553,701 +8301,207 @@ def _spawn_worker_job(
             pre_claude_snapshot_ok = bool(ok_pre_c)
             if ok_pre_c:
                 pre_existing_claude_ids = {str(a.get("id") or "") for a in pre_ag if a.get("id")}
+        cc_uncertain_kw = {
+            "session_name": session_name,
+            "pre_existing_claude_ids": pre_existing_claude_ids,
+            "pre_claude_snapshot_ok": pre_claude_snapshot_ok,
+        }
         try:
-            proc = subprocess.run(
-                argv,
-                cwd=str(workdir),
-                env=proc_env,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
+            proc = subprocess.run(argv, cwd=str(workdir), env=proc_env, capture_output=True, text=True, timeout=30, check=False)
             if _is_signal_terminated_rc(proc.returncode):
-                raise RuntimeError(
-                    f"claude --bg terminated by signal (rc={proc.returncode}); launch outcome uncertain"
-                )
+                raise RuntimeError(f"claude --bg terminated by signal (rc={proc.returncode}); launch outcome uncertain")
         except OSError as exc:
-            # Invariant (#4): known pre-exec OS failure (e.g. E2BIG, ENOENT, EACCES) — claude binary NEVER ran!
-            # Mark launched=False so caller (`cmd_delegate` / `_execute_failover`) rolls back rework round, slot,
-            # writer claim, and runtime cleanly as CANCELLED (NOT an unindexed STOP_FAILED slot!).
+            # Invariant (#4): known pre-exec OS failure (E2BIG/ENOENT/EACCES) — claude binary NEVER ran!
             setattr(exc, "_harness_loop_spawn_state", {"launched": False, "stopped_ok": True, "pre_exec_error": str(exc)})
             raise
         except BaseException as exc:
-            # Lost launch ACK (e.g. subprocess.TimeoutExpired / signal mid-RPC): NEVER assume not launched!
-            # Invariant (#1): shield recovery with _SyncSignalGuard AND attach `_harness_loop_spawn_state` even
-            # if a second KeyboardInterrupt interrupts recovery, so callers NEVER mark CANCELLED or drop claim!
-            try:
-                with _SyncSignalGuard():
-                    stop_ok_u, stop_err_u = _mark_slot_cancel_and_verify_uncertain_launch(
-                        repo,
-                        run_dir,
-                        workdir,
-                        job_id=job_id,
-                        spawn_token=spawn_token,
-                        harness="claude",
-                        backend="claude_bg",
-                        sid=sid,
-                        session_name=session_name,
-                        pre_existing_claude_ids=pre_existing_claude_ids,
-                        pre_claude_snapshot_ok=pre_claude_snapshot_ok,
-                    )
-                    if stop_ok_u:
-                        _release_workdir_writer_claim(repo, workdir, job_id=job_id, spawn_token=spawn_token)
-                        if runtime_dir:
-                            pf.release_runtime_lease(runtime_dir, job_id=job_id)
-            except BaseException as inner_exc:
-                setattr(
-                    inner_exc,
-                    "_harness_loop_spawn_state",
-                    {
-                        "launched": True,
-                        "stopped_ok": False,
-                        "stop_error": f"lost-ack recovery interrupted: {inner_exc!r}",
-                        "job_meta": dict(cc_anchor_meta),
-                    },
-                )
-                raise
-            setattr(
-                exc,
-                "_harness_loop_spawn_state",
-                {"launched": True, "stopped_ok": stop_ok_u, "stop_error": stop_err_u, "job_meta": dict(cc_anchor_meta)},
+            _teardown_on_error(
+                exc, launched_meta=None, fallback_meta=dict(cc_anchor_meta), backend="claude_bg",
+                interrupted_prefix="lost-ack recovery interrupted", uncertain_kwargs=cc_uncertain_kw,
             )
             raise
         stdout = proc.stdout.strip()
         if proc.returncode != 0:
             return {
-                "ok": False,
-                "launched": False,
-                "stopped_ok": True,
-                "returncode": proc.returncode,
+                "ok": False, "launched": False, "stopped_ok": True, "returncode": proc.returncode,
                 "stdout": pf.redact_secret_like_strings(stdout),
                 "stderr": pf.redact_secret_like_strings(proc.stderr.strip()),
-                "argv": argv,
-                "job_id": job_id,
+                "argv": argv, "job_id": job_id,
             }
         bg_id, parsed_sid_w = _parse_claude_bg_launch_stdout(stdout)
         if parsed_sid_w and not sid:
             sid = parsed_sid_w
-        # Immediately capture a stoppable handle right after `claude --bg` returns 0 so ANY subsequent
-        # failure (agents query, tmux attach, claim update, manifest commit) stops the worker safely!
-        # Invariant (#2): NEVER fall back `attach_bg_id` to an old resumed `sid` or omit `launch_identity_unverified`
-        # when `claude --bg` did not emit a fresh parseable `bg_id`!
+        # Invariant (#2): NEVER fall back `attach_bg_id` to an old resumed `sid` or omit `launch_identity_unverified`!
         launched_meta: dict[str, Any] | None = {
-            "job_id": job_id,
-            "harness": "claude",
-            "backend": "claude_bg",
-            "mode": "write",
-            "workdir": str(workdir),
-            "bg_id": bg_id,
-            "attach_bg_id": bg_id,
-            "session_id": sid,
-            "name": session_name,
-            "spawn_token": spawn_token,
-            "runtime_dir": runtime_dir,
-            "dispatch_ts": dispatch_ts,
-            "baseline_log_path": cc_base_log_path,
-            "baseline_log_offset": cc_base_log_off,
+            **cc_anchor_meta, "harness": "claude", "backend": "claude_bg", "mode": "write",
+            "workdir": str(workdir), "bg_id": bg_id, "attach_bg_id": bg_id, "session_id": sid,
+            "name": session_name, "spawn_token": spawn_token, "runtime_dir": runtime_dir,
             "launch_identity_unverified": not bool(bg_id),
         }
-        try:
+
+        def _sync_cc_handles(cur_bg: str, cur_sid: str) -> None:
+            st = "RUNNING" if cur_bg else "STARTING"
+            eff_sid = cur_sid if cur_bg else ""
             if runtime_dir:
                 pf.update_runtime_lease(
-                    runtime_dir,
-                    state="RUNNING" if bg_id else "STARTING",
-                    bg_id=bg_id,
-                    session_id=sid if bg_id else "",
-                    backend="claude_bg",
-                    launch_identity_unverified=not bool(bg_id),
+                    runtime_dir, state=st, bg_id=cur_bg, session_id=eff_sid,
+                    backend="claude_bg", launch_identity_unverified=not bool(cur_bg),
                 )
             _update_workdir_writer_claim(
-                repo,
-                workdir,
-                job_id=job_id,
-                spawn_token=spawn_token,
-                state="RUNNING" if bg_id else "STARTING",
-                bg_id=bg_id,
-                session_id=sid if bg_id else "",
-                launch_identity_unverified=not bool(bg_id),
+                repo, workdir, job_id=job_id, spawn_token=spawn_token,
+                state=st, bg_id=cur_bg, session_id=eff_sid, launch_identity_unverified=not bool(cur_bg),
             )
+
+        try:
+            _sync_cc_handles(bg_id, sid)
             time.sleep(0.5 if extra.get("fast_test") else 1.5)
             _, agents, _ = query_claude_agents_checked(workdir)
-            # Invariant (#6): strict launch identity — require exact bg_id from stdout (or pre-known resumed sid);
-            # NEVER guess ownership from non-unique session_name and NEVER report success with an empty handle!
+            # Invariant (#6): strict launch identity — require exact bg_id from stdout (or pre-known resumed sid).
             matched = next((a for a in agents if bg_id and a.get("id") == bg_id), None)
             final_sid = (matched.get("sessionId") if matched else None) or sid
             matched_bg = (matched.get("id") if matched else None) or bg_id
             if not matched_bg and not final_sid:
                 launched_meta = None
-                raise RuntimeError(
-                    "claude --bg exited 0 without parseable bg_id or session_id; refusing to report handle-less launch"
-                )
+                raise RuntimeError("claude --bg exited 0 without parseable bg_id or session_id; refusing to report handle-less launch")
             matched_name = (matched.get("name") if matched else None) or session_name
             matched_kind = (matched.get("kind") if matched else None) or "background"
-            launched_meta["bg_id"] = matched_bg
-            launched_meta["attach_bg_id"] = matched_bg
-            launched_meta["session_id"] = final_sid
-            launched_meta["launch_identity_unverified"] = not bool(matched_bg)
-            # Strict identity: ONLY look up JSONL when we actually have final_sid or matched_bg!
+            launched_meta.update({
+                "bg_id": matched_bg, "attach_bg_id": matched_bg,
+                "session_id": final_sid, "launch_identity_unverified": not bool(matched_bg),
+            })
             jsonl = find_cc_jsonl(workdir, final_sid or matched_bg) if (final_sid or matched_bg) else None
             if not final_sid and jsonl:
                 final_sid = read_cc_session_meta(jsonl).get("session_id") or jsonl.stem
                 launched_meta["session_id"] = final_sid
 
-            if runtime_dir:
-                pf.update_runtime_lease(
-                    runtime_dir,
-                    state="RUNNING" if matched_bg else "STARTING",
-                    bg_id=matched_bg,
-                    session_id=final_sid if matched_bg else "",
-                    backend="claude_bg",
-                    launch_identity_unverified=not bool(matched_bg),
-                )
-
             resume_hint = f'cd "{workdir}" && claude --resume {final_sid}' if final_sid else (f"claude attach {matched_bg}" if matched_bg else "")
             tmux_info: dict[str, Any] = {}
-            attach_target = matched_bg
-            if use_tmux and attach_target:
+            if use_tmux and matched_bg:
                 spec_payload = {
-                    "job_id": job_id,
-                    "wave": wave or "-",
-                    "label": label or win_name,
-                    "harness": "claude",
-                    "model": display_model,
-                    "provider_name": prov_name,
-                    "mode": "write",
-                    "workdir": str(workdir),
-                    "branch": branch,
-                    "attach_bg_id": attach_target,
-                    "prompt_file": str(prompt_file),
-                    "resume_hint": resume_hint,
-                    "spawn_token": spawn_token,
-                    "runtime_dir": runtime_dir,
-                    "env_unset": env_unset,
-                    "env_unset_prefixes": env_unset_prefixes,
-                    "env_overrides": env_overrides,
+                    "job_id": job_id, "wave": wave or "-", "label": label or win_name, "harness": "claude",
+                    "model": display_model, "provider_name": prov_name, "mode": "write",
+                    "workdir": str(workdir), "branch": branch, "attach_bg_id": matched_bg,
+                    "prompt_file": str(prompt_file), "resume_hint": resume_hint,
+                    "spawn_token": spawn_token, "runtime_dir": runtime_dir,
+                    "env_unset": env_unset, "env_unset_prefixes": env_unset_prefixes, "env_overrides": env_overrides,
                 }
                 _atomic_write_text(spec_file, json.dumps(spec_payload, ensure_ascii=False, indent=2))
                 tmux_info = _launch_in_tmux(
-                    tmux_sess,
-                    repo,
-                    spec_path=spec_file,
-                    win_name=win_name,
-                    workdir=workdir,
-                    pid_file=None,
-                    wait_for_child_pid=False,
-                    run_id=run_id_str,
+                    tmux_sess, repo, spec_path=spec_file, win_name=win_name, workdir=workdir,
+                    pid_file=None, wait_for_child_pid=False, run_id=run_id_str,
                 )
                 launched_meta["tmux_window_id"] = tmux_info.get("tmux_window_id", "")
                 launched_meta["tmux_target"] = tmux_info.get("tmux_target", "")
 
-            _update_workdir_writer_claim(
-                repo,
-                workdir,
-                job_id=job_id,
-                spawn_token=spawn_token,
-                state="RUNNING" if matched_bg else "STARTING",
-                bg_id=matched_bg,
-                session_id=final_sid if matched_bg else "",
-                launch_identity_unverified=not bool(matched_bg),
+            _sync_cc_handles(matched_bg, final_sid)
+            job_meta = _make_job_meta(
+                tmux_info,
+                backend="claude_bg", bg_id=matched_bg, attach_bg_id=matched_bg, session_id=final_sid,
+                launch_identity_unverified=not bool(matched_bg), name=matched_name, kind=matched_kind,
+                claude_settings_file=claude_settings_file, stdout_jsonl=str(jsonl) if jsonl else "",
             )
-            job_meta: dict[str, Any] = {
-                "job_id": job_id,
-                "wave": wave,
-                "label": label or win_name,
-                "track": track,
-                "harness": "claude",
-                "backend": "claude_bg",
-                "role_name": role_name,
-                "mode": "write",
-                "workdir": str(workdir),
-                "branch": branch,
-                "sandbox": sandbox,
-                "pid": 0,
-                "child_pgid": 0,
-                "spawn_token": spawn_token,
-                "bg_id": matched_bg,
-                "attach_bg_id": matched_bg,
-                "session_id": final_sid,
-                "launch_identity_unverified": not bool(matched_bg),
-                "name": matched_name,
-                "kind": matched_kind,
-                "model": display_model,
-                "cli_model": cli_model,
-                "reasoning_effort": reasoning_effort,
-                "provider_id": prov_id,
-                "provider_name": prov_name,
-                "provider_base_url": prov_url,
-                "runtime_dir": runtime_dir,
-                "claude_settings_file": claude_settings_file,
-                "fallback_providers": list(fallback_providers or []),
-                "dispatch_ts": dispatch_ts,
-                "baseline_log_path": cc_base_log_path,
-                "baseline_log_offset": cc_base_log_off,
-                "stdout_jsonl": str(jsonl) if jsonl else "",
-                "prompt_file": str(prompt_file),
-                "tmux_session": tmux_info.get("tmux_session", ""),
-                "tmux_window_index": tmux_info.get("tmux_window_index"),
-                "tmux_window_id": tmux_info.get("tmux_window_id", ""),
-                "tmux_window_name": tmux_info.get("tmux_window_name", ""),
-                "tmux_pane_id": tmux_info.get("tmux_pane_id", ""),
-                "tmux_pane_pid": tmux_info.get("tmux_pane_pid", 0),
-                "tmux_target": tmux_info.get("tmux_target", ""),
-                "explicit_tmux_session": explicit_tmux,
-                "status": "RUNNING",
-                "started_at": now_iso(),
-            }
-            job_meta.update({k: v for k, v in extra.items() if k != "fast_test"})
             launched_meta = job_meta
             committed, updated_manifest = _commit_started_job(
-                repo,
-                run_dir,
-                job_meta,
-                harness="claude",
-                spawn_token=spawn_token,
-                session_id=final_sid,
-                model=display_model,
-                bg_id=matched_bg,
-                name=matched_name,
-                kind=matched_kind,
-                log_path=str(jsonl) if jsonl else "",
-                dispatch_ts=dispatch_ts,
+                repo, run_dir, job_meta,
+                harness="claude", spawn_token=spawn_token, session_id=final_sid, model=display_model,
+                bg_id=matched_bg, name=matched_name, kind=matched_kind,
+                log_path=str(jsonl) if jsonl else "", dispatch_ts=dispatch_ts,
                 tmux_sess=tmux_info.get("tmux_session", "") or (tmux_sess if explicit_tmux else ""),
                 force=force_commit,
             )
         except BaseException as exc:
-            # Post-launch failure: stop the already-launched Claude worker (or verify uncertain launch if no handle!).
-            # Invariant (#1): shield teardown with _SyncSignalGuard AND attach `_harness_loop_spawn_state` even if a
-            # second KeyboardInterrupt/BaseException interrupts teardown, so callers NEVER mark CANCELLED or release claim!
-            try:
-                with _SyncSignalGuard():
-                    if launched_meta is not None:
-                        stop_ok, _, stop_err = _stop_job_worker_checked(
-                            launched_meta, "claude", workdir, str(launched_meta.get("session_id") or "")
-                        )
-                    else:
-                        stop_ok, stop_err = _mark_slot_cancel_and_verify_uncertain_launch(
-                            repo,
-                            run_dir,
-                            workdir,
-                            job_id=job_id,
-                            spawn_token=spawn_token,
-                            harness="claude",
-                            backend="claude_bg",
-                            sid=sid,
-                            session_name=session_name,
-                            pre_existing_claude_ids=pre_existing_claude_ids,
-                            pre_claude_snapshot_ok=pre_claude_snapshot_ok,
-                        )
-                    if stop_ok:
-                        _release_workdir_writer_claim(repo, workdir, job_id=job_id, spawn_token=spawn_token)
-                        if runtime_dir:
-                            pf.release_runtime_lease(runtime_dir, job_id=job_id)
-            except BaseException as inner_exc:
-                setattr(
-                    inner_exc,
-                    "_harness_loop_spawn_state",
-                    {
-                        "launched": True,
-                        "stopped_ok": False,
-                        "stop_error": f"teardown interrupted: {inner_exc!r}",
-                        "job_meta": launched_meta,
-                    },
-                )
-                raise
-            setattr(
-                exc,
-                "_harness_loop_spawn_state",
-                {
-                    "launched": True,
-                    "stopped_ok": stop_ok,
-                    "stop_error": stop_err,
-                    "job_meta": launched_meta,
-                },
-            )
+            _teardown_on_error(exc, launched_meta=launched_meta, fallback_meta=None, backend="claude_bg", uncertain_kwargs=cc_uncertain_kw)
             raise
         if not committed:
-            try:
-                with _SyncSignalGuard():
-                    stop_ok, _, stop_err = _stop_job_worker_checked(job_meta, "claude", workdir, final_sid)
-            except BaseException as inner_exc:
-                setattr(
-                    inner_exc,
-                    "_harness_loop_spawn_state",
-                    {
-                        "launched": True,
-                        "stopped_ok": False,
-                        "stop_error": f"mid-spawn abort teardown interrupted: {inner_exc!r}",
-                        "job_meta": job_meta,
-                    },
-                )
-                raise
-            if stop_ok:
-                _cancel_reserved_dispatch_slot(
-                    repo, run_dir, job_id=job_id, spawn_token=spawn_token,
-                    final_status="STOPPED", job_updates=job_meta,
-                )
-                _release_workdir_writer_claim(repo, workdir, job_id=job_id, spawn_token=spawn_token)
-                if runtime_dir:
-                    pf.release_runtime_lease(runtime_dir, job_id=job_id)
-            else:
-                _cancel_reserved_dispatch_slot(
-                    repo, run_dir, job_id=job_id, spawn_token=spawn_token,
-                    final_status="STOP_FAILED", job_updates=job_meta,
-                )
-            return {
-                "ok": False,
-                "launched": True,
-                "aborted_mid_spawn": True,
-                "stopped_ok": stop_ok,
-                "stop_error": stop_err,
-                "returncode": 2,
-                "stderr": "run transitioned to ABORTING/ABORTED/DONE during spawn",
-                "stdout": "",
-                "job_id": job_id,
-                "job_meta": job_meta,
-            }
+            return _abort_uncommitted(job_meta, sid_val=final_sid)
         return {
-            "ok": True,
-            "job_meta": job_meta,
-            "updated_manifest": updated_manifest,
-            "tmux_info": tmux_info,
-            "argv": argv,
-            "use_ultracode": use_ultracode,
+            "ok": True, "job_meta": job_meta, "updated_manifest": updated_manifest,
+            "tmux_info": tmux_info, "argv": argv, "use_ultracode": use_ultracode,
         }
 
     # codex / agy / generic background worker: ALWAYS use `_run-job` wrapper (with or without tmux)
-    w_base_log_path = str(extra.get("baseline_log_path") or "")
-    w_base_log_off = int(extra.get("baseline_log_offset") or 0)
-    if sid and not w_base_log_path:
-        w_base_log_path, w_base_log_off = _extract_job_log_offset(to_harness, workdir, sid, None)
-    dispatch_ts = round(time.time(), 3)
-    tmux_info = {}
-    spec_payload = {
-        "job_id": job_id,
-        "wave": wave or "-",
-        "label": label or win_name,
-        "harness": to_harness,
-        "model": display_model,
-        "provider_name": prov_name,
-        "reasoning_effort": reasoning_effort,
-        "mode": "write",
-        "workdir": str(workdir),
-        "branch": branch,
-        "argv": argv,
-        "env_unset": env_unset,
-        "env_unset_prefixes": env_unset_prefixes,
-        "env_overrides": env_overrides,
-        "spawn_token": spawn_token,
-        "runtime_dir": runtime_dir,
-        "repo": str(repo),
-        "run_dir": str(run_dir),
-        "force": force_commit,
-        "require_active_slot": True,
-        "quiet_console": not use_tmux,
-        "prompt_file": str(prompt_file),
-        "stdout_jsonl": str(stdout_log),
-        "raw_reply_file": str(raw_reply_file) if raw_reply_file else "",
-        "last_msg_file": str(last_msg_file),
-        "pid_file": str(pid_file),
-        "exit_file": str(exit_file),
-        "resume_hint": f'cd "{workdir}" && codex resume {sid}' if (to_harness == "codex" and sid) else "",
-    }
+    spec_payload = _build_run_job_spec(
+        job_id=job_id, wave=wave, label=label or win_name, harness=to_harness,
+        model=display_model, provider_name=prov_name, reasoning_effort=reasoning_effort,
+        mode="write", workdir=workdir, branch=branch, argv=argv,
+        env_unset=env_unset, env_unset_prefixes=env_unset_prefixes, env_overrides=env_overrides,
+        spawn_token=spawn_token, runtime_dir=runtime_dir, repo=repo, run_dir=run_dir,
+        force=force_commit, quiet_console=not use_tmux, prompt_file=prompt_file,
+        stdout_log=stdout_log, raw_reply_file=raw_reply_file, last_msg_file=last_msg_file,
+        pid_file=pid_file, exit_file=exit_file,
+        resume_hint=f'cd "{workdir}" && codex resume {sid}' if (to_harness == "codex" and sid) else "",
+    )
     _atomic_write_text(spec_file, json.dumps(spec_payload, ensure_ascii=False, indent=2))
 
-    tracked_pgid = 0
-    wrapper_pid_val = 0
-    wrapper_lstart_val = ""
-    child_lstart_val = ""
     launched_meta_w: dict[str, Any] | None = None
-    try:
-        if use_tmux:
-            tmux_info = _launch_in_tmux(
-                tmux_sess,
-                repo,
-                spec_path=spec_file,
-                win_name=win_name,
-                workdir=workdir,
-                pid_file=pid_file,
-                wait_for_child_pid=True,
-                run_id=run_id_str,
-            )
-            tracked_pid = tmux_info["child_pid"] or tmux_info["tmux_pane_pid"]
-            tracked_pgid = int(tmux_info.get("child_pgid") or 0)
-            wrapper_pid_val = int(tmux_info.get("tmux_pane_pid") or 0)
-            if pid_file.exists():
-                try:
-                    pdata_t = json.loads(pid_file.read_text(encoding="utf-8", errors="replace"))
-                    if isinstance(pdata_t, dict):
-                        wrapper_lstart_val = str(pdata_t.get("wrapper_lstart") or "").strip()
-                        child_lstart_val = str(pdata_t.get("child_lstart") or "").strip()
-                except (OSError, json.JSONDecodeError):
-                    pass
-            if not wrapper_lstart_val and wrapper_pid_val > 0:
-                _, wrapper_lstart_val = _read_pid_lstart(wrapper_pid_val)
-            launched_meta_w = {
-                "job_id": job_id,
-                "harness": to_harness,
-                "mode": "write",
-                "workdir": str(workdir),
-                "pid": tracked_pid,
-                "child_pgid": tracked_pgid,
-                "wrapper_pid": wrapper_pid_val,
-                "wrapper_lstart": wrapper_lstart_val,
-                "child_lstart": child_lstart_val,
-                "pid_file": str(pid_file),
-                "exit_file": str(exit_file),
-                "tmux_window_id": tmux_info.get("tmux_window_id", ""),
-                "tmux_target": tmux_info.get("tmux_target", ""),
-                "spawn_token": spawn_token,
-                "runtime_dir": runtime_dir,
-                "dispatch_ts": dispatch_ts,
-                "baseline_log_path": w_base_log_path,
-                "baseline_log_offset": w_base_log_off,
-            }
-        else:
-            wrapper_proc = subprocess.Popen(
-                [sys.executable, "-B", str(Path(__file__).resolve()), "_run-job", "--spec", str(spec_file)],
-                cwd=str(workdir),
-                env=proc_env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            wrapper_pid_val = wrapper_proc.pid
-            tracked_pid = wrapper_proc.pid
-            _, wrapper_lstart_val = _read_pid_lstart(wrapper_pid_val)
-            launched_meta_w = {
-                "job_id": job_id,
-                "harness": to_harness,
-                "mode": "write",
-                "workdir": str(workdir),
-                "pid": tracked_pid,
-                "child_pgid": tracked_pgid,
-                "wrapper_pid": wrapper_pid_val,
-                "wrapper_lstart": wrapper_lstart_val,
-                "child_lstart": child_lstart_val,
-                "pid_file": str(pid_file),
-                "exit_file": str(exit_file),
-                "spawn_token": spawn_token,
-                "runtime_dir": runtime_dir,
-                "dispatch_ts": dispatch_ts,
-                "baseline_log_path": w_base_log_path,
-                "baseline_log_offset": w_base_log_off,
-            }
-            deadline = time.monotonic() + 2.5
-            while time.monotonic() < deadline:
-                if pid_file.exists():
-                    try:
-                        pdata = json.loads(pid_file.read_text(encoding="utf-8", errors="replace"))
-                        cpid = int(pdata.get("child_pid") or 0)
-                        cpgid = int(pdata.get("child_pgid") or 0)
-                        if pdata.get("wrapper_lstart"):
-                            wrapper_lstart_val = str(pdata.get("wrapper_lstart") or "").strip()
-                            launched_meta_w["wrapper_lstart"] = wrapper_lstart_val
-                        if pdata.get("child_lstart"):
-                            child_lstart_val = str(pdata.get("child_lstart") or "").strip()
-                            launched_meta_w["child_lstart"] = child_lstart_val
-                        if cpid > 0:
-                            tracked_pid = cpid
-                            tracked_pgid = cpgid or cpid
-                            launched_meta_w["pid"] = tracked_pid
-                            launched_meta_w["child_pgid"] = tracked_pgid
-                            break
-                    except (OSError, json.JSONDecodeError, ValueError):
-                        pass
-                if exit_file.exists() or wrapper_proc.poll() is not None:
-                    break
-                time.sleep(0.05)
 
+    def _on_wrapper_popen(wp: subprocess.Popen[bytes]) -> None:
+        nonlocal launched_meta_w
+        _, wl = _read_pid_lstart(wp.pid)
+        launched_meta_w = {
+            "job_id": job_id, "harness": to_harness, "mode": "write", "workdir": str(workdir),
+            "pid": wp.pid, "child_pgid": 0, "wrapper_pid": wp.pid, "wrapper_lstart": wl,
+            "child_lstart": "", "pid_file": str(pid_file), "exit_file": str(exit_file),
+            "spawn_token": spawn_token, "runtime_dir": runtime_dir, "dispatch_ts": dispatch_ts,
+            "baseline_log_path": base_log_path, "baseline_log_offset": base_log_off,
+        }
+
+    try:
+        tmux_info, _, tracked_pid, tracked_pgid, wrapper_pid_val, wrapper_lstart_val, child_lstart_val = _launch_wrapper_process(
+            spec_file,
+            use_tmux=use_tmux, tmux_sess=tmux_sess, repo=repo, win_name=win_name, workdir=workdir,
+            pid_file=pid_file, exit_file=exit_file, run_id=run_id_str, proc_env=proc_env,
+            poll_sec=2.5, read_lstarts=True, on_popen=_on_wrapper_popen,
+        )
+        launched_meta_w = {
+            "job_id": job_id, "harness": to_harness, "mode": "write", "workdir": str(workdir),
+            "pid": tracked_pid, "child_pgid": tracked_pgid, "wrapper_pid": wrapper_pid_val,
+            "wrapper_lstart": wrapper_lstart_val, "child_lstart": child_lstart_val,
+            "pid_file": str(pid_file), "exit_file": str(exit_file),
+            "tmux_window_id": tmux_info.get("tmux_window_id", ""), "tmux_target": tmux_info.get("tmux_target", ""),
+            "spawn_token": spawn_token, "runtime_dir": runtime_dir, "dispatch_ts": dispatch_ts,
+            "baseline_log_path": base_log_path, "baseline_log_offset": base_log_off,
+        }
         if runtime_dir:
             pf.update_runtime_lease(
-                runtime_dir,
-                state="RUNNING",
-                worker_pid=tracked_pid,
-                worker_pgid=tracked_pgid,
-                backend="wrapper",
+                runtime_dir, state="RUNNING", worker_pid=tracked_pid, worker_pgid=tracked_pgid, backend="wrapper",
             )
         _update_workdir_writer_claim(
-            repo,
-            workdir,
-            job_id=job_id,
-            spawn_token=spawn_token,
-            state="RUNNING",
-            pid=tracked_pid,
-            pgid=tracked_pgid,
-            wrapper_pid=wrapper_pid_val,
-            session_id=sid,
-            pid_file=str(pid_file),
-            exit_file=str(exit_file),
+            repo, workdir, job_id=job_id, spawn_token=spawn_token, state="RUNNING",
+            pid=tracked_pid, pgid=tracked_pgid, wrapper_pid=wrapper_pid_val, session_id=sid,
+            pid_file=str(pid_file), exit_file=str(exit_file),
         )
-        job_meta = {
-            "job_id": job_id,
-            "wave": wave,
-            "label": label or win_name,
-            "track": track,
-            "harness": to_harness,
-            "backend": "wrapper",
-            "role_name": role_name,
-            "mode": "write",
-            "workdir": str(workdir),
-            "branch": branch,
-            "sandbox": sandbox,
-            "pid": tracked_pid,
-            "child_pgid": tracked_pgid,
-            "wrapper_pid": wrapper_pid_val,
-            "wrapper_lstart": wrapper_lstart_val,
-            "child_lstart": child_lstart_val,
-            "spawn_token": spawn_token,
-            "session_id": sid,
-            "model": display_model,
-            "cli_model": cli_model,
-            "reasoning_effort": reasoning_effort,
-            "provider_id": prov_id,
-            "provider_name": prov_name,
-            "provider_base_url": prov_url,
-            "runtime_dir": runtime_dir,
-            "fallback_providers": list(fallback_providers or []),
-            "dispatch_ts": dispatch_ts,
-            "baseline_log_path": w_base_log_path,
-            "baseline_log_offset": w_base_log_off,
-            "stdout_jsonl": str(stdout_log),
-            "raw_reply_file": str(raw_reply_file) if raw_reply_file else "",
-            "last_msg_file": str(last_msg_file),
-            "prompt_file": str(prompt_file),
-            "pid_file": str(pid_file),
-            "exit_file": str(exit_file),
-            "tmux_session": tmux_info.get("tmux_session", ""),
-            "tmux_window_index": tmux_info.get("tmux_window_index"),
-            "tmux_window_id": tmux_info.get("tmux_window_id", ""),
-            "tmux_window_name": tmux_info.get("tmux_window_name", ""),
-            "tmux_pane_id": tmux_info.get("tmux_pane_id", ""),
-            "tmux_pane_pid": tmux_info.get("tmux_pane_pid", 0),
-            "tmux_target": tmux_info.get("tmux_target", ""),
-            "explicit_tmux_session": explicit_tmux,
-            "status": "RUNNING",
-            "started_at": now_iso(),
-        }
-        job_meta.update({k: v for k, v in extra.items() if k != "fast_test"})
+        job_meta = _make_job_meta(
+            tmux_info,
+            backend="wrapper", pid=tracked_pid, child_pgid=tracked_pgid, wrapper_pid=wrapper_pid_val,
+            wrapper_lstart=wrapper_lstart_val, child_lstart=child_lstart_val, session_id=sid,
+            stdout_jsonl=str(stdout_log), raw_reply_file=str(raw_reply_file) if raw_reply_file else "",
+            last_msg_file=str(last_msg_file), pid_file=str(pid_file), exit_file=str(exit_file),
+        )
         launched_meta_w = job_meta
         committed, updated_manifest = _commit_started_job(
-            repo,
-            run_dir,
-            job_meta,
-            harness=to_harness,
-            spawn_token=spawn_token,
-            session_id=sid,
-            model=display_model,
+            repo, run_dir, job_meta,
+            harness=to_harness, spawn_token=spawn_token, session_id=sid, model=display_model,
             dispatch_ts=dispatch_ts,
             tmux_sess=tmux_info.get("tmux_session", "") or (tmux_sess if explicit_tmux else ""),
             force=force_commit,
         )
     except BaseException as exc:
-        # Invariant (#1): shield wrapper teardown with _SyncSignalGuard AND attach `_harness_loop_spawn_state` even
-        # if a second KeyboardInterrupt/BaseException interrupts teardown, so callers NEVER mark CANCELLED or drop claim!
-        fallback_jm_w = launched_meta_w or {
-            "job_id": job_id,
-            "raw_reply_file": str(raw_reply_file) if raw_reply_file else "",
+        fallback_jm_w = {
+            "job_id": job_id, "raw_reply_file": str(raw_reply_file) if raw_reply_file else "",
             "last_msg_file": str(last_msg_file),
         }
-        try:
-            with _SyncSignalGuard():
-                if launched_meta_w is not None:
-                    stop_ok, _, stop_err = _stop_job_worker_checked(launched_meta_w, to_harness, workdir, sid)
-                else:
-                    # Lost launch ACK (e.g. tmux new-window timed out after server already opened window):
-                    # trigger cancel_requested Lease-Before-Exec gate and verify no window/process remains!
-                    stop_ok, stop_err = _mark_slot_cancel_and_verify_uncertain_launch(
-                        repo,
-                        run_dir,
-                        workdir,
-                        job_id=job_id,
-                        spawn_token=spawn_token,
-                        harness=to_harness,
-                        backend="wrapper",
-                        tmux_sess=tmux_sess if use_tmux else "",
-                        win_name=win_name if use_tmux else "",
-                        pid_file=pid_file,
-                        sid=sid,
-                    )
-                if stop_ok:
-                    _publish_redacted_reply_file(raw_reply_file, last_msg_file)
-                    _release_workdir_writer_claim(repo, workdir, job_id=job_id, spawn_token=spawn_token)
-                    if runtime_dir:
-                        pf.release_runtime_lease(runtime_dir, job_id=job_id)
-        except BaseException as inner_exc:
-            setattr(
-                inner_exc,
-                "_harness_loop_spawn_state",
-                {
-                    "launched": True,
-                    "stopped_ok": False,
-                    "stop_error": f"teardown interrupted: {inner_exc!r}",
-                    "job_meta": fallback_jm_w,
-                },
-            )
-            raise
-        setattr(
-            exc,
-            "_harness_loop_spawn_state",
-            {
-                "launched": True,
-                "stopped_ok": stop_ok,
-                "stop_error": stop_err,
-                "job_meta": fallback_jm_w,
-            },
+        _teardown_on_error(
+            exc, launched_meta=launched_meta_w, fallback_meta=fallback_jm_w, backend="wrapper",
+            publish_reply=True,
+            uncertain_kwargs={"tmux_sess": tmux_sess if use_tmux else "", "win_name": win_name if use_tmux else "", "pid_file": pid_file},
         )
         raise
     if not committed:
-        try:
-            with _SyncSignalGuard():
-                stop_ok, _, stop_err = _stop_job_worker_checked(job_meta, to_harness, workdir, sid)
-        except BaseException as inner_exc:
-            setattr(
-                inner_exc,
-                "_harness_loop_spawn_state",
-                {
-                    "launched": True,
-                    "stopped_ok": False,
-                    "stop_error": f"mid-spawn abort teardown interrupted: {inner_exc!r}",
-                    "job_meta": job_meta,
-                },
-            )
-            raise
-        if stop_ok:
-            _publish_redacted_reply_file(raw_reply_file, last_msg_file)
-            _cancel_reserved_dispatch_slot(
-                repo, run_dir, job_id=job_id, spawn_token=spawn_token,
-                final_status="STOPPED", job_updates=job_meta,
-            )
-            _release_workdir_writer_claim(repo, workdir, job_id=job_id, spawn_token=spawn_token)
-            if runtime_dir:
-                pf.release_runtime_lease(runtime_dir, job_id=job_id)
-        else:
-            _cancel_reserved_dispatch_slot(
-                repo, run_dir, job_id=job_id, spawn_token=spawn_token,
-                final_status="STOP_FAILED", job_updates=job_meta,
-            )
-        return {
-            "ok": False,
-            "launched": True,
-            "aborted_mid_spawn": True,
-            "stopped_ok": stop_ok,
-            "stop_error": stop_err,
-            "returncode": 2,
-            "stderr": "run transitioned to ABORTING/ABORTED/DONE during spawn",
-            "stdout": "",
-            "job_id": job_id,
-            "job_meta": job_meta,
-        }
+        return _abort_uncommitted(job_meta, sid_val=sid, publish_reply=True)
     return {
-        "ok": True,
-        "job_meta": job_meta,
-        "updated_manifest": updated_manifest,
-        "tmux_info": tmux_info,
-        "argv": argv,
-        "use_ultracode": use_ultracode,
+        "ok": True, "job_meta": job_meta, "updated_manifest": updated_manifest,
+        "tmux_info": tmux_info, "argv": argv, "use_ultracode": use_ultracode,
     }
 
 
@@ -10320,11 +8574,7 @@ def _wait_for_wrapper_exit_with_signals(
         if guard.signum:
             # Stop the entire worker group BEFORE restoring signal handlers so a second Ctrl-C never aborts cleanup!
             stop_ok, _, _ = _stop_job_worker_checked(job_meta, harness, workdir, sid)
-            if wrapper_proc is not None:
-                try:
-                    wrapper_proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    pass
+            _wait_proc_quiet(wrapper_proc)
             return None, guard.signum, stop_ok
         return exit_data, 0, True
     finally:
@@ -10443,16 +8693,335 @@ def _evaluate_consult_round_cap(
     }
 
 
+def _run_sync_wrapper_session(
+    *,
+    is_consult: bool,
+    repo: Path,
+    run_dir: Path,
+    manifest: dict[str, Any],
+    workdir: Path,
+    branch: str,
+    harness: str,
+    job_id: str,
+    wave: str,
+    label: str,
+    win_name: str,
+    track: str,
+    role_name: str,
+    sandbox: str,
+    display_model: str,
+    reasoning_effort: str,
+    provider_summary: dict[str, Any] | None,
+    runtime_info: dict[str, Any],
+    next_env: dict[str, str],
+    spawn_token: str,
+    sid: str,
+    argv: list[str],
+    use_tmux: bool,
+    tmux_sess: str,
+    explicit_tmux: bool,
+    timeout_sec: int,
+    force: bool,
+    prompt_file: Path,
+    stdout_log: Path,
+    raw_reply_file: Path | None,
+    public_reply_file: Path,
+    pid_file: Path,
+    exit_file: Path,
+    spec_file: Path,
+    input_sid_is_known_write: bool = False,
+    is_rework: bool = False,
+    on_committed: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """Unified synchronous `_run-job` wrapper lifecycle shared by `cmd_consult` and `cmd_delegate --sync`."""
+    env_unset, env_unset_prefixes, env_overrides, proc_env = _build_worker_env(next_env, runtime_info, spawn_token)
+    rt_dir_str = str(runtime_info.get("runtime_dir") or "")
+    mode = "consult" if is_consult else "write"
+    tmux_sess_arg = tmux_sess if use_tmux else ""
+    tmux_info: dict[str, Any] = {}
+    returncode = 1
+    stdout_text = stderr_text = delivery_head_full = ""
+    job_meta: dict[str, Any] = {}
+    wrapper_proc: subprocess.Popen[bytes] | None = None
+    worker_still_running = launch_attempted = False
+    starting_meta: dict[str, Any] = {}
+    pub_ok, pub_err = True, ""
+
+    def _record_meta(jm: dict[str, Any]) -> None:
+        _record_job_in_manifest(repo, run_dir, jm, harness=harness, model=display_model, tmux_sess=tmux_sess_arg)
+
+    def _emit_interrupt(sig: int, stopped: bool, *, dispatched: bool = True) -> dict[str, Any]:
+        payload: dict[str, Any] = {"ok": False, "job_id": job_id, "stopped": stopped, "interrupted_signal": sig}
+        if not is_consult:
+            payload["dispatched"] = dispatched
+            if dispatched:
+                payload["background"] = False
+        print(json.dumps(payload, ensure_ascii=False))
+        return {"early_rc": 128 + sig}
+
+    with _SyncSignalGuard() as sig_guard:
+        try:
+            if is_consult:
+                starting_meta = {
+                    "job_id": job_id, "wave": "consult", "label": label, "harness": harness,
+                    "backend": "wrapper", "role_name": "advisor", "mode": "consult", "sandbox": "read-only",
+                    "workdir": str(workdir), "branch": branch, "pid": 0, "child_pgid": 0, "wrapper_pid": 0,
+                    "launcher_pid": os.getpid(), "spawn_token": spawn_token, "model": display_model,
+                    "provider_id": (provider_summary or {}).get("id") or "",
+                    "provider_name": (provider_summary or {}).get("name") or "",
+                    "runtime_dir": rt_dir_str, "stdout_jsonl": str(stdout_log),
+                    "raw_reply_file": str(raw_reply_file) if raw_reply_file else "",
+                    "last_msg_file": str(public_reply_file), "prompt_file": str(prompt_file),
+                    "pid_file": str(pid_file), "exit_file": str(exit_file),
+                    "input_session_id": sid, "reused_write_session": input_sid_is_known_write,
+                    "status": "STARTING", "started_at": now_iso(),
+                }
+                _record_meta(starting_meta)
+                if sig_guard.signum:
+                    _cancel_reserved_dispatch_slot(repo, run_dir, job_id=job_id, spawn_token=spawn_token, final_status="CANCELLED")
+                    return _emit_interrupt(sig_guard.signum, True, dispatched=False)
+            elif sig_guard.signum or _is_dispatch_slot_cancelled(run_dir, job_id=job_id, spawn_token=spawn_token, force=force):
+                _cancel_reserved_dispatch_slot(
+                    repo, run_dir, job_id=job_id, spawn_token=spawn_token, rollback_round=is_rework, final_status="CANCELLED",
+                )
+                if sig_guard.signum:
+                    return _emit_interrupt(sig_guard.signum, True, dispatched=False)
+                print(json.dumps({"ok": False, "dispatched": False, "reason": "run_aborted_during_spawn", "job_id": job_id}, ensure_ascii=False))
+                return {"early_rc": 2}
+
+            spec_payload = _build_run_job_spec(
+                job_id=job_id, wave="consult" if is_consult else wave, label=label, harness=harness,
+                model=display_model, provider_name=(provider_summary or {}).get("name") or "",
+                reasoning_effort=reasoning_effort, mode=mode, workdir=workdir, branch=branch, argv=argv,
+                env_unset=env_unset, env_unset_prefixes=env_unset_prefixes, env_overrides=env_overrides,
+                spawn_token=spawn_token, runtime_dir=rt_dir_str, repo=repo, run_dir=run_dir,
+                force=True if is_consult else force, quiet_console=not use_tmux, prompt_file=prompt_file,
+                stdout_log=stdout_log, raw_reply_file=raw_reply_file, last_msg_file=public_reply_file,
+                pid_file=pid_file, exit_file=exit_file,
+                resume_hint=f'cd "{workdir}" && codex resume {sid}' if (is_consult and harness == "codex" and sid) else "",
+            )
+            _atomic_write_text(spec_file, json.dumps(spec_payload, ensure_ascii=False, indent=2))
+            launch_attempted = True
+            worker_still_running = True
+            proc_box: list[subprocess.Popen[bytes] | None] = [None]
+            try:
+                tmux_info, wrapper_proc, t_pid, t_pgid, w_pid, _, _ = _launch_wrapper_process(
+                    spec_file,
+                    use_tmux=use_tmux, tmux_sess=tmux_sess, repo=repo, win_name=win_name, workdir=workdir,
+                    pid_file=pid_file, exit_file=exit_file, run_id=str(manifest.get("run_id") or run_dir.name),
+                    proc_env=proc_env, poll_sec=2.0, cancel_check=lambda: bool(sig_guard.signum),
+                    on_popen=lambda p: proc_box.__setitem__(0, p),
+                )
+            except BaseException:
+                if proc_box[0] is not None:
+                    wrapper_proc = proc_box[0]
+                    raise
+                stop_u, _ = _mark_slot_cancel_and_verify_uncertain_launch(
+                    repo, run_dir, workdir,
+                    job_id=job_id, spawn_token=spawn_token, harness=harness, backend="wrapper",
+                    tmux_sess=tmux_sess if use_tmux else "", win_name=win_name if use_tmux else "",
+                    pid_file=pid_file, sid=sid,
+                )
+                worker_still_running = not stop_u
+                uncertain_upd = starting_meta if is_consult else {
+                    "raw_reply_file": str(raw_reply_file) if raw_reply_file else "",
+                    "last_msg_file": str(public_reply_file),
+                }
+                _cancel_reserved_dispatch_slot(
+                    repo, run_dir, job_id=job_id, spawn_token=spawn_token,
+                    final_status="STOPPED" if stop_u else "STOP_FAILED", job_updates=uncertain_upd,
+                )
+                raise
+
+            job_meta = {
+                "job_id": job_id, "wave": "consult" if is_consult else wave, "label": label,
+                "harness": harness, "backend": "wrapper", "role_name": role_name, "mode": mode,
+                "sandbox": sandbox, "workdir": str(workdir), "branch": branch,
+                "pid": t_pid, "child_pgid": t_pgid, "wrapper_pid": w_pid, "spawn_token": spawn_token,
+                "model": display_model, "provider_id": (provider_summary or {}).get("id") or "",
+                "provider_name": (provider_summary or {}).get("name") or "", "runtime_dir": rt_dir_str,
+                "stdout_jsonl": str(stdout_log),
+                "raw_reply_file": str(raw_reply_file) if raw_reply_file else "",
+                "last_msg_file": str(public_reply_file), "prompt_file": str(prompt_file),
+                "pid_file": str(pid_file), "exit_file": str(exit_file),
+                "tmux_session": tmux_info.get("tmux_session", "") if is_consult else tmux_sess_arg,
+                "tmux_window_index": tmux_info.get("tmux_window_index"),
+                "tmux_window_id": tmux_info.get("tmux_window_id", ""),
+                "tmux_window_name": win_name if use_tmux else "",
+                "tmux_pane_id": tmux_info.get("tmux_pane_id", ""),
+                "tmux_target": tmux_info.get("tmux_target", ""),
+                "explicit_tmux_session": explicit_tmux if use_tmux else False,
+                "status": "RUNNING", "started_at": now_iso(),
+            }
+            if is_consult:
+                job_meta["input_session_id"] = sid
+                job_meta["reused_write_session"] = input_sid_is_known_write
+            else:
+                job_meta["track"] = track
+
+            if sig_guard.signum:
+                stop_ok_i, _, _ = _stop_job_worker_checked(job_meta, harness, workdir, sid)
+                _wait_proc_quiet(wrapper_proc)
+                if stop_ok_i:
+                    _publish_redacted_reply_file(raw_reply_file, public_reply_file)
+                worker_still_running = not stop_ok_i
+                final_st_i = "STOPPED" if stop_ok_i else "STOP_FAILED"
+                if is_consult:
+                    job_meta["status"] = final_st_i
+                    job_meta["finished_at"] = now_iso()
+                    _record_meta(job_meta)
+                else:
+                    _cancel_reserved_dispatch_slot(
+                        repo, run_dir, job_id=job_id, spawn_token=spawn_token,
+                        final_status=final_st_i, job_updates=job_meta,
+                    )
+                return _emit_interrupt(sig_guard.signum, stop_ok_i)
+
+            if rt_dir_str:
+                pf.update_runtime_lease(
+                    rt_dir_str, expected_job_id=job_id, state="RUNNING",
+                    worker_pid=t_pid, worker_pgid=t_pgid, wrapper_pid=w_pid,
+                )
+            if is_consult:
+                _record_meta(job_meta)
+            else:
+                _update_workdir_writer_claim(
+                    repo, workdir, job_id=job_id, spawn_token=spawn_token, state="RUNNING",
+                    pid=t_pid, pgid=t_pgid, wrapper_pid=w_pid, pid_file=str(pid_file), exit_file=str(exit_file),
+                )
+                committed_s, _ = _commit_started_job(
+                    repo, run_dir, job_meta, harness=harness, spawn_token=spawn_token,
+                    model=display_model, tmux_sess=tmux_sess_arg, force=force,
+                )
+                if not committed_s:
+                    stop_ok, _, _ = _stop_job_worker_checked(job_meta, harness, workdir, sid)
+                    _wait_proc_quiet(wrapper_proc)
+                    worker_still_running = not stop_ok
+                    _cancel_reserved_dispatch_slot(
+                        repo, run_dir, job_id=job_id, spawn_token=spawn_token,
+                        final_status="STOPPED" if stop_ok else "STOP_FAILED", job_updates=job_meta,
+                    )
+                    print(json.dumps({"ok": False, "dispatched": False, "reason": "run_aborted_during_spawn", "job_id": job_id}, ensure_ascii=False))
+                    return {"early_rc": 2}
+                if on_committed is not None:
+                    on_committed()
+
+            deadline = time.monotonic() + max(int(timeout_sec), 1)
+            exit_data, int_sig, int_stopped = _wait_for_wrapper_exit_with_signals(
+                job_meta, harness=harness, workdir=workdir, sid=sid, deadline=deadline,
+                wrapper_proc=wrapper_proc, poll_interval=0.15 if use_tmux else 0.08, sig_guard=sig_guard,
+            )
+            if int_sig:
+                if int_stopped:
+                    _publish_redacted_reply_file(raw_reply_file, public_reply_file)
+                worker_still_running = not int_stopped
+                job_meta["status"] = "STOPPED" if int_stopped else "STOP_FAILED"
+                job_meta["finished_at"] = now_iso()
+                _record_meta(job_meta)
+                return _emit_interrupt(int_sig, int_stopped)
+            if exit_data is None:
+                stop_ok, _, _ = _stop_job_worker_checked(job_meta, harness, workdir, sid)
+                _wait_proc_quiet(wrapper_proc)
+                if stop_ok:
+                    _publish_redacted_reply_file(raw_reply_file, public_reply_file)
+                worker_still_running = not stop_ok
+                is_to = time.monotonic() >= deadline
+                job_meta["status"] = "TIMEOUT" if is_to else "PROCESS_EXITED_FAILED"
+                job_meta["finished_at"] = now_iso()
+                _record_meta(job_meta)
+                if is_consult:
+                    err_msg = f"consult timeout after {timeout_sec}s" if is_to else "consult wrapper exited without exit_file"
+                    print(json.dumps({"ok": False, "job_id": job_id, "tmux_target": tmux_info.get("tmux_target"), "stopped": stop_ok, "error": err_msg}, ensure_ascii=False))
+                else:
+                    err_msg = f"delegate timeout after {timeout_sec}s" if is_to else "wrapper exited without exit_file"
+                    print(json.dumps({"ok": False, "dispatched": True, "background": False, "job_id": job_id, "stopped": stop_ok, "error": err_msg}, ensure_ascii=False))
+                return {"early_rc": 1}
+
+            _wait_proc_quiet(wrapper_proc)
+            worker_still_running = (exit_data.get("group_stopped", True) is False) or (
+                wrapper_proc is not None and wrapper_proc.poll() is None
+            )
+            returncode = 0 if _exit_data_is_clean_completed(exit_data) else (int(exit_data.get("exit_code", 1)) or 1)
+            if not is_consult:
+                delivery_head_full = str(exit_data.get("head_commit_full") or "").strip() or _read_head_if_claim_owned(
+                    repo, workdir, job_id=job_id, spawn_token=spawn_token
+                )
+            stdout_text, stderr_text, returncode = _read_strict_stdio(stdout_log, returncode)
+            if not is_consult:
+                m_base_sync = str(manifest.get("base_commit_full") or manifest.get("base_commit") or "").strip()
+                if returncode == 0 and m_base_sync and m_base_sync != "NO_GIT" and not delivery_head_full:
+                    returncode = 1
+                    err_hd = "Git write job could not bind a verified delivery_commit_full (writer claim lost or HEAD unreadable)"
+                    stderr_text = f"{stderr_text}\n{err_hd}".strip() if stderr_text else err_hd
+                    if job_meta:
+                        job_meta["delivery_commit_unverified"] = True
+            job_meta["exit_code"] = returncode
+            job_meta["finished_at"] = exit_data.get("finished_at") or now_iso()
+        except BaseException:
+            # Invariant (#5/#2): stop live worker if launched, else roll back pre-launch STARTING slot!
+            if worker_still_running:
+                stop_target = job_meta if job_meta else {
+                    "job_id": job_id, "harness": harness, "backend": "wrapper", "workdir": str(workdir),
+                    "pid_file": str(pid_file), "wrapper_pid": wrapper_proc.pid if wrapper_proc is not None else 0,
+                    "tmux_window_id": tmux_info.get("tmux_window_id", ""), "tmux_target": tmux_info.get("tmux_target", ""),
+                    "spawn_token": spawn_token,
+                    "raw_reply_file": str(raw_reply_file) if raw_reply_file else "",
+                    "last_msg_file": str(public_reply_file),
+                }
+                stop_ok_ex, _, _ = _stop_job_worker_checked(stop_target, harness, workdir, sid)
+                _wait_proc_quiet(wrapper_proc)
+                worker_still_running = not stop_ok_ex
+                try:
+                    final_st_ex = "STOPPED" if stop_ok_ex else "STOP_FAILED"
+                    if is_consult:
+                        stop_target["status"] = final_st_ex
+                        stop_target["finished_at"] = now_iso()
+                        _record_meta(stop_target)
+                    else:
+                        _cancel_reserved_dispatch_slot(
+                            repo, run_dir, job_id=job_id, spawn_token=spawn_token,
+                            final_status=final_st_ex, job_updates=stop_target,
+                        )
+                except Exception:
+                    pass
+            elif not launch_attempted:
+                try:
+                    _cancel_reserved_dispatch_slot(
+                        repo, run_dir, job_id=job_id, spawn_token=spawn_token,
+                        rollback_round=(not is_consult and is_rework), final_status="CANCELLED",
+                        job_updates=(starting_meta or None) if is_consult else None,
+                    )
+                except Exception:
+                    pass
+            raise
+        finally:
+            if not worker_still_running:
+                pub_ok, pub_err = _publish_redacted_reply_file(raw_reply_file, public_reply_file)
+                if not is_consult:
+                    _release_workdir_writer_claim(repo, workdir, job_id=job_id, spawn_token=spawn_token)
+                if rt_dir_str:
+                    pf.release_runtime_lease(rt_dir_str, job_id=job_id)
+                    try:
+                        pf.cleanup_runtime_dir(rt_dir_str)
+                        if job_meta and not Path(rt_dir_str).exists():
+                            job_meta["runtime_dir"] = ""
+                    except (OSError, ValueError):
+                        pass
+
+    effective_reply_file, stderr_text, returncode = _validate_and_redact_public_reply(
+        public_reply_file, pub_ok=pub_ok, pub_err=pub_err, stderr_text=stderr_text, returncode=returncode
+    )
+    return {
+        "early_rc": None, "job_meta": job_meta, "tmux_info": tmux_info, "returncode": returncode,
+        "stdout_text": stdout_text, "stderr_text": stderr_text,
+        "effective_reply_file": effective_reply_file, "delivery_head_full": delivery_head_full,
+    }
+
+
 def cmd_consult(args: argparse.Namespace) -> int:
     ok_depth, depth, next_env = check_recursion_depth(args.allow_nested)
     if not ok_depth:
-        print(
-            json.dumps(
-                {"ok": False, "reason": "max_recursion_depth", "depth": depth},
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        _emit_json({"ok": False, "reason": "max_recursion_depth", "depth": depth})
         return 2
 
     repo = Path(args.repo).resolve()
@@ -10474,51 +9043,31 @@ def cmd_consult(args: argparse.Namespace) -> int:
     )
 
     cap_info = _evaluate_consult_round_cap(
-        manifest,
-        to_harness=args.to,
-        workdir=workdir,
-        branch=branch,
+        manifest, to_harness=args.to, workdir=workdir, branch=branch,
         explicit_max=getattr(args, "max_consult_rounds", None),
         explicit_scope=getattr(args, "review_scope", "auto") or "auto",
     )
     if cap_info["exceeded"] and not args.dry_run and not getattr(args, "force", False):
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "exit_reason_code": "MAX_CONSULT_ROUNDS",
-                    "review_scope": cap_info["review_scope"],
-                    "consult_rounds": cap_info["consult_rounds"],
-                    "max_consult_rounds": cap_info["max_consult_rounds"],
-                    "branch": branch,
-                    "workdir": str(workdir),
-                    "error": (
-                        f"Consult review cap reached ({cap_info['consult_rounds']}/{cap_info['max_consult_rounds']} "
-                        f"for scope={cap_info['review_scope']} on branch {branch}). "
-                        "Stop opening new review rounds, adjudicate remaining items against the delivery spec "
-                        "(or record as TECH-DEBT), and escalate to the user before passing --force."
-                    ),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        _emit_json({
+            "ok": False, "exit_reason_code": "MAX_CONSULT_ROUNDS",
+            "review_scope": cap_info["review_scope"], "consult_rounds": cap_info["consult_rounds"],
+            "max_consult_rounds": cap_info["max_consult_rounds"], "branch": branch, "workdir": str(workdir),
+            "error": (
+                f"Consult review cap reached ({cap_info['consult_rounds']}/{cap_info['max_consult_rounds']} "
+                f"for scope={cap_info['review_scope']} on branch {branch}). "
+                "Stop opening new review rounds, adjudicate remaining items against the delivery spec "
+                "(or record as TECH-DEBT), and escalate to the user before passing --force."
+            ),
+        })
         return 2
 
     model = resolve_harness_model(manifest, args.to, args.model)
     reasoning_effort = resolve_harness_effort(args.to, getattr(args, "reasoning_effort", "") or "", model=model)
-
     if args.to not in HARNESSES:
         return v2_cli.consult_registered_member(
-            args,
-            repo,
-            run_dir,
-            workdir,
-            prompt_text,
+            args, repo, run_dir, workdir, prompt_text,
             helpers={"append_event": append_event},
-            resolved_model=model,
-            resolved_effort=reasoning_effort,
-            task_preview=raw_user_prompt[:300],
+            resolved_model=model, resolved_effort=reasoning_effort, task_preview=raw_user_prompt[:300],
         )
 
     if getattr(args, "attach_diff", False) and not args.dry_run:
@@ -10529,17 +9078,11 @@ def cmd_consult(args: argparse.Namespace) -> int:
     consult_before_snap: dict[str, Any] | None = (
         None if (args.dry_run or getattr(args, "skip_tamper_check", False)) else wops_mod.snapshot_workspace(workdir)
     )
-    # Consult defaults to a fresh read-only session unless --session-id is explicitly requested
     sid = (args.session_id or "").strip()
-    ts_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
-    rand4 = secrets.token_hex(2)
-    job_id = f"consult-{args.to}-{ts_tag}-{rand4}"
+    job_id = f"consult-{args.to}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
     jobs_dir = run_dir / JOBS_DIR
-    reply_file = jobs_dir / f"{job_id}-reply.md"
-    stdout_log = jobs_dir / f"{job_id}.jsonl"
-    pid_file = jobs_dir / f"{job_id}.pid.json"
-    exit_file = jobs_dir / f"{job_id}.exit.json"
-    spec_file = jobs_dir / f"{job_id}.spec.json"
+    reply_file, stdout_log = jobs_dir / f"{job_id}-reply.md", jobs_dir / f"{job_id}.jsonl"
+    pid_file, exit_file, spec_file = jobs_dir / f"{job_id}.pid.json", jobs_dir / f"{job_id}.exit.json", jobs_dir / f"{job_id}.spec.json"
     prompt_file = run_dir / f"CONSULT-{job_id}.md"
 
     if not args.dry_run and not harness_bin(args.to):
@@ -10554,523 +9097,94 @@ def cmd_consult(args: argparse.Namespace) -> int:
     win_name = sanitize_tmux_name(getattr(args, "label", "") or f"c-{args.to}", max_len=18)
 
     provider_summary, runtime_info = _resolve_provider_runtime_for_job(
-        manifest,
-        args.to,
-        str(manifest.get("slug") or repo.name),
-        job_id,
-        workdir,
-        repo=repo,
-        explicit_provider=getattr(args, "provider", "") or "",
-        dry_run=bool(args.dry_run),
-        backend="wrapper",
-        pid_file=str(pid_file),
+        manifest, args.to, str(manifest.get("slug") or repo.name), job_id, workdir, repo=repo,
+        explicit_provider=getattr(args, "provider", "") or "", dry_run=bool(args.dry_run),
+        backend="wrapper", pid_file=str(pid_file),
     )
     rt_dir_str = str(runtime_info.get("runtime_dir") or "")
     raw_reply_file: Path | None = None
-
-    def _cleanup_consult_prelaunch_artifacts() -> None:
-        if raw_reply_file is not None:
-            pf.cleanup_private_reply_path(raw_reply_file)
-        if rt_dir_str:
-            pf.release_runtime_lease(rt_dir_str, job_id=job_id)
-            try:
-                pf.cleanup_runtime_dir(rt_dir_str)
-            except (OSError, ValueError):
-                pass
-
     try:
         raw_reply_file = (
             pf.get_private_reply_path(str(manifest.get("run_id") or run_dir.name), job_id, "reply.raw.tmp")
-            if (not args.dry_run and args.to == "codex")
-            else None
+            if (not args.dry_run and args.to == "codex") else None
         )
         cli_model = model if (args.model or not provider_summary) else ""
         display_model = cli_model or (provider_summary.get("model") if provider_summary else "") or ""
-
         argv = build_consult_argv(
-            args.to,
-            workdir,
-            prompt_text,
-            model=cli_model,
-            session_id=sid,
+            args.to, workdir, prompt_text, model=cli_model, session_id=sid,
             reply_file=reply_file if (args.dry_run or raw_reply_file is None) else raw_reply_file,
             reasoning_effort=reasoning_effort,
-            claude_settings_file=str(runtime_info.get("settings_file") or ""),
-            timeout=int(args.timeout),
+            claude_settings_file=str(runtime_info.get("settings_file") or ""), timeout=int(args.timeout),
         )
     except BaseException:
         if not args.dry_run:
-            _cleanup_consult_prelaunch_artifacts()
+            _cleanup_job_runtime(rt_dir_str, job_id, raw_reply_file=raw_reply_file)
         raise
 
-    # --dry-run must have strictly ZERO disk or ledger side effects
     if args.dry_run:
-        out = {
-            "ok": True,
-            "dry_run": True,
-            "job_id": job_id,
-            "from": args.from_role,
-            "to": args.to,
-            "workdir": str(workdir),
-            "branch": branch,
-            "tmux": use_tmux,
-            "tmux_session": tmux_sess if use_tmux else "",
-            "model": display_model,
-            "provider": provider_summary,
-            "reasoning_effort": reasoning_effort,
-            "session_id": sid,
-            "argv": argv,
-            "dialogue_md": str(run_dir / DIALOGUE_FILE),
-        }
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        _emit_json({
+            "ok": True, "dry_run": True, "job_id": job_id, "from": args.from_role, "to": args.to,
+            "workdir": str(workdir), "branch": branch, "tmux": use_tmux,
+            "tmux_session": tmux_sess if use_tmux else "", "model": display_model,
+            "provider": provider_summary, "reasoning_effort": reasoning_effort,
+            "session_id": sid, "argv": argv, "dialogue_md": str(run_dir / DIALOGUE_FILE),
+        })
         return 0
 
-    # Invariant (#4): determine write-session provenance BEFORE launch so early exits (SIGINT/TIMEOUT/error)
-    # ALSO preserve `reused_write_session` & `input_session_id` and NEVER taint a caller-supplied write session!
+    # Invariant (#4): determine write-session provenance BEFORE launch so early exits preserve it!
     input_sid_is_known_write = bool(sid and _is_known_write_session_id(run_dir, manifest, sid))
-
     try:
         jobs_dir.mkdir(parents=True, exist_ok=True)
         _atomic_write_text(prompt_file, prompt_text)
         append_event(
-            repo,
-            run_dir,
-            role=args.from_role,
-            event="cross_consult",
+            repo, run_dir, role=args.from_role, event="cross_consult",
             summary=args.summary or f"{args.from_role} 向 {args.to} 发起只读评审/咨询",
             body=prompt_text,
             extra={
-                "target": args.to,
-                "model": display_model,
-                "provider": (provider_summary or {}).get("name") or "",
-                "reasoning_effort": reasoning_effort,
-                "workdir": str(workdir),
-                "job_id": job_id,
+                "target": args.to, "model": display_model, "provider": (provider_summary or {}).get("name") or "",
+                "reasoning_effort": reasoning_effort, "workdir": str(workdir), "job_id": job_id,
             },
         )
     except BaseException:
-        _cleanup_consult_prelaunch_artifacts()
+        _cleanup_job_runtime(rt_dir_str, job_id, raw_reply_file=raw_reply_file)
         raise
 
-    env_unset = [str(k) for k in (runtime_info.get("env_unset") or ())]
-    env_unset_prefixes = [str(p) for p in (runtime_info.get("env_unset_prefixes") or ())]
-    env_overrides: dict[str, str] = {
-        str(k): str(v) for k, v in (runtime_info.get("env_overrides") or {}).items()
-    }
-    spawn_token = secrets.token_hex(8)
-    env_overrides["HARNESS_LOOP_DEPTH"] = next_env["HARNESS_LOOP_DEPTH"]
-    env_overrides["AGY_LOOP_DEPTH"] = next_env["AGY_LOOP_DEPTH"]
-    env_overrides["HARNESS_LOOP_JOB_TOKEN"] = spawn_token
-    proc_env = _apply_provider_env(
-        next_env,
-        env_unset=env_unset,
-        env_unset_prefixes=env_unset_prefixes,
-        env_overrides=env_overrides,
+    res = _run_sync_wrapper_session(
+        is_consult=True, repo=repo, run_dir=run_dir, manifest=manifest, workdir=workdir, branch=branch,
+        harness=args.to, job_id=job_id, wave="consult", label=getattr(args, "label", "") or win_name,
+        win_name=win_name, track="", role_name="advisor", sandbox="read-only",
+        display_model=display_model, reasoning_effort=reasoning_effort,
+        provider_summary=provider_summary, runtime_info=runtime_info, next_env=next_env,
+        spawn_token=secrets.token_hex(8), sid=sid, argv=argv, use_tmux=use_tmux,
+        tmux_sess=tmux_sess, explicit_tmux=explicit_tmux, timeout_sec=int(args.timeout), force=True,
+        prompt_file=prompt_file, stdout_log=stdout_log, raw_reply_file=raw_reply_file,
+        public_reply_file=reply_file, pid_file=pid_file, exit_file=exit_file, spec_file=spec_file,
+        input_sid_is_known_write=input_sid_is_known_write,
     )
-    tmux_info: dict[str, Any] = {}
-    returncode = 1
-    stdout_text = ""
-    stderr_text = ""
-    job_meta: dict[str, Any] = {}
-    consult_wrapper_proc: subprocess.Popen[bytes] | None = None
-    worker_still_running = False
-    launch_attempted = False
-    starting_consult_meta: dict[str, Any] = {}
-    with _SyncSignalGuard() as sig_guard:
-        try:
-            # Invariant (#3): BOTH `consult --tmux` AND `consult --no-tmux` pre-register STARTING slot and run
-            # through the dedicated shared-PGID `_run-job` wrapper with continuous SIGINT/SIGTERM protection!
-            starting_consult_meta: dict[str, Any] = {
-                "job_id": job_id,
-                "wave": "consult",
-                "label": getattr(args, "label", "") or win_name,
-                "harness": args.to,
-                "backend": "wrapper",
-                "role_name": "advisor",
-                "mode": "consult",
-                "sandbox": "read-only",
-                "workdir": str(workdir),
-                "branch": branch,
-                "pid": 0,
-                "child_pgid": 0,
-                "wrapper_pid": 0,
-                "launcher_pid": os.getpid(),
-                "spawn_token": spawn_token,
-                "model": display_model,
-                "provider_id": (provider_summary or {}).get("id") or "",
-                "provider_name": (provider_summary or {}).get("name") or "",
-                "runtime_dir": rt_dir_str,
-                "stdout_jsonl": str(stdout_log),
-                "raw_reply_file": str(raw_reply_file) if raw_reply_file else "",
-                "last_msg_file": str(reply_file),
-                "prompt_file": str(prompt_file),
-                "pid_file": str(pid_file),
-                "exit_file": str(exit_file),
-                "input_session_id": sid,
-                "reused_write_session": input_sid_is_known_write,
-                "status": "STARTING",
-                "started_at": now_iso(),
-            }
-            _record_job_in_manifest(
-                repo, run_dir, starting_consult_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
-            )
-            if sig_guard.signum:
-                _cancel_reserved_dispatch_slot(repo, run_dir, job_id=job_id, spawn_token=spawn_token, final_status="CANCELLED")
-                print(json.dumps({"ok": False, "job_id": job_id, "stopped": True, "interrupted_signal": sig_guard.signum}, ensure_ascii=False))
-                return 128 + sig_guard.signum
-            spec_payload = {
-                "job_id": job_id,
-                "wave": "consult",
-                "label": getattr(args, "label", "") or win_name,
-                "harness": args.to,
-                "model": display_model,
-                "provider_name": (provider_summary or {}).get("name") or "",
-                "reasoning_effort": reasoning_effort,
-                "mode": "consult",
-                "workdir": str(workdir),
-                "branch": branch,
-                "argv": argv,
-                "env_unset": env_unset,
-                "env_unset_prefixes": env_unset_prefixes,
-                "env_overrides": env_overrides,
-                "spawn_token": spawn_token,
-                "runtime_dir": rt_dir_str,
-                "repo": str(repo),
-                "run_dir": str(run_dir),
-                "force": True,
-                "require_active_slot": True,
-                "quiet_console": not use_tmux,
-                "prompt_file": str(prompt_file),
-                "stdout_jsonl": str(stdout_log),
-                "raw_reply_file": str(raw_reply_file) if raw_reply_file else "",
-                "last_msg_file": str(reply_file),
-                "pid_file": str(pid_file),
-                "exit_file": str(exit_file),
-                "resume_hint": f'cd "{workdir}" && codex resume {sid}' if (args.to == "codex" and sid) else "",
-            }
-            _atomic_write_text(spec_file, json.dumps(spec_payload, ensure_ascii=False, indent=2))
-            launch_attempted = True
-            worker_still_running = True
-            consult_wrapper_proc: subprocess.Popen[bytes] | None = None
-            if use_tmux:
-                try:
-                    tmux_info = _launch_in_tmux(
-                        tmux_sess,
-                        repo,
-                        spec_path=spec_file,
-                        win_name=win_name,
-                        workdir=workdir,
-                        pid_file=pid_file,
-                        wait_for_child_pid=True,
-                        run_id=str(manifest.get("run_id") or run_dir.name),
-                        cancel_check=lambda: bool(sig_guard.signum),
-                    )
-                except BaseException:
-                    stop_u_c, _ = _mark_slot_cancel_and_verify_uncertain_launch(
-                        repo, run_dir, workdir,
-                        job_id=job_id, spawn_token=spawn_token,
-                        harness=args.to, backend="wrapper",
-                        tmux_sess=tmux_sess, win_name=win_name, pid_file=pid_file, sid=sid,
-                    )
-                    worker_still_running = not stop_u_c
-                    _cancel_reserved_dispatch_slot(
-                        repo, run_dir, job_id=job_id, spawn_token=spawn_token,
-                        final_status="STOPPED" if stop_u_c else "STOP_FAILED",
-                        job_updates=starting_consult_meta,
-                    )
-                    raise
-                c_pid = tmux_info["child_pid"] or tmux_info["tmux_pane_pid"]
-                c_pgid = int(tmux_info.get("child_pgid") or 0)
-                c_wpid = int(tmux_info.get("tmux_pane_pid") or 0)
-            else:
-                try:
-                    consult_wrapper_proc = subprocess.Popen(
-                        [sys.executable, "-B", str(Path(__file__).resolve()), "_run-job", "--spec", str(spec_file)],
-                        cwd=str(workdir),
-                        env=proc_env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                    )
-                except BaseException:
-                    stop_u_c, _ = _mark_slot_cancel_and_verify_uncertain_launch(
-                        repo, run_dir, workdir,
-                        job_id=job_id, spawn_token=spawn_token,
-                        harness=args.to, backend="wrapper",
-                        pid_file=pid_file, sid=sid,
-                    )
-                    worker_still_running = not stop_u_c
-                    _cancel_reserved_dispatch_slot(
-                        repo, run_dir, job_id=job_id, spawn_token=spawn_token,
-                        final_status="STOPPED" if stop_u_c else "STOP_FAILED",
-                        job_updates=starting_consult_meta,
-                    )
-                    raise
-                c_wpid = consult_wrapper_proc.pid
-                c_pgid = c_wpid
-                c_pid = c_wpid
-                pid_wait_dl = time.monotonic() + 2.0
-                while time.monotonic() < pid_wait_dl:
-                    if sig_guard.signum:
-                        break
-                    if pid_file.exists():
-                        try:
-                            pdata = json.loads(pid_file.read_text(encoding="utf-8", errors="replace"))
-                            cpid = int(pdata.get("child_pid") or 0)
-                            cpgid = int(pdata.get("child_pgid") or 0)
-                            if cpgid > 1:
-                                c_pgid = cpgid
-                            if cpid > 0:
-                                c_pid = cpid
-                                break
-                        except (OSError, json.JSONDecodeError, ValueError):
-                            pass
-                    if exit_file.exists() or consult_wrapper_proc.poll() is not None:
-                        break
-                    time.sleep(0.05)
+    if res["early_rc"] is not None:
+        return int(res["early_rc"])
 
-            job_meta = {
-                "job_id": job_id,
-                "wave": "consult",
-                "label": getattr(args, "label", "") or win_name,
-                "harness": args.to,
-                "backend": "wrapper",
-                "role_name": "advisor",
-                "mode": "consult",
-                "sandbox": "read-only",
-                "workdir": str(workdir),
-                "branch": branch,
-                "pid": c_pid,
-                "child_pgid": c_pgid,
-                "wrapper_pid": c_wpid,
-                "spawn_token": spawn_token,
-                "tmux_session": tmux_info.get("tmux_session", ""),
-                "tmux_window_index": tmux_info.get("tmux_window_index"),
-                "tmux_window_id": tmux_info.get("tmux_window_id", ""),
-                "tmux_window_name": win_name if use_tmux else "",
-                "tmux_pane_id": tmux_info.get("tmux_pane_id", ""),
-                "tmux_target": tmux_info.get("tmux_target", ""),
-                "explicit_tmux_session": explicit_tmux if use_tmux else False,
-                "model": display_model,
-                "provider_id": (provider_summary or {}).get("id") or "",
-                "provider_name": (provider_summary or {}).get("name") or "",
-                "runtime_dir": rt_dir_str,
-                "stdout_jsonl": str(stdout_log),
-                "raw_reply_file": str(raw_reply_file) if raw_reply_file else "",
-                "last_msg_file": str(reply_file),
-                "prompt_file": str(prompt_file),
-                "pid_file": str(pid_file),
-                "exit_file": str(exit_file),
-                "input_session_id": sid,
-                "reused_write_session": input_sid_is_known_write,
-                "status": "RUNNING",
-                "started_at": now_iso(),
-            }
-            if sig_guard.signum:
-                stop_ok_i, _, _ = _stop_job_worker_checked(job_meta, args.to, workdir, sid)
-                if consult_wrapper_proc is not None:
-                    try:
-                        consult_wrapper_proc.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
-                        pass
-                if stop_ok_i:
-                    _publish_redacted_reply_file(raw_reply_file, reply_file)
-                worker_still_running = not stop_ok_i
-                job_meta["status"] = "STOPPED" if stop_ok_i else "STOP_FAILED"
-                job_meta["finished_at"] = now_iso()
-                _record_job_in_manifest(
-                    repo, run_dir, job_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
-                )
-                print(json.dumps({"ok": False, "job_id": job_id, "stopped": stop_ok_i, "interrupted_signal": sig_guard.signum}, ensure_ascii=False))
-                return 128 + sig_guard.signum
-
-            if rt_dir_str:
-                pf.update_runtime_lease(
-                    rt_dir_str,
-                    expected_job_id=job_id,
-                    state="RUNNING",
-                    worker_pid=c_pid,
-                    worker_pgid=c_pgid,
-                    wrapper_pid=c_wpid,
-                )
-            _record_job_in_manifest(
-                repo, run_dir, job_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
-            )
-
-            deadline = time.monotonic() + max(int(args.timeout), 1)
-            exit_data, int_sig, int_stopped = _wait_for_wrapper_exit_with_signals(
-                job_meta,
-                harness=args.to,
-                workdir=workdir,
-                sid=sid,
-                deadline=deadline,
-                wrapper_proc=consult_wrapper_proc,
-                poll_interval=0.15 if use_tmux else 0.08,
-                sig_guard=sig_guard,
-            )
-            if int_sig:
-                if int_stopped:
-                    _publish_redacted_reply_file(raw_reply_file, reply_file)
-                worker_still_running = not int_stopped
-                job_meta["status"] = "STOPPED" if int_stopped else "STOP_FAILED"
-                job_meta["finished_at"] = now_iso()
-                _record_job_in_manifest(
-                    repo, run_dir, job_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
-                )
-                print(json.dumps({"ok": False, "job_id": job_id, "stopped": int_stopped, "interrupted_signal": int_sig}, ensure_ascii=False))
-                return 128 + int_sig
-            if exit_data is None:
-                stop_ok, _, _ = _stop_job_worker_checked(job_meta, args.to, workdir, sid)
-                if consult_wrapper_proc is not None:
-                    try:
-                        consult_wrapper_proc.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
-                        pass
-                if stop_ok:
-                    _publish_redacted_reply_file(raw_reply_file, reply_file)
-                worker_still_running = not stop_ok
-                is_to = time.monotonic() >= deadline
-                job_meta["status"] = "TIMEOUT" if is_to else "PROCESS_EXITED_FAILED"
-                job_meta["finished_at"] = now_iso()
-                _record_job_in_manifest(
-                    repo, run_dir, job_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
-                )
-                err_msg = f"consult timeout after {args.timeout}s" if is_to else "consult wrapper exited without exit_file"
-                print(json.dumps({"ok": False, "job_id": job_id, "tmux_target": tmux_info.get("tmux_target"), "stopped": stop_ok, "error": err_msg}, ensure_ascii=False))
-                return 1
-            if consult_wrapper_proc is not None:
-                try:
-                    consult_wrapper_proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    pass
-            worker_still_running = (exit_data.get("group_stopped", True) is False) or (
-                consult_wrapper_proc is not None and consult_wrapper_proc.poll() is None
-            )
-            returncode = 0 if _exit_data_is_clean_completed(exit_data) else (int(exit_data.get("exit_code", 1)) or 1)
-            ok_so_c, stdout_text, err_so_c = _safe_read_job_artifact_strict(stdout_log)
-            stderr_log = stdout_log.with_suffix(".stderr.log")
-            ok_se_c, stderr_text, err_se_c = _safe_read_job_artifact_strict(stderr_log)
-            if not ok_so_c:
-                stderr_text = f"{stderr_text}\n{err_so_c}".strip() if stderr_text else err_so_c
-                if returncode == 0:
-                    returncode = 1
-            if not ok_se_c:
-                stderr_text = f"{stderr_text}\n{err_se_c}".strip() if stderr_text else err_se_c
-                if returncode == 0:
-                    returncode = 1
-            job_meta["exit_code"] = returncode
-            job_meta["finished_at"] = exit_data.get("finished_at") or now_iso()
-        except BaseException:
-            # Invariant (#5): if ANY exception (e.g. manifest write error, lease error, KeyboardInterrupt) escapes
-            # AFTER worker launch, stop the live worker cleanly before releasing resources!
-            if worker_still_running:
-                stop_target_c = job_meta if job_meta else {
-                    "job_id": job_id,
-                    "harness": args.to,
-                    "backend": "wrapper",
-                    "workdir": str(workdir),
-                    "pid_file": str(pid_file),
-                    "wrapper_pid": consult_wrapper_proc.pid if consult_wrapper_proc is not None else 0,
-                    "tmux_window_id": tmux_info.get("tmux_window_id", ""),
-                    "tmux_target": tmux_info.get("tmux_target", ""),
-                    "spawn_token": spawn_token,
-                    "raw_reply_file": str(raw_reply_file) if raw_reply_file else "",
-                    "last_msg_file": str(reply_file),
-                }
-                stop_ok_c_ex, _, _ = _stop_job_worker_checked(stop_target_c, args.to, workdir, sid)
-                if consult_wrapper_proc is not None:
-                    try:
-                        consult_wrapper_proc.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
-                        pass
-                worker_still_running = not stop_ok_c_ex
-                try:
-                    stop_target_c["status"] = "STOPPED" if stop_ok_c_ex else "STOP_FAILED"
-                    stop_target_c["finished_at"] = now_iso()
-                    _record_job_in_manifest(
-                        repo, run_dir, stop_target_c, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
-                    )
-                except Exception:
-                    pass
-            elif not launch_attempted:
-                # Invariant (#2): pre-launch failure (e.g. ENOSPC writing `.spec.json`) MUST roll back STARTING slot!
-                try:
-                    _cancel_reserved_dispatch_slot(
-                        repo,
-                        run_dir,
-                        job_id=job_id,
-                        spawn_token=spawn_token,
-                        final_status="CANCELLED",
-                        job_updates=starting_consult_meta or None,
-                    )
-                except Exception:
-                    pass
-            raise
-        finally:
-            if not worker_still_running:
-                pub_ok_c, pub_err_c = _publish_redacted_reply_file(raw_reply_file, reply_file)
-                if rt_dir_str:
-                    pf.release_runtime_lease(rt_dir_str, job_id=job_id)
-                    try:
-                        pf.cleanup_runtime_dir(rt_dir_str)
-                        if job_meta and not Path(rt_dir_str).exists():
-                            job_meta["runtime_dir"] = ""
-                    except (OSError, ValueError):
-                        pass
-
-    effective_reply_file_c: Path | None = reply_file
-    if not locals().get("pub_ok_c", True):
-        effective_reply_file_c = None
-        err_c = str(locals().get("pub_err_c") or "reply publish rejected")
-        stderr_text = f"{stderr_text}\n{err_c}".strip() if stderr_text else err_c
-        if returncode == 0:
-            returncode = 1
-    elif reply_file.exists():
-        ok_rf_c, reason_rf_c = _validate_public_reply_path(reply_file)
-        if not ok_rf_c:
-            effective_reply_file_c = None
-            err_c = f"refusing untrusted/symlinked public reply path ({reason_rf_c}): {reply_file}"
-            stderr_text = f"{stderr_text}\n{err_c}".strip() if stderr_text else err_c
-            if returncode == 0:
-                returncode = 1
-        else:
-            try:
-                raw_rf = _read_public_reply_text(reply_file)
-                safe_rf = pf.redact_secret_like_strings(raw_rf)
-                if safe_rf != raw_rf:
-                    _atomic_write_text(reply_file, safe_rf)
-            except (OSError, RuntimeError):
-                effective_reply_file_c = None
-    reply_text, new_sid = extract_reply_and_session(args.to, stdout_text, reply_file=effective_reply_file_c)
-    # Invariant (#4/#5): ONLY record sessions CREATED by this consultation (`new_sid` when no input `--session-id`
-    # was supplied, or when child forked to a distinct `new_sid != sid`), NEVER taint an input write `--session-id`!
+    job_meta, tmux_info = res["job_meta"], res["tmux_info"]
+    returncode, stdout_text, stderr_text = res["returncode"], res["stdout_text"], res["stderr_text"]
+    reply_text, new_sid = extract_reply_and_session(args.to, stdout_text, reply_file=res["effective_reply_file"])
     if sid and not input_sid_is_known_write:
         input_sid_is_known_write = _is_known_write_session_id(run_dir, manifest, sid)
     created_consult_sid = new_sid if (new_sid and (not sid or new_sid != sid)) else ""
     if created_consult_sid:
         _record_consult_session_provenance(run_dir, created_consult_sid, harness=args.to, job_id=job_id)
-    # Non-zero exit code MUST ALWAYS fail — never return ok=True or bind session on CLI failure!
+
     if returncode != 0:
         if job_meta:
             job_meta["status"] = "PROCESS_EXITED_FAILED"
             if input_sid_is_known_write:
                 job_meta["reused_write_session"] = True
             _record_job_in_manifest(repo, run_dir, job_meta, harness=args.to, model=display_model, tmux_sess=tmux_sess if use_tmux else "")
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "job_id": job_id,
-                    "returncode": returncode,
-                    "stderr": pf.redact_secret_like_strings(stderr_text.strip()),
-                    "stdout": pf.redact_secret_like_strings(stdout_text.strip()),
-                    "error_output": pf.redact_secret_like_strings(reply_text),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        _emit_json({
+            "ok": False, "job_id": job_id, "returncode": returncode,
+            "stderr": pf.redact_secret_like_strings(stderr_text.strip()),
+            "stdout": pf.redact_secret_like_strings(stdout_text.strip()),
+            "error_output": pf.redact_secret_like_strings(reply_text),
+        })
         return 1
 
     final_sid = new_sid or sid
@@ -11081,51 +9195,30 @@ def cmd_consult(args: argparse.Namespace) -> int:
         if reused_write_sid:
             job_meta["reused_write_session"] = True
         _record_job_in_manifest(
-            repo,
-            run_dir,
-            job_meta,
-            harness=args.to,
-            session_id=final_sid,
-            model=display_model,
-            tmux_sess=tmux_sess if use_tmux else "",
+            repo, run_dir, job_meta, harness=args.to, session_id=final_sid,
+            model=display_model, tmux_sess=tmux_sess if use_tmux else "",
         )
 
     fb_extra: dict[str, Any] = {
-        "target": args.from_role,
-        "model": display_model,
-        "provider": (provider_summary or {}).get("name") or "",
-        "session_id": final_sid,
-        "job_id": job_id,
+        "target": args.from_role, "model": display_model, "provider": (provider_summary or {}).get("name") or "",
+        "session_id": final_sid, "job_id": job_id,
     }
     if reused_write_sid:
         fb_extra["reused_write_session"] = True
     append_event(
-        repo,
-        run_dir,
-        role=args.to,
-        event="cross_feedback",
-        summary=f"{args.to} 返回只读评审意见（回复给 {args.from_role}）",
-        body=reply_text,
-        extra=fb_extra,
+        repo, run_dir, role=args.to, event="cross_feedback",
+        summary=f"{args.to} 返回只读评审意见（回复给 {args.from_role}）", body=reply_text, extra=fb_extra,
     )
     tamper_info: dict[str, Any] | None = None
     guard_triggered = False
     if consult_before_snap is not None:
-        consult_after_snap = wops_mod.snapshot_workspace(workdir)
-        tamper_info = wops_mod.detect_workspace_tampering(consult_before_snap, consult_after_snap)
+        tamper_info = wops_mod.detect_workspace_tampering(consult_before_snap, wops_mod.snapshot_workspace(workdir))
         guard_triggered = bool(tamper_info.get("tampered"))
 
     out: dict[str, Any] = {
-        "ok": not guard_triggered,
-        "job_id": job_id,
-        "from": args.from_role,
-        "to": args.to,
-        "workdir": str(workdir),
-        "model": display_model,
-        "provider": provider_summary,
-        "reasoning_effort": reasoning_effort,
-        "session_id": final_sid,
-        "reply": reply_text,
+        "ok": not guard_triggered, "job_id": job_id, "from": args.from_role, "to": args.to,
+        "workdir": str(workdir), "model": display_model, "provider": provider_summary,
+        "reasoning_effort": reasoning_effort, "session_id": final_sid, "reply": reply_text,
         "dialogue_md": str(run_dir / DIALOGUE_FILE),
     }
     if tamper_info is not None:
@@ -11159,13 +9252,7 @@ def _find_rework_session_for_workdir(
 def cmd_delegate(args: argparse.Namespace) -> int:
     ok_depth, depth, next_env = check_recursion_depth(args.allow_nested)
     if not ok_depth:
-        print(
-            json.dumps(
-                {"ok": False, "reason": "max_recursion_depth", "depth": depth},
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        _emit_json({"ok": False, "reason": "max_recursion_depth", "depth": depth})
         return 2
 
     repo = Path(args.repo).resolve()
@@ -11173,19 +9260,13 @@ def cmd_delegate(args: argparse.Namespace) -> int:
     manifest = load_manifest(run_dir)
     is_rework = bool(getattr(args, "rework", False))
     ok_guard, guard_rc = _enforce_dispatch_loop_guards(
-        repo,
-        run_dir,
-        manifest,
-        from_role=args.from_role,
-        is_rework=is_rework,
-        force=bool(args.force),
-        dry_run=bool(args.dry_run),
+        repo, run_dir, manifest, from_role=args.from_role,
+        is_rework=is_rework, force=bool(args.force), dry_run=bool(args.dry_run),
     )
     if not ok_guard:
         return int(guard_rc or 2)
 
     track = (getattr(args, "track", "") or "").strip()
-
     to_harness = (getattr(args, "to", "") or "").strip().lower()
     if not to_harness and track:
         t_spec = (manifest.get("roster") or {}).get("tracks", {}).get(track)
@@ -11207,69 +9288,43 @@ def cmd_delegate(args: argparse.Namespace) -> int:
 
     prompt_text = raw_user_prompt
     if getattr(args, "with_learnings", False):
-        _lhits = wb_mod.search_learnings(repo, prompt_text)
-        _lblock = wb_mod.format_learnings_injection(_lhits)
+        _lblock = wb_mod.format_learnings_injection(wb_mod.search_learnings(repo, prompt_text))
         if _lblock:
             prompt_text = _lblock + "\n\n" + prompt_text
-
     if not getattr(args, "raw_prompt", False):
         prompt_text = sh_mod.apply_dispatch_discipline(prompt_text, "delegate", exec_allowed=True)
 
     model = resolve_harness_model(manifest, to_harness, args.model, role_name=args.role_name, track=track or None)
     reasoning_effort = resolve_harness_effort(to_harness, getattr(args, "reasoning_effort", "") or "", model=model)
-
     if to_harness not in HARNESSES:
         return v2_cli.delegate_registered_member(
-            args,
-            repo,
-            run_dir,
-            workdir,
-            to_harness,
-            prompt_text,
+            args, repo, run_dir, workdir, to_harness, prompt_text,
             helpers={
-                "append_event": append_event,
-                "manifest_lock": _manifest_lock,
-                "load_manifest": load_manifest,
-                "save_manifest": save_manifest,
+                "append_event": append_event, "manifest_lock": _manifest_lock,
+                "load_manifest": load_manifest, "save_manifest": save_manifest,
             },
-            resolved_model=model,
-            resolved_effort=reasoning_effort,
-            task_preview=raw_user_prompt[:300],
+            resolved_model=model, resolved_effort=reasoning_effort, task_preview=raw_user_prompt[:300],
         )
-    # Explicit session isolation: never bleed sessions across parallel worktrees or from consult slots.
+
     sid = (args.session_id or "").strip()
     if not sid and is_rework:
         sid = _find_rework_session_for_workdir(manifest, to_harness, workdir, run_dir=run_dir)
     if sid and _is_consult_session_id(run_dir, manifest, sid):
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "dispatched": False,
-                    "reason": "consult_session_write_forbidden",
-                    "session_id": sid,
-                    "hint": "该会话来自只读咨询（consult / cross_feedback），禁止向其派发写入或返工任务；请改用写入会话 ID 或不传 --session-id 新起会话。",
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        _emit_json({
+            "ok": False, "dispatched": False, "reason": "consult_session_write_forbidden", "session_id": sid,
+            "hint": "该会话来自只读咨询（consult / cross_feedback），禁止向其派发写入或返工任务；请改用写入会话 ID 或不传 --session-id 新起会话。",
+        })
         return 2
     use_ultracode = False
     if to_harness == "claude":
-        use_ultracode = (
-            args.ultracode
-            if args.ultracode is not None
-            else manifest.get("complexity", "complex") == "complex"
-        )
+        use_ultracode = args.ultracode if args.ultracode is not None else manifest.get("complexity", "complex") == "complex"
         prompt_text = apply_ultracode_prefix(prompt_text, use_ultracode)
 
     wave = (getattr(args, "wave", "") or "").strip()
     label = (getattr(args, "label", "") or "").strip()
-    ts_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
     rand4 = secrets.token_hex(2)
     label_slug = sanitize_tmux_name(label or track or args.role_name, max_len=16)
-    job_id = f"{to_harness}-{label_slug}-{ts_tag}-{rand4}"
+    job_id = f"{to_harness}-{label_slug}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{rand4}"
     prompt_file = run_dir / f"DELEGATE-{job_id}.md"
     session_name = args.name or f"{manifest.get('slug')}: {label or track or args.role_name} [{rand4}]"
 
@@ -11278,15 +9333,11 @@ def cmd_delegate(args: argparse.Namespace) -> int:
         return 1
 
     jobs_dir = run_dir / JOBS_DIR
-    stdout_log = jobs_dir / f"{job_id}.jsonl"
-    last_msg_file = jobs_dir / f"{job_id}-last.md"
+    stdout_log, last_msg_file = jobs_dir / f"{job_id}.jsonl", jobs_dir / f"{job_id}-last.md"
     sync_mode = bool(args.sync)
-    pid_file = jobs_dir / f"{job_id}.pid.json"
-    exit_file = jobs_dir / f"{job_id}.exit.json"
-    spec_file = jobs_dir / f"{job_id}.spec.json"
+    pid_file, exit_file, spec_file = jobs_dir / f"{job_id}.pid.json", jobs_dir / f"{job_id}.exit.json", jobs_dir / f"{job_id}.spec.json"
     del_backend = "claude_bg" if (to_harness == "claude" and not sync_mode) else "wrapper"
 
-    # Validate explicit --tmux availability and --fallback selectors BEFORE materializing credentials or reply files!
     use_tmux = _should_use_tmux(getattr(args, "tmux", None)) if not args.dry_run else bool(
         getattr(args, "tmux", None) if getattr(args, "tmux", None) is not None else tmux_bin()
     )
@@ -11301,34 +9352,23 @@ def cmd_delegate(args: argparse.Namespace) -> int:
     if fallback_raw:
         if to_harness not in pf.SUPPORTED_PROVIDER_HARNESSES:
             raise ValueError(f"--fallback is only supported for {', '.join(pf.SUPPORTED_PROVIDER_HARNESSES)}, not {to_harness!r}")
-        # Pre-validate fallback selectors without materializing credentials yet
         pf.expand_fallback_specs(to_harness, fallback_raw)
 
     provider_summary, runtime_info = _resolve_provider_runtime_for_job(
-        manifest,
-        to_harness,
-        str(manifest.get("slug") or repo.name),
-        job_id,
-        workdir,
-        repo=repo,
-        explicit_provider=getattr(args, "provider", "") or "",
-        dry_run=bool(args.dry_run),
-        backend=del_backend,
-        session_name=session_name,
-        pid_file=str(pid_file) if del_backend == "wrapper" else "",
+        manifest, to_harness, str(manifest.get("slug") or repo.name), job_id, workdir, repo=repo,
+        explicit_provider=getattr(args, "provider", "") or "", dry_run=bool(args.dry_run),
+        backend=del_backend, session_name=session_name, pid_file=str(pid_file) if del_backend == "wrapper" else "",
     )
     cli_model = model if (args.model or not provider_summary) else ""
     display_model = cli_model or (provider_summary.get("model") if provider_summary else "") or ""
 
+    rt_dir_str = str(runtime_info.get("runtime_dir") or "")
     raw_reply_file: Path | None = None
     fallback_providers: list[dict[str, Any]] = []
     try:
-        # Invariant (#7): allocate Codex private raw reply path inside the runtime cleanup guard AFTER CLI validation
-        # and BEFORE reserving STARTING slot so any error leaves zero leaked runtime or reply artifacts!
         raw_reply_file = (
             pf.get_private_reply_path(str(manifest.get("run_id") or run_dir.name), job_id, "last.raw.tmp")
-            if (not args.dry_run and to_harness == "codex")
-            else None
+            if (not args.dry_run and to_harness == "codex") else None
         )
         if fallback_raw:
             exclude = [provider_summary["id"]] if provider_summary else []
@@ -11339,185 +9379,91 @@ def cmd_delegate(args: argparse.Namespace) -> int:
                 fallback_providers = list(policy["fallback_providers"])
 
         argv = build_delegate_argv(
-            to_harness,
-            workdir,
-            prompt_text,
-            model=cli_model,
-            session_id=sid,
-            session_name=session_name,
-            sandbox=args.sandbox,
-            last_msg_file=last_msg_file if (args.dry_run or raw_reply_file is None) else raw_reply_file,
-            sync=sync_mode,
-            reasoning_effort=reasoning_effort,
+            to_harness, workdir, prompt_text, model=cli_model, session_id=sid, session_name=session_name,
+            sandbox=args.sandbox, last_msg_file=last_msg_file if (args.dry_run or raw_reply_file is None) else raw_reply_file,
+            sync=sync_mode, reasoning_effort=reasoning_effort,
             claude_settings_file=str(runtime_info.get("settings_file") or ""),
             timeout=int(args.timeout) if sync_mode else 0,
         )
     except BaseException:
-        if raw_reply_file is not None:
-            pf.cleanup_private_reply_path(raw_reply_file)
-        rt_pre = str(runtime_info.get("runtime_dir") or "")
-        if rt_pre and not args.dry_run:
-            pf.release_runtime_lease(rt_pre, job_id=job_id)
-            try:
-                pf.cleanup_runtime_dir(rt_pre)
-            except (OSError, ValueError):
-                pass
+        if not args.dry_run:
+            _cleanup_job_runtime(rt_dir_str, job_id, raw_reply_file=raw_reply_file)
         raise
 
-    # --dry-run must have strictly ZERO disk, manifest, or event side effects
     if args.dry_run:
-        out = {
-            "ok": True,
-            "dry_run": True,
-            "dispatched": False,
-            "job_id": job_id,
-            "from": args.from_role,
-            "to": to_harness,
-            "role_name": args.role_name,
-            "rework": is_rework,
-            "round": next_round,
-            "track": track,
-            "wave": wave,
-            "label": label,
-            "workdir": str(workdir),
-            "branch": branch,
-            "tmux": use_tmux,
-            "tmux_session": tmux_sess if use_tmux else "",
-            "tmux_window_name": win_name if use_tmux else "",
-            "model": display_model,
-            "provider": provider_summary,
-            "fallback_providers": fallback_providers,
-            "reasoning_effort": reasoning_effort,
-            "ultracode": use_ultracode,
-            "sync": sync_mode,
-            "argv": argv,
-            "prompt_file": str(prompt_file),
-            "dialogue_md": str(run_dir / DIALOGUE_FILE),
-        }
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        _emit_json({
+            "ok": True, "dry_run": True, "dispatched": False, "job_id": job_id,
+            "from": args.from_role, "to": to_harness, "role_name": args.role_name,
+            "rework": is_rework, "round": next_round, "track": track, "wave": wave, "label": label,
+            "workdir": str(workdir), "branch": branch, "tmux": use_tmux,
+            "tmux_session": tmux_sess if use_tmux else "", "tmux_window_name": win_name if use_tmux else "",
+            "model": display_model, "provider": provider_summary, "fallback_providers": fallback_providers,
+            "reasoning_effort": reasoning_effort, "ultracode": use_ultracode, "sync": sync_mode,
+            "argv": argv, "prompt_file": str(prompt_file), "dialogue_md": str(run_dir / DIALOGUE_FILE),
+        })
         return 0
 
-    def _cleanup_unsent_runtime() -> None:
-        if raw_reply_file is not None:
-            pf.cleanup_private_reply_path(raw_reply_file)
-        if runtime_info.get("runtime_dir"):
-            pf.release_runtime_lease(runtime_info["runtime_dir"], job_id=job_id)
-            try:
-                pf.cleanup_runtime_dir(runtime_info["runtime_dir"])
-            except (OSError, ValueError):
-                pass
-
-    # Query Claude agents outside locks, then atomically claim workdir writer lock AND reserve manifest slot!
     claude_agents_checked = query_claude_agents_checked(workdir)
     claude_agents = claude_agents_checked[1] if claude_agents_checked[0] else []
     pre_existing_claude_ids = {str(a.get("id") or "") for a in claude_agents if a.get("id")}
     if to_harness == "claude" and sid:
         matched_i = next((a for a in claude_agents if a.get("sessionId") == sid), None)
         if matched_i and matched_i.get("kind") == "interactive":
-            _cleanup_unsent_runtime()
+            _cleanup_job_runtime(rt_dir_str, job_id, raw_reply_file=raw_reply_file)
             _atomic_write_text(prompt_file, prompt_text)
-            print(
-                json.dumps(
-                    {
-                        "ok": True,
-                        "dispatched": False,
-                        "delivery_mode": "manual_paste_to_interactive_session",
-                        "workdir": str(workdir),
-                        "session_id": sid,
-                        "resume_cmd": f'cd "{workdir}" && claude --resume {sid}',
-                        "prompt_file": str(prompt_file),
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
+            _emit_json({
+                "ok": True, "dispatched": False, "delivery_mode": "manual_paste_to_interactive_session",
+                "workdir": str(workdir), "session_id": sid,
+                "resume_cmd": f'cd "{workdir}" && claude --resume {sid}', "prompt_file": str(prompt_file),
+            })
             return 0
 
     ok_claim, claim_conflicts, spawn_token = _acquire_workdir_writer_claim(
-        repo,
-        workdir,
-        run_id=str(manifest.get("run_id") or run_dir.name),
-        job_id=job_id,
-        harness=to_harness,
-        backend=del_backend,
-        session_name=session_name,
+        repo, workdir, run_id=str(manifest.get("run_id") or run_dir.name), job_id=job_id,
+        harness=to_harness, backend=del_backend, session_name=session_name,
         pid_file=str(pid_file) if del_backend == "wrapper" else "",
         exit_file=str(exit_file) if del_backend == "wrapper" else "",
-        claude_agents_checked=claude_agents_checked,
-        force=bool(args.force),
+        claude_agents_checked=claude_agents_checked, force=bool(args.force),
     )
     if not ok_claim:
-        _cleanup_unsent_runtime()
-        print(
-            json.dumps(
-                {"ok": False, "dispatched": False, "reason": "active_writer_conflict", "workdir": str(workdir), "conflicts": claim_conflicts},
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        _cleanup_job_runtime(rt_dir_str, job_id, raw_reply_file=raw_reply_file)
+        _emit_json({"ok": False, "dispatched": False, "reason": "active_writer_conflict", "workdir": str(workdir), "conflicts": claim_conflicts})
         return 2
     if not args.force:
         manifest_conflicts = find_active_write_conflicts(
-            repo,
-            load_manifest(run_dir),
-            target_workdir=workdir,
-            claude_agents_checked=claude_agents_checked,
-            ignore_job_ids={job_id},
+            repo, load_manifest(run_dir), target_workdir=workdir,
+            claude_agents_checked=claude_agents_checked, ignore_job_ids={job_id},
         )
         if manifest_conflicts:
             _release_workdir_writer_claim(repo, workdir, job_id=job_id, spawn_token=spawn_token)
-            _cleanup_unsent_runtime()
-            print(
-                json.dumps(
-                    {"ok": False, "dispatched": False, "reason": "active_writer_conflict", "workdir": str(workdir), "conflicts": manifest_conflicts},
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
+            _cleanup_job_runtime(rt_dir_str, job_id, raw_reply_file=raw_reply_file)
+            _emit_json({"ok": False, "dispatched": False, "reason": "active_writer_conflict", "workdir": str(workdir), "conflicts": manifest_conflicts})
             return 2
 
-    # Atomic phase + rework round reservation + STARTING registration under _manifest_lock!
     ok_res, res_rc, next_round, res_err = _reserve_dispatch_slot(
-        repo,
-        run_dir,
-        job_id=job_id,
-        harness=to_harness,
-        workdir=workdir,
-        branch=branch,
-        spawn_token=spawn_token,
-        from_role=args.from_role,
-        is_rework=is_rework,
-        force=bool(args.force),
-        role_name=args.role_name,
-        label=label or win_name,
-        wave=wave,
-        track=track,
-        mode="write",
-        sandbox=args.sandbox,
-        session_name=session_name,
-        backend=del_backend,
+        repo, run_dir, job_id=job_id, harness=to_harness, workdir=workdir, branch=branch,
+        spawn_token=spawn_token, from_role=args.from_role, is_rework=is_rework, force=bool(args.force),
+        role_name=args.role_name, label=label or win_name, wave=wave, track=track, mode="write",
+        sandbox=args.sandbox, session_name=session_name, backend=del_backend,
         pid_file=str(pid_file) if del_backend == "wrapper" else "",
         exit_file=str(exit_file) if del_backend == "wrapper" else "",
         stdout_jsonl=str(stdout_log) if del_backend == "wrapper" else "",
-        runtime_dir=str(runtime_info.get("runtime_dir") or ""),
-        raw_reply_file=str(raw_reply_file) if raw_reply_file else "",
+        runtime_dir=rt_dir_str, raw_reply_file=str(raw_reply_file) if raw_reply_file else "",
         last_msg_file=str(last_msg_file),
     )
     if not ok_res:
         _release_workdir_writer_claim(repo, workdir, job_id=job_id, spawn_token=spawn_token)
-        _cleanup_unsent_runtime()
-        print(json.dumps(res_err, ensure_ascii=False, indent=2))
+        _cleanup_job_runtime(rt_dir_str, job_id, raw_reply_file=raw_reply_file)
+        _emit_json(res_err)
         return int(res_rc or 2)
 
-    # Invariant (#3): once slot + writer claim + runtime are reserved, wrap prompt file write AND dispatch prep
-    # in rollback so pre-launch I/O errors (e.g. ENOSPC writing DELEGATE-*.md) roll back round/claim/runtime cleanly!
     try:
         jobs_dir.mkdir(parents=True, exist_ok=True)
         _atomic_write_text(prompt_file, prompt_text)
     except BaseException:
         _cancel_reserved_dispatch_slot(repo, run_dir, job_id=job_id, spawn_token=spawn_token, rollback_round=is_rework)
         _release_workdir_writer_claim(repo, workdir, job_id=job_id, spawn_token=spawn_token)
-        _cleanup_unsent_runtime()
+        _cleanup_job_runtime(rt_dir_str, job_id, raw_reply_file=raw_reply_file)
         raise
 
     phase_hint = "CC_EXECUTING" if to_harness == "claude" else f"{to_harness.upper()}_EXECUTING"
@@ -11525,48 +9471,37 @@ def cmd_delegate(args: argparse.Namespace) -> int:
     del_verdict = "NEEDS_FIX" if is_rework else ("PENDING" if manifest.get("verdict") == "PASS" else None)
     default_summary = (
         f"{args.from_role} 发起第 {next_round} 轮返工 ({label or track or args.role_name}) 给 {to_harness}"
-        if is_rework
-        else f"{args.from_role} 派发 {label or track or args.role_name} 任务给 {to_harness}"
+        if is_rework else f"{args.from_role} 派发 {label or track or args.role_name} 任务给 {to_harness}"
     )
+
+    def _emit_dispatch_event() -> None:
+        append_event(
+            repo, run_dir, role=args.from_role, event=del_event, summary=args.summary or default_summary,
+            body=prompt_text, phase=phase_hint, verdict=del_verdict, terminal_reason="",
+            extra={
+                "target": to_harness, "model": display_model, "provider": (provider_summary or {}).get("name") or "",
+                "reasoning_effort": reasoning_effort, "ultracode": use_ultracode, "workdir": str(workdir),
+                "branch": branch, "wave": wave, "track": track, "job_id": job_id,
+                "rework": is_rework, "round": next_round,
+            },
+            skip_round_increment=is_rework, force_phase=bool(args.force),
+        )
 
     if not sync_mode:
         try:
             spawned = _spawn_worker_job(
-                repo=repo,
-                run_dir=run_dir,
-                manifest=manifest,
-                next_env=next_env,
-                to_harness=to_harness,
-                workdir=workdir,
-                branch=branch,
-                job_id=job_id,
-                wave=wave,
-                track=track,
-                label=label,
-                win_name=win_name,
-                role_name=args.role_name,
-                cli_model=cli_model,
-                display_model=display_model,
-                reasoning_effort=reasoning_effort,
-                sid=sid,
-                session_name=session_name,
-                prompt_text=prompt_text,
-                prompt_file=prompt_file,
-                sandbox=args.sandbox,
-                use_ultracode=use_ultracode,
-                use_tmux=use_tmux,
-                tmux_sess=tmux_sess,
-                provider_summary=provider_summary,
-                runtime_info=runtime_info,
-                fallback_providers=fallback_providers,
+                repo=repo, run_dir=run_dir, manifest=manifest, next_env=next_env, to_harness=to_harness,
+                workdir=workdir, branch=branch, job_id=job_id, wave=wave, track=track, label=label,
+                win_name=win_name, role_name=args.role_name, cli_model=cli_model, display_model=display_model,
+                reasoning_effort=reasoning_effort, sid=sid, session_name=session_name,
+                prompt_text=prompt_text, prompt_file=prompt_file, sandbox=args.sandbox,
+                use_ultracode=use_ultracode, use_tmux=use_tmux, tmux_sess=tmux_sess,
+                provider_summary=provider_summary, runtime_info=runtime_info, fallback_providers=fallback_providers,
                 extra_job_fields={
                     "recovery_mode": (getattr(args, "recovery_mode", "") or "").strip().lower(),
-                    "failover_count": 0,
-                    "tried_providers": [provider_summary["id"]] if provider_summary else [],
-                    "spawn_token": spawn_token,
-                    "explicit_tmux_session": explicit_tmux,
-                    "force_commit": bool(args.force),
-                    "pre_existing_claude_ids": pre_existing_claude_ids,
+                    "failover_count": 0, "tried_providers": [provider_summary["id"]] if provider_summary else [],
+                    "spawn_token": spawn_token, "explicit_tmux_session": explicit_tmux,
+                    "force_commit": bool(args.force), "pre_existing_claude_ids": pre_existing_claude_ids,
                     "pre_claude_snapshot_ok": bool(claude_agents_checked[0]),
                     "raw_reply_file": str(raw_reply_file) if raw_reply_file else "",
                 },
@@ -11575,100 +9510,51 @@ def cmd_delegate(args: argparse.Namespace) -> int:
             sp_st = getattr(exc, "_harness_loop_spawn_state", None)
             sp_jm = sp_st.get("job_meta") if isinstance(sp_st, dict) else None
             if isinstance(sp_st, dict) and sp_st.get("launched"):
+                st_ex = "STOPPED" if sp_st.get("stopped_ok") else "STOP_FAILED"
+                _cancel_reserved_dispatch_slot(
+                    repo, run_dir, job_id=job_id, spawn_token=spawn_token,
+                    rollback_round=False, final_status=st_ex, job_updates=sp_jm,
+                )
                 if sp_st.get("stopped_ok"):
-                    _cancel_reserved_dispatch_slot(
-                        repo, run_dir, job_id=job_id, spawn_token=spawn_token,
-                        rollback_round=False, final_status="STOPPED", job_updates=sp_jm,
-                    )
                     _release_workdir_writer_claim(repo, workdir, job_id=job_id, spawn_token=spawn_token)
-                    _cleanup_unsent_runtime()
-                else:
-                    _cancel_reserved_dispatch_slot(
-                        repo, run_dir, job_id=job_id, spawn_token=spawn_token,
-                        rollback_round=False, final_status="STOP_FAILED", job_updates=sp_jm,
-                    )
+                    _cleanup_job_runtime(rt_dir_str, job_id, raw_reply_file=raw_reply_file)
             else:
                 _cancel_reserved_dispatch_slot(repo, run_dir, job_id=job_id, spawn_token=spawn_token, rollback_round=is_rework)
                 _release_workdir_writer_claim(repo, workdir, job_id=job_id, spawn_token=spawn_token)
-                _cleanup_unsent_runtime()
+                _cleanup_job_runtime(rt_dir_str, job_id, raw_reply_file=raw_reply_file)
             raise
         if not spawned.get("ok"):
             is_aborted = bool(spawned.get("aborted_mid_spawn"))
             stopped_ok = bool(spawned.get("stopped_ok", True))
             final_st = ("STOPPED" if stopped_ok else "STOP_FAILED") if is_aborted else "CANCELLED"
             _cancel_reserved_dispatch_slot(
-                repo,
-                run_dir,
-                job_id=job_id,
-                spawn_token=spawn_token,
+                repo, run_dir, job_id=job_id, spawn_token=spawn_token,
                 rollback_round=is_rework and not is_aborted and not spawned.get("launched"),
                 final_status=final_st,
                 job_updates=spawned.get("job_meta") if isinstance(spawned.get("job_meta"), dict) else None,
             )
             if stopped_ok:
                 _release_workdir_writer_claim(repo, workdir, job_id=job_id, spawn_token=spawn_token)
-                _cleanup_unsent_runtime()
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "dispatched": False,
-                        "reason": "run_aborted_during_spawn" if is_aborted else "spawn_failed",
-                        "returncode": spawned.get("returncode", 1),
-                        "stderr": pf.redact_secret_like_strings(str(spawned.get("stderr") or "")),
-                        "stdout": pf.redact_secret_like_strings(str(spawned.get("stdout") or "")),
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
+                _cleanup_job_runtime(rt_dir_str, job_id, raw_reply_file=raw_reply_file)
+            _emit_json({
+                "ok": False, "dispatched": False,
+                "reason": "run_aborted_during_spawn" if is_aborted else "spawn_failed",
+                "returncode": spawned.get("returncode", 1),
+                "stderr": pf.redact_secret_like_strings(str(spawned.get("stderr") or "")),
+                "stdout": pf.redact_secret_like_strings(str(spawned.get("stdout") or "")),
+            })
             return 2 if is_aborted else 1
-        append_event(
-            repo,
-            run_dir,
-            role=args.from_role,
-            event=del_event,
-            summary=args.summary or default_summary,
-            body=prompt_text,
-            phase=phase_hint,
-            verdict=del_verdict,
-            terminal_reason="",
-            extra={
-                "target": to_harness,
-                "model": display_model,
-                "provider": (provider_summary or {}).get("name") or "",
-                "reasoning_effort": reasoning_effort,
-                "ultracode": use_ultracode,
-                "workdir": str(workdir),
-                "branch": branch,
-                "wave": wave,
-                "track": track,
-                "job_id": job_id,
-                "rework": is_rework,
-                "round": next_round,
-            },
-            skip_round_increment=is_rework,
-            force_phase=bool(args.force),
-        )
+
+        _emit_dispatch_event()
         job_meta = spawned["job_meta"]
         updated_manifest = load_manifest(run_dir)
         tmux_info = spawned["tmux_info"]
         out: dict[str, Any] = {
-            "ok": True,
-            "dispatched": True,
-            "background": True,
-            "harness": to_harness,
-            "job_id": job_id,
-            "rework": is_rework,
-            "round": next_round,
-            "job": job_meta,
-            "workdir": str(workdir),
-            "branch": branch,
-            "model": display_model,
-            "provider": provider_summary,
-            "fallback_providers": fallback_providers,
-            "ultracode": use_ultracode,
-            "prompt_file": str(prompt_file),
+            "ok": True, "dispatched": True, "background": True, "harness": to_harness,
+            "job_id": job_id, "rework": is_rework, "round": next_round, "job": job_meta,
+            "workdir": str(workdir), "branch": branch, "model": display_model,
+            "provider": provider_summary, "fallback_providers": fallback_providers,
+            "ultracode": use_ultracode, "prompt_file": str(prompt_file),
             "dialogue_md": str(run_dir / DIALOGUE_FILE),
             "watch_cmd": f'python3 -B "{Path(__file__).resolve()}" watch --repo "{repo}" --run-id "{run_dir.name}" --job-id "{job_id}" --json',
             "wait_protocol": (
@@ -11687,485 +9573,48 @@ def cmd_delegate(args: argparse.Namespace) -> int:
             out["tmux_session"] = tmux_sess
             out["tmux_target"] = tmux_info["tmux_target"]
             out["tmux_attach_cmd"] = f"tmux {sock_flag}attach -t {tmux_sess}"
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        _emit_json(out)
         return 0
 
-    # sync_mode: holds cross-run writer claim & real child PGID throughout execution, releases cleanly on exit/stop.
-    # Invariant (#6): ONLY emit the dispatch event AFTER the reserved slot is verified non-cancelled & committed!
-    def _emit_sync_dispatch_event() -> None:
-        append_event(
-            repo,
-            run_dir,
-            role=args.from_role,
-            event=del_event,
-            summary=args.summary or default_summary,
-            body=prompt_text,
-            phase=phase_hint,
-            verdict=del_verdict,
-            terminal_reason="",
-            extra={
-                "target": to_harness,
-                "model": display_model,
-                "provider": (provider_summary or {}).get("name") or "",
-                "reasoning_effort": reasoning_effort,
-                "ultracode": use_ultracode,
-                "workdir": str(workdir),
-                "branch": branch,
-                "wave": wave,
-                "track": track,
-                "job_id": job_id,
-                "rework": is_rework,
-                "round": next_round,
-            },
-            skip_round_increment=is_rework,
-            force_phase=bool(args.force),
-        )
-
-    env_unset = [str(k) for k in (runtime_info.get("env_unset") or ())]
-    env_unset_prefixes = [str(p) for p in (runtime_info.get("env_unset_prefixes") or ())]
-    env_overrides = {str(k): str(v) for k, v in (runtime_info.get("env_overrides") or {}).items()}
-    env_overrides["HARNESS_LOOP_DEPTH"] = next_env["HARNESS_LOOP_DEPTH"]
-    env_overrides["AGY_LOOP_DEPTH"] = next_env["AGY_LOOP_DEPTH"]
-    env_overrides["HARNESS_LOOP_JOB_TOKEN"] = spawn_token
-    proc_env = _apply_provider_env(
-        next_env,
-        env_unset=env_unset,
-        env_unset_prefixes=env_unset_prefixes,
-        env_overrides=env_overrides,
+    res = _run_sync_wrapper_session(
+        is_consult=False, repo=repo, run_dir=run_dir, manifest=manifest, workdir=workdir, branch=branch,
+        harness=to_harness, job_id=job_id, wave=wave, label=label or win_name, win_name=win_name,
+        track=track, role_name=args.role_name, sandbox=args.sandbox,
+        display_model=display_model, reasoning_effort=reasoning_effort,
+        provider_summary=provider_summary, runtime_info=runtime_info, next_env=next_env,
+        spawn_token=spawn_token, sid=sid, argv=argv, use_tmux=use_tmux, tmux_sess=tmux_sess,
+        explicit_tmux=explicit_tmux, timeout_sec=int(args.timeout), force=bool(args.force),
+        prompt_file=prompt_file, stdout_log=stdout_log, raw_reply_file=raw_reply_file,
+        public_reply_file=last_msg_file, pid_file=pid_file, exit_file=exit_file, spec_file=spec_file,
+        is_rework=is_rework, on_committed=_emit_dispatch_event,
     )
-    rt_dir_str = str(runtime_info.get("runtime_dir") or "")
-    tmux_info = {}
-    returncode = 1
-    stdout_text = ""
-    stderr_text = ""
-    job_meta = {}
-    wrapper_proc: subprocess.Popen[bytes] | None = None
-    worker_still_running = False
-    launch_attempted = False
-    delivery_head_full = ""
-    with _SyncSignalGuard() as sig_guard:
-        try:
-            if sig_guard.signum or _is_dispatch_slot_cancelled(run_dir, job_id=job_id, spawn_token=spawn_token, force=bool(args.force)):
-                _cancel_reserved_dispatch_slot(repo, run_dir, job_id=job_id, spawn_token=spawn_token, rollback_round=is_rework, final_status="CANCELLED")
-                if sig_guard.signum:
-                    print(json.dumps({"ok": False, "dispatched": False, "job_id": job_id, "stopped": True, "interrupted_signal": sig_guard.signum}, ensure_ascii=False))
-                    return 128 + sig_guard.signum
-                print(json.dumps({"ok": False, "dispatched": False, "reason": "run_aborted_during_spawn", "job_id": job_id}, ensure_ascii=False))
-                return 2
+    if res["early_rc"] is not None:
+        return int(res["early_rc"])
 
-            # Unified shared-PGID `_run-job` spec for BOTH `sync --tmux` and `sync --no-tmux`!
-            spec_payload = {
-                "job_id": job_id,
-                "wave": wave or "-",
-                "label": label or win_name,
-                "harness": to_harness,
-                "model": display_model,
-                "provider_name": (provider_summary or {}).get("name") or "",
-                "reasoning_effort": reasoning_effort,
-                "mode": "write",
-                "workdir": str(workdir),
-                "branch": branch,
-                "argv": argv,
-                "env_unset": env_unset,
-                "env_unset_prefixes": env_unset_prefixes,
-                "env_overrides": env_overrides,
-                "spawn_token": spawn_token,
-                "runtime_dir": rt_dir_str,
-                "repo": str(repo),
-                "run_dir": str(run_dir),
-                "force": bool(args.force),
-                "require_active_slot": True,
-                "quiet_console": not use_tmux,
-                "prompt_file": str(prompt_file),
-                "stdout_jsonl": str(stdout_log),
-                "raw_reply_file": str(raw_reply_file) if raw_reply_file else "",
-                "last_msg_file": str(last_msg_file),
-                "pid_file": str(pid_file),
-                "exit_file": str(exit_file),
-            }
-            _atomic_write_text(spec_file, json.dumps(spec_payload, ensure_ascii=False, indent=2))
-            launch_attempted = True
-            worker_still_running = True
-            wrapper_proc: subprocess.Popen[bytes] | None = None
-            if use_tmux:
-                try:
-                    tmux_info = _launch_in_tmux(
-                        tmux_sess,
-                        repo,
-                        spec_path=spec_file,
-                        win_name=win_name,
-                        workdir=workdir,
-                        pid_file=pid_file,
-                        wait_for_child_pid=True,
-                        run_id=str(manifest.get("run_id") or run_dir.name),
-                        cancel_check=lambda: bool(sig_guard.signum),
-                    )
-                except BaseException:
-                    stop_u, _ = _mark_slot_cancel_and_verify_uncertain_launch(
-                        repo,
-                        run_dir,
-                        workdir,
-                        job_id=job_id,
-                        spawn_token=spawn_token,
-                        harness=to_harness,
-                        backend="wrapper",
-                        tmux_sess=tmux_sess,
-                        win_name=win_name,
-                        pid_file=pid_file,
-                        sid=sid,
-                    )
-                    worker_still_running = not stop_u
-                    _cancel_reserved_dispatch_slot(
-                        repo, run_dir, job_id=job_id, spawn_token=spawn_token,
-                        final_status="STOPPED" if stop_u else "STOP_FAILED",
-                        job_updates={"raw_reply_file": str(raw_reply_file) if raw_reply_file else "", "last_msg_file": str(last_msg_file)},
-                    )
-                    raise
-                t_pid = tmux_info["child_pid"] or tmux_info["tmux_pane_pid"]
-                t_pgid = int(tmux_info.get("child_pgid") or 0)
-                w_pid = int(tmux_info.get("tmux_pane_pid") or 0)
-            else:
-                try:
-                    wrapper_proc = subprocess.Popen(
-                        [sys.executable, "-B", str(Path(__file__).resolve()), "_run-job", "--spec", str(spec_file)],
-                        cwd=str(workdir),
-                        env=proc_env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                    )
-                except BaseException:
-                    stop_u, _ = _mark_slot_cancel_and_verify_uncertain_launch(
-                        repo,
-                        run_dir,
-                        workdir,
-                        job_id=job_id,
-                        spawn_token=spawn_token,
-                        harness=to_harness,
-                        backend="wrapper",
-                        pid_file=pid_file,
-                        sid=sid,
-                    )
-                    worker_still_running = not stop_u
-                    _cancel_reserved_dispatch_slot(
-                        repo, run_dir, job_id=job_id, spawn_token=spawn_token,
-                        final_status="STOPPED" if stop_u else "STOP_FAILED",
-                        job_updates={"raw_reply_file": str(raw_reply_file) if raw_reply_file else "", "last_msg_file": str(last_msg_file)},
-                    )
-                    raise
-                w_pid = wrapper_proc.pid
-                t_pgid = w_pid
-                t_pid = w_pid
-                pid_wait_dl = time.monotonic() + 2.0
-                while time.monotonic() < pid_wait_dl:
-                    if sig_guard.signum:
-                        break
-                    if pid_file.exists():
-                        try:
-                            pdata = json.loads(pid_file.read_text(encoding="utf-8", errors="replace"))
-                            cpid = int(pdata.get("child_pid") or 0)
-                            cpgid = int(pdata.get("child_pgid") or 0)
-                            if cpgid > 1:
-                                t_pgid = cpgid
-                            if cpid > 0:
-                                t_pid = cpid
-                                break
-                        except (OSError, json.JSONDecodeError, ValueError):
-                            pass
-                    if exit_file.exists() or wrapper_proc.poll() is not None:
-                        break
-                    time.sleep(0.05)
-
-            job_meta = {
-                "job_id": job_id,
-                "wave": wave,
-                "label": label or win_name,
-                "track": track,
-                "harness": to_harness,
-                "backend": "wrapper",
-                "role_name": args.role_name,
-                "mode": "write",
-                "workdir": str(workdir),
-                "branch": branch,
-                "sandbox": args.sandbox,
-                "pid": t_pid,
-                "child_pgid": t_pgid,
-                "wrapper_pid": w_pid,
-                "spawn_token": spawn_token,
-                "model": display_model,
-                "provider_id": (provider_summary or {}).get("id") or "",
-                "provider_name": (provider_summary or {}).get("name") or "",
-                "runtime_dir": rt_dir_str,
-                "stdout_jsonl": str(stdout_log),
-                "raw_reply_file": str(raw_reply_file) if raw_reply_file else "",
-                "last_msg_file": str(last_msg_file),
-                "prompt_file": str(prompt_file),
-                "pid_file": str(pid_file),
-                "exit_file": str(exit_file),
-                "tmux_session": tmux_sess if use_tmux else "",
-                "tmux_window_index": tmux_info.get("tmux_window_index"),
-                "tmux_window_id": tmux_info.get("tmux_window_id", ""),
-                "tmux_window_name": win_name if use_tmux else "",
-                "tmux_pane_id": tmux_info.get("tmux_pane_id", ""),
-                "tmux_target": tmux_info.get("tmux_target", ""),
-                "explicit_tmux_session": explicit_tmux if use_tmux else False,
-                "status": "RUNNING",
-                "started_at": now_iso(),
-            }
-            if sig_guard.signum:
-                stop_ok_i, _, _ = _stop_job_worker_checked(job_meta, to_harness, workdir, sid)
-                if wrapper_proc is not None:
-                    try:
-                        wrapper_proc.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
-                        pass
-                if stop_ok_i:
-                    _publish_redacted_reply_file(raw_reply_file, last_msg_file)
-                worker_still_running = not stop_ok_i
-                _cancel_reserved_dispatch_slot(
-                    repo, run_dir, job_id=job_id, spawn_token=spawn_token,
-                    final_status="STOPPED" if stop_ok_i else "STOP_FAILED",
-                    job_updates=job_meta,
-                )
-                print(json.dumps({"ok": False, "dispatched": True, "background": False, "job_id": job_id, "stopped": stop_ok_i, "interrupted_signal": sig_guard.signum}, ensure_ascii=False))
-                return 128 + sig_guard.signum
-
-            if rt_dir_str:
-                pf.update_runtime_lease(
-                    rt_dir_str,
-                    expected_job_id=job_id,
-                    state="RUNNING",
-                    worker_pid=t_pid,
-                    worker_pgid=t_pgid,
-                    wrapper_pid=w_pid,
-                )
-            _update_workdir_writer_claim(
-                repo,
-                workdir,
-                job_id=job_id,
-                spawn_token=spawn_token,
-                state="RUNNING",
-                pid=t_pid,
-                pgid=t_pgid,
-                wrapper_pid=w_pid,
-                pid_file=str(pid_file),
-                exit_file=str(exit_file),
-            )
-            committed_s, _ = _commit_started_job(
-                repo,
-                run_dir,
-                job_meta,
-                harness=to_harness,
-                spawn_token=spawn_token,
-                model=display_model,
-                tmux_sess=tmux_sess if use_tmux else "",
-                force=bool(args.force),
-            )
-            if not committed_s:
-                stop_ok, _, _ = _stop_job_worker_checked(job_meta, to_harness, workdir, sid)
-                if wrapper_proc is not None:
-                    try:
-                        wrapper_proc.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
-                        pass
-                worker_still_running = not stop_ok
-                _cancel_reserved_dispatch_slot(
-                    repo, run_dir, job_id=job_id, spawn_token=spawn_token,
-                    final_status="STOPPED" if stop_ok else "STOP_FAILED",
-                    job_updates=job_meta,
-                )
-                print(json.dumps({"ok": False, "dispatched": False, "reason": "run_aborted_during_spawn", "job_id": job_id}, ensure_ascii=False))
-                return 2
-            _emit_sync_dispatch_event()
-
-            deadline = time.monotonic() + max(int(args.timeout), 1)
-            exit_data, int_sig_s, int_stopped_s = _wait_for_wrapper_exit_with_signals(
-                job_meta,
-                harness=to_harness,
-                workdir=workdir,
-                sid=sid,
-                deadline=deadline,
-                wrapper_proc=wrapper_proc,
-                poll_interval=0.15 if use_tmux else 0.08,
-                sig_guard=sig_guard,
-            )
-            if int_sig_s:
-                if int_stopped_s:
-                    _publish_redacted_reply_file(raw_reply_file, last_msg_file)
-                worker_still_running = not int_stopped_s
-                job_meta["status"] = "STOPPED" if int_stopped_s else "STOP_FAILED"
-                job_meta["finished_at"] = now_iso()
-                _record_job_in_manifest(
-                    repo, run_dir, job_meta, harness=to_harness, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
-                )
-                print(json.dumps({"ok": False, "dispatched": True, "background": False, "job_id": job_id, "stopped": int_stopped_s, "interrupted_signal": int_sig_s}, ensure_ascii=False))
-                return 128 + int_sig_s
-            if exit_data is None:
-                stop_ok, _, _ = _stop_job_worker_checked(job_meta, to_harness, workdir, sid)
-                if wrapper_proc is not None:
-                    try:
-                        wrapper_proc.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
-                        pass
-                if stop_ok:
-                    _publish_redacted_reply_file(raw_reply_file, last_msg_file)
-                worker_still_running = not stop_ok
-                is_to = time.monotonic() >= deadline
-                job_meta["status"] = "TIMEOUT" if is_to else "PROCESS_EXITED_FAILED"
-                job_meta["finished_at"] = now_iso()
-                _record_job_in_manifest(
-                    repo, run_dir, job_meta, harness=to_harness, model=display_model, tmux_sess=tmux_sess if use_tmux else ""
-                )
-                err_msg = f"delegate timeout after {args.timeout}s" if is_to else "wrapper exited without exit_file"
-                print(json.dumps({"ok": False, "dispatched": True, "background": False, "job_id": job_id, "stopped": stop_ok, "error": err_msg}, ensure_ascii=False))
-                return 1
-            if wrapper_proc is not None:
-                try:
-                    wrapper_proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    pass
-            worker_still_running = (exit_data.get("group_stopped", True) is False) or (
-                wrapper_proc is not None and wrapper_proc.poll() is None
-            )
-            returncode = 0 if _exit_data_is_clean_completed(exit_data) else (int(exit_data.get("exit_code", 1)) or 1)
-            # Invariant (#10): atomically verify claim ownership AND read HEAD under `_writers_lock`!
-            delivery_head_full = str(exit_data.get("head_commit_full") or "").strip() or _read_head_if_claim_owned(
-                repo, workdir, job_id=job_id, spawn_token=spawn_token
-            )
-            ok_so_d, stdout_text, err_so_d = _safe_read_job_artifact_strict(stdout_log)
-            stderr_log = stdout_log.with_suffix(".stderr.log")
-            ok_se_d, stderr_text, err_se_d = _safe_read_job_artifact_strict(stderr_log)
-            if not ok_so_d:
-                stderr_text = f"{stderr_text}\n{err_so_d}".strip() if stderr_text else err_so_d
-                if returncode == 0:
-                    returncode = 1
-            if not ok_se_d:
-                stderr_text = f"{stderr_text}\n{err_se_d}".strip() if stderr_text else err_se_d
-                if returncode == 0:
-                    returncode = 1
-            m_base_sync = str(manifest.get("base_commit_full") or manifest.get("base_commit") or "").strip()
-            if returncode == 0 and m_base_sync and m_base_sync != "NO_GIT" and not delivery_head_full:
-                returncode = 1
-                err_hd = "Git write job could not bind a verified delivery_commit_full (writer claim lost or HEAD unreadable)"
-                stderr_text = f"{stderr_text}\n{err_hd}".strip() if stderr_text else err_hd
-                if job_meta:
-                    job_meta["delivery_commit_unverified"] = True
-            job_meta["exit_code"] = returncode
-            job_meta["finished_at"] = exit_data.get("finished_at") or now_iso()
-        except BaseException:
-            # Invariant (#5): if ANY exception (lease/claim/manifest/event write error or signal) escapes
-            # AFTER worker launch in `delegate --sync`, stop the live worker cleanly before releasing claim/runtime!
-            if worker_still_running:
-                stop_target_d = job_meta if job_meta else {
-                    "job_id": job_id,
-                    "harness": to_harness,
-                    "backend": "wrapper",
-                    "workdir": str(workdir),
-                    "pid_file": str(pid_file),
-                    "wrapper_pid": wrapper_proc.pid if wrapper_proc is not None else 0,
-                    "tmux_window_id": tmux_info.get("tmux_window_id", ""),
-                    "tmux_target": tmux_info.get("tmux_target", ""),
-                    "spawn_token": spawn_token,
-                    "raw_reply_file": str(raw_reply_file) if raw_reply_file else "",
-                    "last_msg_file": str(last_msg_file),
-                }
-                stop_ok_d_ex, _, _ = _stop_job_worker_checked(stop_target_d, to_harness, workdir, sid)
-                if wrapper_proc is not None:
-                    try:
-                        wrapper_proc.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
-                        pass
-                worker_still_running = not stop_ok_d_ex
-                try:
-                    _cancel_reserved_dispatch_slot(
-                        repo,
-                        run_dir,
-                        job_id=job_id,
-                        spawn_token=spawn_token,
-                        final_status="STOPPED" if stop_ok_d_ex else "STOP_FAILED",
-                        job_updates=stop_target_d,
-                    )
-                except Exception:
-                    pass
-            elif not launch_attempted:
-                # Invariant (#2): pre-launch failure (e.g. ENOSPC writing `.spec.json`) MUST roll back rework round & STARTING slot!
-                try:
-                    _cancel_reserved_dispatch_slot(
-                        repo,
-                        run_dir,
-                        job_id=job_id,
-                        spawn_token=spawn_token,
-                        rollback_round=is_rework,
-                        final_status="CANCELLED",
-                    )
-                except Exception:
-                    pass
-            raise
-        finally:
-            if not worker_still_running:
-                pub_ok_d, pub_err_d = _publish_redacted_reply_file(raw_reply_file, last_msg_file)
-                _release_workdir_writer_claim(repo, workdir, job_id=job_id, spawn_token=spawn_token)
-                if rt_dir_str:
-                    pf.release_runtime_lease(rt_dir_str, job_id=job_id)
-                    try:
-                        pf.cleanup_runtime_dir(rt_dir_str)
-                        if job_meta and not Path(rt_dir_str).exists():
-                            job_meta["runtime_dir"] = ""
-                    except (OSError, ValueError):
-                        pass
-
-    effective_last_msg_d: Path | None = last_msg_file
-    if not locals().get("pub_ok_d", True):
-        effective_last_msg_d = None
-        err_d = str(locals().get("pub_err_d") or "reply publish rejected")
-        stderr_text = f"{stderr_text}\n{err_d}".strip() if stderr_text else err_d
-        if returncode == 0:
-            returncode = 1
-    elif last_msg_file.exists():
-        ok_rf_d, reason_rf_d = _validate_public_reply_path(last_msg_file)
-        if not ok_rf_d:
-            effective_last_msg_d = None
-            err_d = f"refusing untrusted/symlinked public reply path ({reason_rf_d}): {last_msg_file}"
-            stderr_text = f"{stderr_text}\n{err_d}".strip() if stderr_text else err_d
-            if returncode == 0:
-                returncode = 1
-        else:
-            try:
-                raw_lm = _read_public_reply_text(last_msg_file)
-                safe_lm = pf.redact_secret_like_strings(raw_lm)
-                if safe_lm != raw_lm:
-                    _atomic_write_text(last_msg_file, safe_lm)
-            except (OSError, RuntimeError):
-                effective_last_msg_d = None
-    reply_text, new_sid = extract_reply_and_session(to_harness, stdout_text, reply_file=effective_last_msg_d)
+    job_meta, tmux_info = res["job_meta"], res["tmux_info"]
+    returncode, stdout_text, stderr_text = res["returncode"], res["stdout_text"], res["stderr_text"]
+    delivery_head_full = res["delivery_head_full"]
+    reply_text, new_sid = extract_reply_and_session(to_harness, stdout_text, reply_file=res["effective_reply_file"])
     final_sid = new_sid or sid
     if returncode != 0:
         if job_meta:
             job_meta["status"] = "PROCESS_EXITED_FAILED"
             job_meta["session_id"] = final_sid
             job_meta["finished_at"] = job_meta.get("finished_at") or now_iso()
-            _record_job_in_manifest(repo, run_dir, job_meta, harness=to_harness, session_id=final_sid, model=display_model, tmux_sess=tmux_sess if use_tmux else "")
-        err_out = {
-            "ok": False,
-            "dispatched": True,
-            "background": False,
-            "returncode": returncode,
-            "harness": to_harness,
-            "job_id": job_id,
-            "model": display_model,
-            "provider": provider_summary,
-            "session_id": final_sid,
-            "error_output": pf.redact_secret_like_strings(reply_text),
+            _record_job_in_manifest(
+                repo, run_dir, job_meta, harness=to_harness, session_id=final_sid,
+                model=display_model, tmux_sess=tmux_sess if use_tmux else "",
+            )
+        _emit_json({
+            "ok": False, "dispatched": True, "background": False, "returncode": returncode,
+            "harness": to_harness, "job_id": job_id, "model": display_model, "provider": provider_summary,
+            "session_id": final_sid, "error_output": pf.redact_secret_like_strings(reply_text),
             "stderr": pf.redact_secret_like_strings(stderr_text.strip()),
             "dialogue_md": str(run_dir / DIALOGUE_FILE),
-        }
-        print(json.dumps(err_out, ensure_ascii=False, indent=2))
+        })
         return 1
 
-    # Invariant (#2): execute authoritative COMPLETED merge, dedup check, delivery event append, and
-    # `delivery_synced = True` inside ONE atomic `_manifest_lock` transaction (prevents duplicate deliveries
-    # when `inspect --sync-ledger` or `watch` races with sync `delegate`)!
+    # Invariant (#2): authoritative COMPLETED merge + dedup + delivery append inside ONE `_manifest_lock`!
     with _manifest_lock(run_dir):
         already_delivered_sync = False
         if job_meta:
@@ -12175,32 +9624,19 @@ def cmd_delegate(args: argparse.Namespace) -> int:
             if delivery_head_full:
                 job_meta["delivery_commit_full"] = delivery_head_full
             updated_m_sync = _record_job_in_manifest(
-                repo,
-                run_dir,
-                job_meta,
-                harness=to_harness,
-                session_id=final_sid,
-                model=display_model,
-                tmux_sess=tmux_sess if use_tmux else "",
+                repo, run_dir, job_meta, harness=to_harness, session_id=final_sid,
+                model=display_model, tmux_sess=tmux_sess if use_tmux else "",
             )
             rec_j_sync = _find_job_in_manifest(updated_m_sync, job_id)
             if rec_j_sync is not None and str(rec_j_sync.get("status") or "").upper() != "COMPLETED":
-                err_term = {
-                    "ok": False,
-                    "dispatched": True,
-                    "background": False,
-                    "returncode": 1,
-                    "harness": to_harness,
-                    "job_id": job_id,
-                    "status": rec_j_sync.get("status"),
+                _emit_json({
+                    "ok": False, "dispatched": True, "background": False, "returncode": 1,
+                    "harness": to_harness, "job_id": job_id, "status": rec_j_sync.get("status"),
                     "reason": "job_already_terminal",
                     "error": f"同步派发任务在完成前已被置为终态 ({rec_j_sync.get('status')})，拒绝写入 delivery 事件。",
-                    "model": display_model,
-                    "provider": provider_summary,
-                    "session_id": final_sid,
+                    "model": display_model, "provider": provider_summary, "session_id": final_sid,
                     "dialogue_md": str(run_dir / DIALOGUE_FILE),
-                }
-                print(json.dumps(err_term, ensure_ascii=False, indent=2))
+                })
                 return 1
             if rec_j_sync is not None and bool(rec_j_sync.get("delivery_synced")):
                 already_delivered_sync = True
@@ -12217,42 +9653,32 @@ def cmd_delegate(args: argparse.Namespace) -> int:
                 save_manifest(run_dir, m_heal)
         if not already_delivered_sync:
             sync_rts = _stable_artifact_reply_ts(job_meta, stdout_log, last_msg_file)
+
             def _mark_sync_delivered(m_ds: dict[str, Any]) -> None:
-                if job_meta:
-                    j_ds = _find_job_in_manifest(m_ds, job_id)
-                    if j_ds is not None:
-                        j_ds["delivery_synced"] = True
-                        if not j_ds.get("completed_reply_ts"):
-                            j_ds["completed_reply_ts"] = sync_rts
+                j_ds = _find_job_in_manifest(m_ds, job_id) if job_meta else None
+                if j_ds is not None:
+                    j_ds["delivery_synced"] = True
+                    if not j_ds.get("completed_reply_ts"):
+                        j_ds["completed_reply_ts"] = sync_rts
+
             append_event(
-                repo,
-                run_dir,
-                role=to_harness,
-                event="delivery",
-                summary=f"{to_harness} 完成同步派发任务",
-                body=reply_text,
-                phase="POST_VERIFIER",
-                extra={"model": display_model, "provider": (provider_summary or {}).get("name") or "", "session_id": final_sid, "job_id": job_id, "workdir": str(workdir), "reply_ts": sync_rts},
+                repo, run_dir, role=to_harness, event="delivery", summary=f"{to_harness} 完成同步派发任务",
+                body=reply_text, phase="POST_VERIFIER",
+                extra={
+                    "model": display_model, "provider": (provider_summary or {}).get("name") or "",
+                    "session_id": final_sid, "job_id": job_id, "workdir": str(workdir), "reply_ts": sync_rts,
+                },
                 post_event_manifest_fn=_mark_sync_delivered,
             )
     out = {
-        "ok": True,
-        "dispatched": True,
-        "background": False,
-        "harness": to_harness,
-        "job_id": job_id,
-        "rework": is_rework,
-        "round": next_round,
-        "workdir": str(workdir),
-        "model": display_model,
-        "provider": provider_summary,
-        "session_id": final_sid,
-        "reply": reply_text,
+        "ok": True, "dispatched": True, "background": False, "harness": to_harness, "job_id": job_id,
+        "rework": is_rework, "round": next_round, "workdir": str(workdir), "model": display_model,
+        "provider": provider_summary, "session_id": final_sid, "reply": reply_text,
         "dialogue_md": str(run_dir / DIALOGUE_FILE),
     }
     if tmux_info:
         out["tmux_target"] = tmux_info.get("tmux_target")
-    print(json.dumps(out, ensure_ascii=False, indent=2))
+    _emit_json(out)
     return 0
 
 
@@ -12335,11 +9761,6 @@ def _collect_authorized_legacy_runtime_jobs(
             if liveness == "STOPPED" and st in TERMINAL_JOB_STATUSES:
                 authorized[str(rt_p)] = dict(j)
     return authorized
-
-
-def _collect_authorized_legacy_runtime_dirs(repo: Path | None) -> set[str]:
-    """Return the set of manifest-authorized stopped legacy runtime_dir paths for `repo`."""
-    return set(_collect_authorized_legacy_runtime_jobs(repo).keys())
 
 
 def _is_legacy_job_active_checked(job_dir: Path, job_meta: dict[str, Any], *, repo: Path | None = None) -> bool:
@@ -12494,39 +9915,28 @@ def cmd_providers(args: argparse.Namespace) -> int:
     if subcmd == "list":
         harness_arg = (getattr(args, "harness", "") or "").strip().lower() or None
         if harness_arg and harness_arg not in pf.SUPPORTED_PROVIDER_HARNESSES:
-            raise ValueError(
-                f"CC Switch providers are only supported for {', '.join(pf.SUPPORTED_PROVIDER_HARNESSES)}, not {harness_arg!r}"
-            )
-        queue_only = bool(getattr(args, "queue_only", False))
-        items = pf.list_cc_switch_providers(harness_arg, queue_only=queue_only)
-        out = {"ok": True, "count": len(items), "providers": items}
+            raise ValueError(f"CC Switch providers are only supported for {', '.join(pf.SUPPORTED_PROVIDER_HARNESSES)}, not {harness_arg!r}")
+        items = pf.list_cc_switch_providers(harness_arg, queue_only=bool(getattr(args, "queue_only", False)))
         if args.json:
-            print(json.dumps(out, ensure_ascii=False, indent=2))
+            _emit_json({"ok": True, "count": len(items), "providers": items})
+        elif not items:
+            print("(未在 CC Switch 中找到匹配的供应商配置)")
         else:
-            if not items:
-                print("(未在 CC Switch 中找到匹配的供应商配置)")
-                return 0
             for it in items:
-                cur_mark = "*" if it.get("is_current") else " "
-                q_mark = "Q" if it.get("in_failover_queue") else "-"
                 print(
-                    f"{cur_mark} [{it['app_type']}] {it['name'] or '-'} "
-                    f"(id={it['id']}, queue={q_mark}, model={it.get('model') or '-'}, url={it.get('base_url') or '-'})"
+                    f"{'*' if it.get('is_current') else ' '} [{it['app_type']}] {it['name'] or '-'} "
+                    f"(id={it['id']}, queue={'Q' if it.get('in_failover_queue') else '-'}, model={it.get('model') or '-'}, url={it.get('base_url') or '-'})"
                 )
         return 0
 
     if subcmd == "show":
         repo = Path(args.repo).resolve()
         run_dir, manifest = _try_load_run(repo, args.run_id)
-        avail = {h: pf.list_cc_switch_providers(h) for h in pf.SUPPORTED_PROVIDER_HARNESSES}
-        out = {
-            "ok": True,
-            "run_id": manifest.get("run_id") or "",
-            "failover": manifest.get("failover") or {},
-            "available_providers": avail,
+        _emit_json({
+            "ok": True, "run_id": manifest.get("run_id") or "", "failover": manifest.get("failover") or {},
+            "available_providers": {h: pf.list_cc_switch_providers(h) for h in pf.SUPPORTED_PROVIDER_HARNESSES},
             "dialogue_md": str(run_dir / DIALOGUE_FILE) if run_dir else "",
-        }
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        })
         return 0
 
     if subcmd == "set-fallback":
@@ -12534,36 +9944,24 @@ def cmd_providers(args: argparse.Namespace) -> int:
         run_dir = resolve_run_dir(repo, args.run_id)
         harness = args.harness.strip().lower()
         if harness not in pf.SUPPORTED_PROVIDER_HARNESSES:
-            raise ValueError(
-                f"Fallback policy is only supported for {', '.join(pf.SUPPORTED_PROVIDER_HARNESSES)}, not {harness!r}"
-            )
-        primary_obj: dict[str, Any] | None = None
-        if getattr(args, "primary", ""):
-            primary_obj = pf.resolve_provider(harness, args.primary)
-        exclude = [primary_obj["id"]] if primary_obj else []
-        fallbacks = pf.expand_fallback_specs(harness, args.providers, exclude_ids=exclude)
+            raise ValueError(f"Fallback policy is only supported for {', '.join(pf.SUPPORTED_PROVIDER_HARNESSES)}, not {harness!r}")
+        primary_obj = pf.resolve_provider(harness, args.primary) if getattr(args, "primary", "") else None
+        fallbacks = pf.expand_fallback_specs(harness, args.providers, exclude_ids=[primary_obj["id"]] if primary_obj else [])
         if not fallbacks:
             raise ValueError(f"No usable fallback providers resolved from {args.providers!r}")
         policy: dict[str, Any] = {
-            "primary": primary_obj,
-            "fallback_providers": fallbacks,
+            "primary": primary_obj, "fallback_providers": fallbacks,
             "recovery_mode": str(args.recovery_mode or "auto"),
-            "max_failovers": max(int(args.max_failovers), 1),
-            "updated_at": now_iso(),
+            "max_failovers": max(int(args.max_failovers), 1), "updated_at": now_iso(),
         }
         with _manifest_lock(run_dir):
             manifest = load_manifest(run_dir)
-            failover_map = manifest.setdefault("failover", {})
-            failover_map[harness] = policy
+            manifest.setdefault("failover", {})[harness] = policy
             save_manifest(run_dir, manifest)
             render_dialogue(repo, run_dir)
         chain_names = " -> ".join(f["name"] or f["id"] for f in fallbacks)
         append_event(
-            repo,
-            run_dir,
-            role="user",
-            event="roster_set",
-            summary=f"设置 {harness} 备用故障转移队列：{chain_names}",
+            repo, run_dir, role="user", event="roster_set", summary=f"设置 {harness} 备用故障转移队列：{chain_names}",
             body=json.dumps({"harness": harness, "policy": policy}, ensure_ascii=False, indent=2),
         )
         out = {"ok": True, "harness": harness, "policy": policy, "dialogue_md": str(run_dir / DIALOGUE_FILE)}
@@ -12575,25 +9973,17 @@ def cmd_providers(args: argparse.Namespace) -> int:
         repo = Path(args.repo).resolve() if getattr(args, "repo", "") else None
         explicit_run_id = str(getattr(args, "run_id", "") or "")
         target_repo = repo or Path.cwd().resolve()
-        run_dir: Path | None = None
-        manifest: dict[str, Any] = {}
-        run_id_scope = ""
-        slug_scope = ""
+        run_id_scope = slug_scope = ""
         if not clean_all:
             run_dir, manifest = _try_load_run(target_repo, explicit_run_id or None)
             run_id_scope = str(manifest.get("run_id") or (run_dir.name if run_dir else "") or explicit_run_id)
-            slug_scope = str(
-                manifest.get("slug") or ("" if explicit_run_id else (target_repo.name if target_repo else ""))
-            )
+            slug_scope = str(manifest.get("slug") or ("" if explicit_run_id else (target_repo.name if target_repo else "")))
         effective_repo = target_repo if not clean_all else repo
         skip_dirs = _collect_active_runtime_dirs(effective_repo)
-        auth_legacy_jobs = _collect_authorized_legacy_runtime_jobs(
-            effective_repo, only_run_id=run_id_scope if not clean_all else ""
-        )
+        auth_legacy_jobs = _collect_authorized_legacy_runtime_jobs(effective_repo, only_run_id="" if clean_all else run_id_scope)
         auth_legacy_dirs = set(auth_legacy_jobs.keys())
 
         def _active_cb(jdir: Path, lease: dict[str, Any] | None) -> bool:
-            # Fresh probe AFTER reading this directory's lease version (never reuse stale pre-loop snapshots!)
             if lease and str(lease.get("state") or "").upper() == "LEGACY":
                 try:
                     jmeta = auth_legacy_jobs.get(str(jdir.resolve()))
@@ -12601,50 +9991,31 @@ def cmd_providers(args: argparse.Namespace) -> int:
                     jmeta = None
                 if jmeta is not None:
                     return _is_legacy_job_active_checked(jdir, jmeta, repo=effective_repo)
-            # Invariant (#1/#2): scoped cleanup (`not clean_all`) MUST verify BOTH exact repository AND exact
-            # unstripped `run_id` ownership so colliding sanitized dirs (`review-a` vs `review a`, `review` vs `review `)
-            # or shared run_ids across repos NEVER wipe a sibling run's runtime!
             if not clean_all and lease:
                 if effective_repo is not None:
                     lease_repo = str(lease.get("repo") or lease.get("workdir") or "").strip()
-                    if not lease_repo:
-                        return True
                     try:
-                        if not _same_physical_dir(lease_repo, effective_repo):
+                        if not lease_repo or not _same_physical_dir(lease_repo, effective_repo):
                             return True
                     except OSError:
                         return True
                 expected_rid = run_id_scope or slug_scope
-                if expected_rid:
-                    lease_rid = str(lease.get("run_id") or "")
-                    if not lease_rid or lease_rid != expected_rid:
-                        return True
+                if expected_rid and str(lease.get("run_id") or "") != expected_rid:
+                    return True
             return _is_runtime_lease_active_global(jdir, lease, claude_all_checked=None)
 
         removed: list[str] = []
         skipped_active: set[str] = set(skip_dirs)
         if clean_all:
             res_c = pf.cleanup_run_runtimes_detailed(
-                clean_all=True,
-                skip_dirs=skip_dirs,
-                authorized_legacy_dirs=auth_legacy_dirs,
-                is_dir_active_fn=_active_cb,
+                clean_all=True, skip_dirs=skip_dirs, authorized_legacy_dirs=auth_legacy_dirs, is_dir_active_fn=_active_cb,
             )
             removed.extend(res_c["removed"])
             skipped_active.update(res_c["skipped"])
         else:
-            # Pass raw scope names directly — `cleanup_run_runtimes_detailed` sanitizes each once
-            # for both 64-char current and 32-char baseline scopes without double-sanitization!
-            scopes_to_clean: list[str] = []
-            for raw_sc in (run_id_scope, slug_scope):
-                if raw_sc and raw_sc not in scopes_to_clean:
-                    scopes_to_clean.append(raw_sc)
-            for sc in scopes_to_clean:
+            for sc in dict.fromkeys(s for s in (run_id_scope, slug_scope) if s):
                 r_sc = pf.cleanup_run_runtimes_detailed(
-                    run_slug=sc,
-                    skip_dirs=skip_dirs,
-                    authorized_legacy_dirs=auth_legacy_dirs,
-                    is_dir_active_fn=_active_cb,
+                    run_slug=sc, skip_dirs=skip_dirs, authorized_legacy_dirs=auth_legacy_dirs, is_dir_active_fn=_active_cb,
                 )
                 removed.extend(r_sc["removed"])
                 skipped_active.update(r_sc["skipped"])
@@ -12799,6 +10170,68 @@ def _collect_other_job_claude_bg_ids(
     return bg_ids
 
 
+def _terminate_os_target(
+    probe_pid: int,
+    probe_pgid: int,
+    *,
+    kill_pgid: int = 0,
+    kill_pid: int = 0,
+    also_pid: int = 0,
+    label: str,
+    errors: list[str],
+    term_sec: float = 2.0,
+    kill_sec: float = 1.5,
+    poll_step: float = 0.12,
+    kill_step: float = 0.1,
+    record_kill_err: bool = True,
+    on_before_kill: Callable[[], None] | None = None,
+) -> None:
+    """Send SIGTERM -> poll -> SIGKILL -> poll to an OS process or process group and append any unconfirmed stop error."""
+    if _probe_process_group_state(probe_pid, probe_pgid)[0] == "STOPPED":
+        return
+
+    def _sig_one(sig: int, sig_name: str) -> None:
+        try:
+            if kill_pgid > 1:
+                os.killpg(kill_pgid, sig)
+            elif kill_pid > 0:
+                os.kill(kill_pid, sig)
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            if record_kill_err:
+                call_s = f"killpg({kill_pgid}, {sig_name})" if kill_pgid > 1 else f"kill({label}, {sig_name})"
+                errors.append(f"{call_s} failed: {exc}")
+        if also_pid > 0 and also_pid != kill_pid and _pid_exists_syscall(also_pid):
+            try:
+                os.kill(also_pid, sig)
+            except OSError:
+                pass
+
+    def _wait_stopped(wait_s: float, step: float) -> tuple[str, str]:
+        dl = time.monotonic() + wait_s
+        while time.monotonic() < dl:
+            st, det = _probe_process_group_state(probe_pid, probe_pgid)
+            if st == "STOPPED":
+                return st, det
+            time.sleep(step)
+        return _probe_process_group_state(probe_pid, probe_pgid)
+
+    _sig_one(signal.SIGTERM, "SIGTERM")
+    st, det = _wait_stopped(term_sec, poll_step)
+    if st != "STOPPED":
+        if on_before_kill is not None:
+            on_before_kill()
+        _sig_one(signal.SIGKILL, "SIGKILL")
+        if kill_step <= 0:
+            time.sleep(kill_sec)
+            st, det = _probe_process_group_state(probe_pid, probe_pgid)
+        else:
+            st, det = _wait_stopped(kill_sec, kill_step)
+    if st != "STOPPED":
+        errors.append(f"{label} not confirmed stopped ({st}: {det})")
+
+
 def _stop_job_worker_checked(
     job: dict[str, Any],
     harness: str,
@@ -12815,159 +10248,101 @@ def _stop_job_worker_checked(
 
     if harness == "claude":
         bg_id = _verified_claude_bg_id(job)
-        # Explicit backend invariant: NEVER infer wrapper from predicted pid_file/exit_file paths!
-        is_supervised_wrapper = str(job.get("backend") or "").strip().lower() == "wrapper"
-        is_cmux_backend = str(job.get("backend") or "").strip().lower() == "cmux"
-        if not is_supervised_wrapper:
+        backend_l = str(job.get("backend") or "").strip().lower()
+        if backend_l != "wrapper":
             resolved_from_legacy_sid = False
-            if is_cmux_backend:
-                # Invariant (#2/#3): delegate to shared `_probe_cmux_session_state` (fail-closed whenever open!)
+            if backend_l == "cmux":
                 st_cm, det_cm = _probe_cmux_session_state(workdir, session_id=sid)
                 if st_cm != "STOPPED":
                     if st_cm == "ALIVE":
                         fork_needed = True
                     errors.append(det_cm)
-            elif bool(job.get("launch_identity_unverified")) and not bg_id:
-                # Invariant (#2): NEVER target a pre-existing resumed `session_id` or declare STOPPED when
-                # THIS `claude_bg` dispatch has no confirmed fresh `bg_id`!
+            elif (bool(job.get("launch_identity_unverified")) and not bg_id) or (
+                not bg_id and not sid and int(job.get("pid") or 0) <= 0 and int(job.get("child_pgid") or 0) <= 0
+            ):
+                is_unver = bool(job.get("launch_identity_unverified"))
                 ok_qu, agents_u, err_qu = query_claude_agents_checked(workdir)
                 if not ok_qu:
-                    errors.append(f"unable to inspect claude agents for unverified claude_bg job: {err_qu}")
+                    errors.append(f"unable to inspect claude agents for {'unverified claude_bg' if is_unver else 'unindexed'} job: {err_qu}")
                 else:
                     busy_u = [a for a in agents_u if _is_claude_agent_active(a)]
                     if busy_u:
+                        ag_id = busy_u[0].get("id") or busy_u[0].get("sessionId")
                         errors.append(
-                            f"unverified claude_bg launch cannot be confirmed stopped while agent {busy_u[0].get('id') or busy_u[0].get('sessionId')} is active (refusing to target old session_id)"
+                            f"unverified claude_bg launch cannot be confirmed stopped while agent {ag_id} is active (refusing to target old session_id)"
+                            if is_unver
+                            else f"unindexed claude job cannot be confirmed stopped while agent {ag_id} is busy"
                         )
                     else:
                         errors.append(
                             "unverified claude_bg launch without confirmed bg_id cannot be confirmed stopped via empty agents list (refusing to target old session_id)"
+                            if is_unver
+                            else "unindexed claude_bg job without bg_id/session_id cannot be confirmed stopped via empty agents list"
                         )
             elif not bg_id and sid:
-                # Invariant (#2): when recovering a legacy SID-only Claude stop target, inspect ALL matching
-                # agents for `sid` (never stop at an earlier idle entry while a sibling agent is still busy!).
                 ok_q0, agents0, err_q0 = query_claude_agents_checked(workdir)
                 if not ok_q0:
                     errors.append(f"unable to inspect claude agents for sid={sid}: {err_q0}")
                 else:
                     sid_matches = [ag for ag in agents0 if ag.get("sessionId") == sid]
-                    interactive_matches = [ag for ag in sid_matches if ag.get("kind") == "interactive"]
-                    for ag_i in interactive_matches:
-                        fork_needed = True
-                        if _is_claude_agent_active(ag_i):
-                            errors.append(
-                                f"interactive claude session {sid} is still active ({ag_i.get('state')}/{ag_i.get('status')}) and cannot be force-stopped"
-                            )
-                    active_bg = [
-                        ag for ag in sid_matches
-                        if ag.get("kind") != "interactive" and _is_claude_agent_active(ag)
-                    ]
-                    other_owned_set = set(owned_other_bg_ids or ())
-                    owned_by_others = [
-                        ag for ag in active_bg if ag.get("id") and str(ag["id"]) in other_owned_set
-                    ]
-                    unowned_active = [
-                        ag for ag in active_bg if not (ag.get("id") and str(ag["id"]) in other_owned_set)
-                    ]
+                    for ag_i in sid_matches:
+                        if ag_i.get("kind") == "interactive":
+                            fork_needed = True
+                            if _is_claude_agent_active(ag_i):
+                                errors.append(f"interactive claude session {sid} is still active ({ag_i.get('state')}/{ag_i.get('status')}) and cannot be force-stopped")
+                    active_bg = [ag for ag in sid_matches if ag.get("kind") != "interactive" and _is_claude_agent_active(ag)]
+                    other_owned = set(owned_other_bg_ids or ())
+                    owned_by_others = [ag for ag in active_bg if ag.get("id") and str(ag["id"]) in other_owned]
+                    unowned_active = [ag for ag in active_bg if not (ag.get("id") and str(ag["id"]) in other_owned)]
                     if len(unowned_active) > 1:
                         ids_str = ", ".join(str(a.get("id") or "<no-id>") for a in unowned_active)
-                        errors.append(
-                            f"ambiguous stop target for legacy claude session {sid}: {len(unowned_active)} active background agents ({ids_str})"
-                        )
+                        errors.append(f"ambiguous stop target for legacy claude session {sid}: {len(unowned_active)} active background agents ({ids_str})")
                     elif len(unowned_active) == 1:
                         if other_unverified_claude_jobs:
-                            errors.append(
-                                f"refusing legacy SID-only stop for {sid}: sibling claude job(s) {', '.join(other_unverified_claude_jobs[:3])} are starting/unverified on workdir"
-                            )
+                            errors.append(f"refusing legacy SID-only stop for {sid}: sibling claude job(s) {', '.join(other_unverified_claude_jobs[:3])} are starting/unverified on workdir")
                         elif unowned_active[0].get("id"):
-                            bg_id = str(unowned_active[0]["id"])
-                            resolved_from_legacy_sid = True
+                            bg_id, resolved_from_legacy_sid = str(unowned_active[0]["id"]), True
                         else:
-                            errors.append(
-                                f"active claude session {sid} has no background id and cannot be force-stopped"
-                            )
+                            errors.append(f"active claude session {sid} has no background id and cannot be force-stopped")
                     elif owned_by_others:
                         ids_str = ", ".join(str(a.get("id")) for a in owned_by_others)
-                        errors.append(
-                            f"refusing to stop claude agent(s) {ids_str} on session {sid}: explicitly owned by another job"
-                        )
-            elif not bg_id and not sid and int(job.get("pid") or 0) <= 0 and int(job.get("child_pgid") or 0) <= 0:
-                # Invariant (#6): unindexed claude_bg job without bg_id/session_id has no Dekker flag with the
-                # external daemon — an empty lookup CANNOT prove a delayed worker won't appear! Always fail closed!
-                ok_qu, agents_u, err_qu = query_claude_agents_checked(workdir)
-                if not ok_qu:
-                    errors.append(f"unable to inspect claude agents for unindexed job: {err_qu}")
-                else:
-                    busy_u = [a for a in agents_u if _is_claude_agent_active(a)]
-                    if busy_u:
-                        errors.append(
-                            f"unindexed claude job cannot be confirmed stopped while agent {busy_u[0].get('id') or busy_u[0].get('sessionId')} is busy"
-                        )
-                    else:
-                        errors.append(
-                            "unindexed claude_bg job without bg_id/session_id cannot be confirmed stopped via empty agents list"
-                        )
+                        errors.append(f"refusing to stop claude agent(s) {ids_str} on session {sid}: explicitly owned by another job")
             if bg_id:
-                binary = claude_bin() or "claude"
+                stop_proc = None
                 try:
-                    stop_proc = subprocess.run(
-                        [binary, "stop", bg_id],
-                        cwd=str(workdir),
-                        capture_output=True,
-                        text=True,
-                        timeout=8,
-                        check=False,
-                    )
+                    stop_proc = subprocess.run([claude_bin() or "claude", "stop", bg_id], cwd=str(workdir), capture_output=True, text=True, timeout=8, check=False)
                 except (OSError, subprocess.SubprocessError) as exc:
-                    stop_proc = None
                     errors.append(f"claude stop {bg_id} failed: {exc}")
-                final_c_state = "UNKNOWN"
-                final_c_detail = ""
+                final_c_state, final_c_detail = "UNKNOWN", ""
                 deadline = time.monotonic() + 3.0
                 while time.monotonic() < deadline:
-                    # Invariant (#2): when `bg_id` is verified directly, check THAT exact `bg_id` only;
-                    # when recovered from a legacy SID-only record, also verify no active sibling remains on `sid`!
                     c_state, c_det, _ = _probe_claude_bg_state(workdir, bg_id=bg_id, session_id="")
                     if c_state == "STOPPED" and resolved_from_legacy_sid and sid:
                         ok_s2, ags_s2, err_s2 = query_claude_agents_checked(workdir)
                         if not ok_s2:
                             c_state, c_det = "UNKNOWN", err_s2 or "claude agents query failed"
                         else:
-                            other_owned_set2 = set(owned_other_bg_ids or ())
-                            rem_active = [
-                                a for a in ags_s2
-                                if a.get("sessionId") == sid
-                                and _is_claude_agent_active(a)
-                                and not (a.get("id") and str(a["id"]) in other_owned_set2)
-                            ]
-                            if rem_active:
-                                c_state = "ALIVE"
-                                c_det = f"active sibling agent {rem_active[0].get('id') or sid} still running on session {sid}"
-                    final_c_state = c_state
-                    final_c_detail = c_det
+                            other_owned2 = set(owned_other_bg_ids or ())
+                            rem = [a for a in ags_s2 if a.get("sessionId") == sid and _is_claude_agent_active(a) and not (a.get("id") and str(a["id"]) in other_owned2)]
+                            if rem:
+                                c_state, c_det = "ALIVE", f"active sibling agent {rem[0].get('id') or sid} still running on session {sid}"
+                    final_c_state, final_c_detail = c_state, c_det
                     if c_state == "STOPPED":
                         break
                     time.sleep(0.2)
                 if final_c_state != "STOPPED":
-                    err_extra = (stop_proc.stderr.strip() if stop_proc and stop_proc.stderr else "")
+                    err_extra = stop_proc.stderr.strip() if (stop_proc and stop_proc.stderr) else ""
                     errors.append(
                         f"claude background agent {bg_id} stop unconfirmed ({final_c_state}: {final_c_detail})"
                         + (f" ({pf.redact_secret_like_strings(err_extra)})" if err_extra else "")
                     )
 
     pid, child_pgid, wrapper_pid = _read_pid_file_meta(job)
-    self_pgid = os.getpgrp()
-    self_pid = os.getpid()
-
-    # Invariants (#1/#2/#3): verify EACH OS entity (`wrapper`, `child`, `pgid`) independently BEFORE sending ANY
-    # signal! An `UNKNOWN` query fails closed (never signals that entity and blocks claim release); a `RECYCLED`
-    # child PID is skipped WITHOUT hiding a still-live original `wrapper` or surviving `pgid`!
+    self_pgid, self_pid = os.getpgrp(), os.getpid()
     ent = _verify_job_entities_identity(job, pid=pid, pgid=child_pgid, wrapper_pid=wrapper_pid)
-    pg_id_st, pg_id_det = ent["pgid"]
-    ch_id_st, ch_id_det = ent["child"]
-    wr_id_st, wr_id_det = ent["wrapper"]
+    pg_id_st, ch_id_st, wr_id_st = ent["pgid"][0], ent["child"][0], ent["wrapper"][0]
     seen_unk: set[str] = set()
-    for st_u, det_u in ((pg_id_st, pg_id_det), (ch_id_st, ch_id_det), (wr_id_st, wr_id_det)):
+    for st_u, det_u in (ent["pgid"], ent["child"], ent["wrapper"]):
         if st_u == "UNKNOWN" and det_u not in seen_unk:
             seen_unk.add(det_u)
             errors.append(det_u)
@@ -12977,14 +10352,10 @@ def _stop_job_worker_checked(
     eff_wpid = wrapper_pid if (wr_id_st == "MATCH" and wrapper_pid > 0 and wrapper_pid != self_pid) else 0
 
     if child_pgid > 1 and child_pgid != self_pgid:
-        # Verify pid/pgid identity ONLY for matched leaders still present in process table (even when
-        # `child_pgid` itself does not exist in OS, a live matched `eff_pid` with a different PGID MUST
-        # fail closed instead of falling through to bare `kill(eff_pid)`!).
         pgid_safe = True
-        check_leader = eff_pid if (eff_pid > 0 and _pid_exists_syscall(eff_pid)) else (
-            eff_wpid
-            if (eff_wpid > 0 and eff_wpid == child_pgid and _pid_exists_syscall(eff_wpid))
-            else 0
+        check_leader = (
+            eff_pid if (eff_pid > 0 and _pid_exists_syscall(eff_pid))
+            else (eff_wpid if (eff_wpid > 0 and eff_wpid == child_pgid and _pid_exists_syscall(eff_wpid)) else 0)
         )
         if check_leader > 0:
             match_st, match_det = _verify_pid_pgid_match(check_leader, child_pgid)
@@ -12992,87 +10363,20 @@ def _stop_job_worker_checked(
                 pgid_safe = False
                 errors.append(f"cannot safely stop worker group: {match_det}")
         if pgid_safe and eff_pgid > 1:
-            pre_st, _ = _probe_process_group_state(eff_pid, eff_pgid)
-            if pre_st != "STOPPED":
-                try:
-                    os.killpg(eff_pgid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                except OSError as exc:
-                    errors.append(f"killpg({eff_pgid}, SIGTERM) failed: {exc}")
-                if eff_wpid > 0 and eff_wpid != eff_pid and _pid_exists_syscall(eff_wpid):
-                    try:
-                        os.kill(eff_wpid, signal.SIGTERM)
-                    except OSError:
-                        pass
-                deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline:
-                    st_now, _ = _probe_process_group_state(eff_pid, eff_pgid)
-                    if st_now == "STOPPED":
-                        break
-                    time.sleep(0.12)
-                st_after_term, _ = _probe_process_group_state(eff_pid, eff_pgid)
-                if st_after_term != "STOPPED":
-                    try:
-                        os.killpg(eff_pgid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    except OSError as exc:
-                        errors.append(f"killpg({eff_pgid}, SIGKILL) failed: {exc}")
-                    if eff_wpid > 0 and eff_wpid != eff_pid and _pid_exists_syscall(eff_wpid):
-                        try:
-                            os.kill(eff_wpid, signal.SIGKILL)
-                        except OSError:
-                            pass
-                    k_deadline = time.monotonic() + 1.5
-                    while time.monotonic() < k_deadline:
-                        st_k, _ = _probe_process_group_state(eff_pid, eff_pgid)
-                        if st_k == "STOPPED":
-                            break
-                        time.sleep(0.1)
-                final_pg_st, final_pg_det = _probe_process_group_state(eff_pid, eff_pgid)
-                if final_pg_st != "STOPPED":
-                    errors.append(f"worker group pgid={eff_pgid} not confirmed stopped ({final_pg_st}: {final_pg_det})")
+            _terminate_os_target(
+                eff_pid, eff_pgid, kill_pgid=eff_pgid, also_pid=(eff_wpid if eff_wpid != eff_pid else 0),
+                label=f"worker group pgid={eff_pgid}", errors=errors,
+            )
     elif child_pgid <= 1 and eff_pid > 0:
-        pre_st, _ = _probe_process_group_state(eff_pid, 0)
-        if pre_st != "STOPPED":
-            try:
-                os.kill(eff_pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            except OSError as exc:
-                errors.append(f"kill({eff_pid}, SIGTERM) failed: {exc}")
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline:
-                if _probe_process_group_state(eff_pid, 0)[0] == "STOPPED":
-                    break
-                time.sleep(0.12)
-            if _probe_process_group_state(eff_pid, 0)[0] != "STOPPED":
-                try:
-                    os.kill(eff_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except OSError as exc:
-                    errors.append(f"kill({eff_pid}, SIGKILL) failed: {exc}")
-                k_deadline = time.monotonic() + 1.5
-                while time.monotonic() < k_deadline:
-                    if _probe_process_group_state(eff_pid, 0)[0] == "STOPPED":
-                        break
-                    time.sleep(0.1)
-            final_p_st, final_p_det = _probe_process_group_state(eff_pid, 0)
-            if final_p_st != "STOPPED":
-                errors.append(f"process pid={eff_pid} not confirmed stopped ({final_p_st}: {final_p_det})")
+        _terminate_os_target(eff_pid, 0, kill_pid=eff_pid, label=f"process pid={eff_pid}", errors=errors)
 
-    # Invariant (#1/#2/#3): an early or still-live verified `wrapper_pid` MUST be signalled and confirmed stopped
-    # (even when `child_pid` was recycled!), AND any direct child process groups discovered before killing the
-    # wrapper plus verified late `pid_file` entries MUST also be stopped!
     if eff_wpid > 0 and eff_wpid != eff_pid:
         pre_child_groups: set[int] = set()
         pre_child_pids: list[int] = []
-        w_pre_st, _ = _probe_process_group_state(eff_wpid, 0)
-        if w_pre_st != "STOPPED":
+
+        def _scan_wrapper_children() -> None:
             for cpid in _list_direct_child_pids(eff_wpid):
-                if cpid != self_pid:
+                if cpid != self_pid and cpid not in pre_child_pids:
                     pre_child_pids.append(cpid)
                     try:
                         cpg = os.getpgid(cpid)
@@ -13080,110 +10384,41 @@ def _stop_job_worker_checked(
                             pre_child_groups.add(cpg)
                     except OSError:
                         pass
-            try:
-                os.kill(eff_wpid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            except OSError as exc:
-                errors.append(f"kill(wrapper_pid={eff_wpid}, SIGTERM) failed: {exc}")
-            w_dl = time.monotonic() + 2.0
-            while time.monotonic() < w_dl:
-                if _probe_process_group_state(eff_wpid, 0)[0] == "STOPPED":
-                    break
-                time.sleep(0.1)
-            if _probe_process_group_state(eff_wpid, 0)[0] != "STOPPED":
-                # Refresh child list once more right before SIGKILL in case a child spawned during grace period
-                for cpid in _list_direct_child_pids(eff_wpid):
-                    if cpid != self_pid and cpid not in pre_child_pids:
-                        pre_child_pids.append(cpid)
-                        try:
-                            cpg = os.getpgid(cpid)
-                            if cpg > 1 and cpg != self_pgid:
-                                pre_child_groups.add(cpg)
-                        except OSError:
-                            pass
-                try:
-                    os.kill(eff_wpid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except OSError as exc:
-                    errors.append(f"kill(wrapper_pid={eff_wpid}, SIGKILL) failed: {exc}")
-                wk_dl = time.monotonic() + 1.5
-                while time.monotonic() < wk_dl:
-                    if _probe_process_group_state(eff_wpid, 0)[0] == "STOPPED":
-                        break
-                    time.sleep(0.1)
-            w_fin_st, w_fin_det = _probe_process_group_state(eff_wpid, 0)
-            if w_fin_st != "STOPPED":
-                errors.append(f"wrapper_pid={eff_wpid} not confirmed stopped ({w_fin_st}: {w_fin_det})")
-        # Stop any direct child groups discovered before killing the wrapper (defense-in-depth for non-shared PGIDs)
+
+        if _probe_process_group_state(eff_wpid, 0)[0] != "STOPPED":
+            _scan_wrapper_children()
+            _terminate_os_target(
+                eff_wpid, 0, kill_pid=eff_wpid, label=f"wrapper_pid={eff_wpid}",
+                errors=errors, poll_step=0.1, on_before_kill=_scan_wrapper_children,
+            )
         for cpg in sorted(pre_child_groups):
-            if cpg == eff_pgid or cpg == self_pgid:
-                continue
-            if _probe_process_group_state(0, cpg)[0] != "STOPPED":
-                try:
-                    os.killpg(cpg, signal.SIGTERM)
-                except OSError:
-                    pass
-                c_dl = time.monotonic() + 1.5
-                while time.monotonic() < c_dl:
-                    if _probe_process_group_state(0, cpg)[0] == "STOPPED":
-                        break
-                    time.sleep(0.1)
-                if _probe_process_group_state(0, cpg)[0] != "STOPPED":
-                    try:
-                        os.killpg(cpg, signal.SIGKILL)
-                    except OSError:
-                        pass
-                    time.sleep(0.2)
-                cp_st, cp_det = _probe_process_group_state(0, cpg)
-                if cp_st != "STOPPED":
-                    errors.append(f"wrapper child group pgid={cpg} not confirmed stopped ({cp_st}: {cp_det})")
-        # Re-read pid_file after stopping wrapper in case wrapper spawned a child group right before exiting!
+            if cpg not in (eff_pgid, self_pgid):
+                _terminate_os_target(
+                    0, cpg, kill_pgid=cpg, label=f"wrapper child group pgid={cpg}",
+                    errors=errors, term_sec=1.5, kill_sec=0.2, poll_step=0.1, kill_step=0.0, record_kill_err=False,
+                )
         late_pid, late_pgid, _ = _read_pid_file_meta(job)
-        if late_pgid > 1 and late_pgid != self_pgid and late_pgid != child_pgid:
+        if late_pgid > 1 and late_pgid not in (self_pgid, child_pgid):
             late_ent = _verify_job_entities_identity(job, pid=late_pid, pgid=late_pgid, wrapper_pid=0)
-            late_pg_st, late_pg_det = late_ent["pgid"]
-            late_eff_pid = late_pid if late_ent["child"][0] == "MATCH" else 0
-            if late_pg_st == "UNKNOWN":
-                errors.append(late_pg_det)
-            elif late_pg_st == "MATCH":
-                if _probe_process_group_state(late_eff_pid, late_pgid)[0] != "STOPPED":
-                    try:
-                        os.killpg(late_pgid, signal.SIGTERM)
-                    except OSError:
-                        pass
-                    ld_dl = time.monotonic() + 1.5
-                    while time.monotonic() < ld_dl:
-                        if _probe_process_group_state(late_eff_pid, late_pgid)[0] == "STOPPED":
-                            break
-                        time.sleep(0.1)
-                    if _probe_process_group_state(late_eff_pid, late_pgid)[0] != "STOPPED":
-                        try:
-                            os.killpg(late_pgid, signal.SIGKILL)
-                        except OSError:
-                            pass
-                        time.sleep(0.2)
-                    lp_st, lp_det = _probe_process_group_state(late_eff_pid, late_pgid)
-                    if lp_st != "STOPPED":
-                        errors.append(f"late child group pgid={late_pgid} not confirmed stopped ({lp_st}: {lp_det})")
+            if late_ent["pgid"][0] == "UNKNOWN":
+                errors.append(late_ent["pgid"][1])
+            elif late_ent["pgid"][0] == "MATCH":
+                late_eff_pid = late_pid if late_ent["child"][0] == "MATCH" else 0
+                _terminate_os_target(
+                    late_eff_pid, late_pgid, kill_pgid=late_pgid, label=f"late child group pgid={late_pgid}",
+                    errors=errors, term_sec=1.5, kill_sec=0.2, poll_step=0.1, kill_step=0.0, record_kill_err=False,
+                )
 
     tmux_target = str(job.get("tmux_window_id") or job.get("tmux_target") or "").strip()
     if tmux_bin() and tmux_target:
-        # Invariant (#6/#7): NEVER call coarse `kill-window` (TOCTOU can kill a concurrently split sibling pane!).
-        # Kill ONLY each positively verified `pane_id` belonging to THIS job; tmux auto-closes empty windows!
-        panes_t = _tmux_list_panes_in_window(tmux_target)
-        matched_panes = [p for p in panes_t if _tmux_pane_matches_job(p, job)]
-        for mp in matched_panes:
+        for mp in _tmux_list_panes_in_window(tmux_target):
             pid_t = str(mp.get("pane_id") or "").strip()
-            if pid_t:
+            if pid_t and _tmux_pane_matches_job(mp, job):
                 rc_kp, _, err_kp = _tmux_run(["kill-pane", "-t", pid_t])
                 if rc_kp != 0 and err_kp and "can't find" not in err_kp.lower() and "no server" not in err_kp.lower():
                     errors.append(f"tmux kill-pane {pid_t} failed: {err_kp}")
 
-    # Invariant (#7/#13): redact & publish private Codex `-o` raw reply temp file once worker is confirmed stopped,
-    # NEVER wiping raw_reply_file if publishing public reply fails!
-    if len(errors) == 0 and job.get("raw_reply_file"):
+    if not errors and job.get("raw_reply_file"):
         pub_ok, pub_err = _publish_redacted_reply_file(
             Path(str(job["raw_reply_file"])),
             Path(str(job["last_msg_file"])) if job.get("last_msg_file") else None,
@@ -13192,12 +10427,6 @@ def _stop_job_worker_checked(
             print(f"[warn] {pub_err}", file=sys.stderr)
 
     return len(errors) == 0, fork_needed, "; ".join(errors)
-
-
-def _stop_job_worker(job: dict[str, Any], harness: str, workdir: Path, sid: str) -> bool:
-    """Backward-compatible wrapper returning fork_needed boolean."""
-    _, fork_needed, _ = _stop_job_worker_checked(job, harness, workdir, sid)
-    return fork_needed
 
 
 def _collect_job_diagnostic_text(job: dict[str, Any] | None, res: dict[str, Any] | None = None) -> str:
@@ -13601,165 +10830,119 @@ def _execute_failover(
     ok_depth, depth, next_env = check_recursion_depth(False)
     if not ok_depth:
         return {"ok": False, "reason": "max_recursion_depth", "depth": depth}
-
     if harness not in pf.SUPPORTED_PROVIDER_HARNESSES:
         return {
-            "ok": False,
-            "reason": "unsupported_failover_harness",
+            "ok": False, "reason": "unsupported_failover_harness",
             "error": f"Provider failover is only supported for {', '.join(pf.SUPPORTED_PROVIDER_HARNESSES)}, not {harness!r}",
         }
-
     cur_phase = str(manifest.get("phase") or "")
     if cur_phase in BLOCKED_DISPATCH_PHASES and not force:
         return {
-            "ok": False,
-            "reason": "run_already_terminal",
-            "phase": cur_phase,
+            "ok": False, "reason": "run_already_terminal", "phase": cur_phase,
             "error": f"Run is in phase {cur_phase}; pass --force to override",
         }
 
-    # Security invariant: NEVER fail over without a verified write-mode source job, NEVER escalate consult -> write,
-    # and NEVER allow an explicit session_id unless it matches the write source job's OWN verified session_id!
+    # Security invariant: verified write-mode source job only; never escalate consult -> write or mismatch workdir/sid.
     if not isinstance(old_job, dict) or not old_job.get("job_id"):
         return {
-            "ok": False,
-            "reason": "unverified_failover_source",
+            "ok": False, "reason": "unverified_failover_source",
             "error": "未找到可验证的写模式源任务 (mode=write)；禁止在权限上限未确认时执行写恢复 failover。",
         }
     old_job_id = str(old_job.get("job_id") or "")
-    old_mode = str(old_job.get("mode") or "").strip().lower()
-    old_sandbox = str(old_job.get("sandbox") or "").strip().lower()
-    if old_mode != "write" or old_sandbox == "read-only":
+    if str(old_job.get("mode") or "").strip().lower() != "write" or str(old_job.get("sandbox") or "").strip().lower() == "read-only":
         return {
-            "ok": False,
-            "reason": "consult_failover_forbidden",
+            "ok": False, "reason": "consult_failover_forbidden", "old_job_id": old_job_id,
             "error": "只读咨询任务 (mode=consult / sandbox=read-only) 禁止故障转移为可写 delegate worker；请直接重新执行 `loopctl.py consult --provider <目标>`。",
-            "old_job_id": old_job_id,
         }
     old_status_pre = str(old_job.get("status") or "").strip().upper()
     if old_status_pre in MONOTONIC_FINAL_JOB_STATUSES:
         return {
             "ok": False,
             "reason": "failover_already_in_progress" if old_status_pre == "FAILOVER_SWITCHED" else "job_already_terminal",
-            "status": old_status_pre,
-            "old_job_id": old_job_id,
+            "status": old_status_pre, "old_job_id": old_job_id,
             "replaced_by_job_id": str(old_job.get("replaced_by_job_id") or ""),
             "error": f"源任务 {old_job_id} 已处于不可逆终态 ({old_status_pre})，禁止故障转移。",
         }
-    # Invariant (#5): source job's workdir MUST match the failover target workdir in the shared entrypoint
-    # (guards BOTH manual `providers failover` AND automatic `watch --auto-failover`)!
     old_workdir_raw = str(old_job.get("workdir") or "").strip()
     if old_workdir_raw:
         old_wd_resolved = Path(old_workdir_raw).resolve()
         if not _same_physical_dir(old_wd_resolved, workdir):
             return {
-                "ok": False,
-                "reason": "conflicting_failover_selectors",
+                "ok": False, "reason": "conflicting_failover_selectors", "old_job_id": old_job_id,
+                "expected_workdir": str(old_wd_resolved), "received_workdir": str(workdir.resolve()),
                 "error": f"传入的工作目录 ({workdir.resolve()}) 与源任务 {old_job_id} 的工作目录 ({old_wd_resolved}) 不一致，拒绝跨工作树恢复。",
-                "old_job_id": old_job_id,
-                "expected_workdir": str(old_wd_resolved),
-                "received_workdir": str(workdir.resolve()),
             }
     explicit_sid = (session_id or "").strip()
     verified_old_sid = _verified_job_session_id(old_job, harness, workdir)
-    # Invariant (#5): unconditionally block consult session_id whether passed explicitly OR implicitly attached to old_job!
     for cand_sid in (explicit_sid, verified_old_sid):
         if cand_sid and _is_consult_session_id(run_dir, manifest, cand_sid):
             return {
-                "ok": False,
-                "reason": "consult_failover_forbidden",
+                "ok": False, "reason": "consult_failover_forbidden", "old_job_id": old_job_id,
                 "error": f"会话 ({cand_sid}) 属于只读咨询任务 (consult)，禁止故障转移为可写 delegate worker。",
-                "old_job_id": old_job_id,
             }
     if explicit_sid and (not verified_old_sid or explicit_sid != verified_old_sid):
         return {
-            "ok": False,
-            "reason": "conflicting_failover_selectors",
+            "ok": False, "reason": "conflicting_failover_selectors", "old_job_id": old_job_id,
             "error": f"传入的 --session-id ({explicit_sid}) 与源任务 {old_job_id} 已验证的 session_id ({verified_old_sid or '<empty>'}) 不一致，拒绝恢复。",
-            "old_job_id": old_job_id,
         }
 
     safe_reason = pf.redact_secret_like_strings(str(reason or ""))
-    old_prov_id = str((old_job or {}).get("provider_id") or "")
-    old_prov_name = str((old_job or {}).get("provider_name") or "")
+    old_prov_id = str(old_job.get("provider_id") or "")
+    old_prov_name = str(old_job.get("provider_name") or "")
     if not old_prov_name:
         try:
-            all_provs = pf.list_cc_switch_providers(harness)
-            cur_p = next((p for p in all_provs if p.get("is_current")), None)
+            cur_p = next((p for p in pf.list_cc_switch_providers(harness) if p.get("is_current")), None)
             if cur_p:
                 old_prov_id = old_prov_id or str(cur_p.get("id") or "")
                 old_prov_name = str(cur_p.get("name") or "")
         except Exception:
             pass
 
-    tried_list = [str(x) for x in ((old_job or {}).get("tried_providers") or []) if str(x)]
+    tried_list = [str(x) for x in (old_job.get("tried_providers") or []) if str(x)]
     if old_prov_id and old_prov_id not in tried_list:
         tried_list.append(old_prov_id)
 
-    failover_count = int((old_job or {}).get("failover_count") or 0)
+    failover_count = int(old_job.get("failover_count") or 0)
     if not same_provider_downgrade and failover_count >= max_failovers and not force:
         return {
-            "ok": False,
-            "reason": "max_failovers_reached",
-            "failover_count": failover_count,
-            "max_failovers": max_failovers,
-            "old_job_id": old_job_id,
+            "ok": False, "reason": "max_failovers_reached",
+            "failover_count": failover_count, "max_failovers": max_failovers, "old_job_id": old_job_id,
         }
 
     fallbacks = _resolve_effective_fallbacks(harness, manifest, job_meta=old_job, cli_fallback=cli_fallback)
     if to_provider_spec.strip():
         target_provider = pf.resolve_provider(harness, to_provider_spec)
     else:
-        target_provider = _select_next_fallback_provider(
-            fallbacks, tried_ids=set(tried_list), current_id=old_prov_id
-        )
+        target_provider = _select_next_fallback_provider(fallbacks, tried_ids=set(tried_list), current_id=old_prov_id)
         if not target_provider:
-            return {
-                "ok": False,
-                "reason": "no_fallback_provider_available",
-                "old_job_id": old_job_id,
-                "tried_providers": tried_list,
-            }
+            return {"ok": False, "reason": "no_fallback_provider_available", "old_job_id": old_job_id, "tried_providers": tried_list}
 
     effective_sid = verified_old_sid
-
-    # Gather recent turns & stdout tail for zero-token checkpoint before modifying files
     recent_turns: list[dict[str, Any]] = []
     last_stop_reason = ""
     if harness == "claude":
-        cc_p = _safe_job_artifact_path(old_job.get("stdout_jsonl"))
-        if cc_p is None and effective_sid:
-            cc_p = _safe_job_artifact_path(find_cc_jsonl(workdir, effective_sid))
+        cc_p = _safe_job_artifact_path(old_job.get("stdout_jsonl")) or (
+            _safe_job_artifact_path(find_cc_jsonl(workdir, effective_sid)) if effective_sid else None
+        )
         if cc_p is not None:
             cc_info = parse_cc_jsonl_tail(cc_p, 6)
-            recent_turns = list(cc_info.get("recent_turns") or [])
-            last_stop_reason = str(cc_info.get("last_stop_reason") or "")
-    elif harness == "codex":
-        roll_p = find_codex_rollout(workdir, effective_sid) if effective_sid else None
+            recent_turns, last_stop_reason = list(cc_info.get("recent_turns") or []), str(cc_info.get("last_stop_reason") or "")
+    elif harness == "codex" and effective_sid:
+        roll_p = find_codex_rollout(workdir, effective_sid)
         if roll_p and roll_p.exists():
             r_info = parse_codex_rollout_tail(roll_p, 6)
             recent_turns = list(r_info.get("recent_turns") or [])
             last_stop_reason = "turn_aborted" if r_info.get("has_aborted") else ("task_complete" if r_info.get("has_task_complete") else "")
 
     stdout_tail = extra_diagnostic_tail or _collect_job_diagnostic_text(old_job)
-    orig_prompt_file = str((old_job or {}).get("prompt_file") or "")
-    branch = str((old_job or {}).get("branch") or resolve_worktree_branch(workdir))
-    base_commit = str(manifest.get("base_commit") or git_head_short(workdir))
-
+    branch = str(old_job.get("branch") or resolve_worktree_branch(workdir))
     cp_payload = pf.build_session_checkpoint(
-        job_id=old_job_id,
-        harness=harness,
-        workdir=workdir,
-        branch=branch,
-        base_commit=base_commit,
-        session_id=effective_sid,
-        from_provider=old_prov_name or old_prov_id or "当前默认配置",
-        to_provider=target_provider,
-        reason=safe_reason,
-        original_prompt_file=orig_prompt_file,
-        recent_turns=recent_turns,
-        last_stop_reason=last_stop_reason,
-        stdout_tail=stdout_tail,
+        job_id=old_job_id, harness=harness, workdir=workdir, branch=branch,
+        base_commit=str(manifest.get("base_commit") or git_head_short(workdir)),
+        session_id=effective_sid, from_provider=old_prov_name or old_prov_id or "当前默认配置",
+        to_provider=target_provider, reason=safe_reason,
+        original_prompt_file=str(old_job.get("prompt_file") or ""),
+        recent_turns=recent_turns, last_stop_reason=last_stop_reason, stdout_tail=stdout_tail,
     )
     cp_md_text = pf.render_checkpoint_markdown(cp_payload)
     checkpoint_md_path = run_dir / f"CHECKPOINT-{old_job_id}.md"
@@ -13770,118 +10953,112 @@ def _execute_failover(
         return {"ok": False, "reason": "missing_session_id_for_resume", "old_job_id": old_job_id}
     want_tier1 = norm_mode in ("auto", "resume") and bool(effective_sid)
 
-    ts_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
-    rand4 = secrets.token_hex(2)
-    wave = str((old_job or {}).get("wave") or "")
-    track = str((old_job or {}).get("track") or "")
-    label = str((old_job or {}).get("label") or f"fo-{harness}")
-    role_name = str((old_job or {}).get("role_name") or "executor")
-    sandbox_mode = str((old_job or {}).get("sandbox") or "workspace-write")
+    ts_tag, rand4 = datetime.now().strftime("%Y%m%d-%H%M%S"), secrets.token_hex(2)
+    wave, track = str(old_job.get("wave") or ""), str(old_job.get("track") or "")
+    label = str(old_job.get("label") or f"fo-{harness}")
+    role_name = str(old_job.get("role_name") or "executor")
+    sandbox_mode = str(old_job.get("sandbox") or "workspace-write")
     label_slug = sanitize_tmux_name(label or track or role_name, max_len=14)
     win_name = sanitize_tmux_name(label or track or f"{harness}-{role_name}", max_len=18)
     slug = str(manifest.get("slug") or repo.name)
     run_scope = str(manifest.get("run_id") or run_dir.name)
-    reasoning_effort = str((old_job or {}).get("reasoning_effort") or "")
+    reasoning_effort = str(old_job.get("reasoning_effort") or "")
     new_failover_count = failover_count if same_provider_downgrade else (failover_count + 1)
     next_tried = list(tried_list)
     if target_provider["id"] not in next_tried:
         next_tried.append(target_provider["id"])
 
     if dry_run:
-        tier_label = "native_resume" if want_tier1 else "checkpoint_handoff"
         preview_job_id = f"{harness}-{label_slug}-{ts_tag}-{rand4}"
         rt_preview = pf.materialize_provider_runtime(harness, target_provider["id"], run_scope, preview_job_id, workdir, dry_run=True)
         prompt_preview = pf.render_native_resume_prompt(cp_payload, checkpoint_md_path) if want_tier1 else cp_md_text
         argv_preview = build_delegate_argv(
-            harness,
-            workdir,
-            prompt_preview,
-            model="",
-            session_id=effective_sid if want_tier1 else "",
-            session_name=f"{slug}: {label}",
-            sandbox=sandbox_mode,
-            last_msg_file=run_dir / JOBS_DIR / f"{preview_job_id}-last.md",
-            sync=False,
-            reasoning_effort=reasoning_effort,
-            claude_settings_file=str(rt_preview.get("settings_file") or ""),
+            harness, workdir, prompt_preview, model="", session_id=effective_sid if want_tier1 else "",
+            session_name=f"{slug}: {label}", sandbox=sandbox_mode,
+            last_msg_file=run_dir / JOBS_DIR / f"{preview_job_id}-last.md", sync=False,
+            reasoning_effort=reasoning_effort, claude_settings_file=str(rt_preview.get("settings_file") or ""),
         )
         return {
-            "ok": True,
-            "dry_run": True,
-            "old_job_id": old_job_id,
-            "from_provider": old_prov_name or old_prov_id,
-            "to_provider": target_provider,
-            "recovery_mode": tier_label,
-            "checkpoint_md": str(checkpoint_md_path),
-            "checkpoint_json": str(checkpoint_json_path),
+            "ok": True, "dry_run": True, "old_job_id": old_job_id,
+            "from_provider": old_prov_name or old_prov_id, "to_provider": target_provider,
+            "recovery_mode": "native_resume" if want_tier1 else "checkpoint_handoff",
+            "checkpoint_md": str(checkpoint_md_path), "checkpoint_json": str(checkpoint_json_path),
             "argv": argv_preview,
         }
 
-    def _safe_clean_rt(rt_path: str, *, jid_hint: str = "") -> None:
-        if rt_path:
-            pf.release_runtime_lease(rt_path, job_id=jid_hint)
-            try:
-                pf.cleanup_runtime_dir(rt_path)
-            except (OSError, ValueError):
-                pass
-
-    # Pre-validate AND materialize the exact target provider runtime ONCE BEFORE CAS or stopping old worker!
-    # Guarantees malformed config (incl. Python 3.10 missing TOML parser) aborts cleanly without touching old worker,
-    # and the first replacement launch uses this exact already-verified runtime directory without re-reading DB.
     fo_backend = "claude_bg" if harness == "claude" else "wrapper"
     first_replacement_jid = f"{harness}-{label_slug}-{ts_tag}-{rand4}"
     first_pid_file = str(run_dir / JOBS_DIR / f"{first_replacement_jid}.pid.json") if fo_backend == "wrapper" else ""
-    pre_materialized_rt: dict[str, Any] | None = pf.materialize_provider_runtime(
-        harness,
-        target_provider["id"],
-        run_scope,
-        first_replacement_jid,
-        workdir,
-        dry_run=False,
-        lease_meta={
-            "repo": str(repo.resolve()),
-            "workdir": str(workdir.resolve()),
-            "run_id": run_scope,
-            "session_name": f"{slug}: {label} [{first_replacement_jid[-4:]}]",
-            "pid_file": first_pid_file,
-            "backend": fo_backend,
-        },
-    )
+
+    def _safe_clean_rt(rt_path: str, *, jid_hint: str = "") -> None:
+        _cleanup_job_runtime(rt_path, jid_hint)
+
+    def _render_dialogue_quiet() -> None:
+        try:
+            render_dialogue(repo, run_dir)
+        except Exception:
+            pass
+
+    def _materialize_fo_rt(jid_val: str, pid_f: str) -> dict[str, Any]:
+        return pf.materialize_provider_runtime(
+            harness, target_provider["id"], run_scope, jid_val, workdir, dry_run=False,
+            lease_meta={
+                "repo": str(repo.resolve()), "workdir": str(workdir.resolve()), "run_id": run_scope,
+                "session_name": f"{slug}: {label} [{jid_val[-4:]}]", "pid_file": pid_f, "backend": fo_backend,
+            },
+        )
+
+    # Pre-validate & materialize target provider runtime ONCE BEFORE CAS or stopping old worker!
+    pre_materialized_rt: dict[str, Any] = _materialize_fo_rt(first_replacement_jid, first_pid_file)
     pre_rt_dir = str(pre_materialized_rt.get("runtime_dir") or "")
 
-    # Step 1 (CAS under manifest lock): wait/cancel if source is still STARTING, reload latest old_job handles,
-    # then claim exclusive failover ownership for old_job!
     cas_token = secrets.token_hex(6)
     prev_old_status = str(old_job.get("status") or "RUNNING")
     starting_launcher_pid = 0
+
     def _is_active_failover_in_progress(tj: dict[str, Any]) -> bool:
         if tj.get("status") == "FAILOVER_SWITCHED":
             return True
         if tj.get("failover_state") != "IN_PROGRESS":
             return False
         fo_pid = int(tj.get("failover_pid") or 0)
-        # Invariant (#7): if the previous failover coordinator process died (e.g. SIGKILL), allow recovery
-        # instead of permanently bricking the job!
-        if fo_pid > 0 and fo_pid != os.getpid() and not is_pid_alive(fo_pid):
-            return False
-        return True
+        return not (fo_pid > 0 and fo_pid != os.getpid() and not is_pid_alive(fo_pid))
+
+    def _check_target_locked(cur_m: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        if str(cur_m.get("phase") or "") in BLOCKED_DISPATCH_PHASES and not force:
+            _safe_clean_rt(pre_rt_dir, jid_hint=first_replacement_jid)
+            return None, {"ok": False, "reason": "run_already_terminal", "phase": cur_m.get("phase"), "old_job_id": old_job_id}
+        tj = _find_job_in_manifest(cur_m, old_job_id)
+        if tj is not None:
+            if _is_active_failover_in_progress(tj):
+                _safe_clean_rt(pre_rt_dir, jid_hint=first_replacement_jid)
+                return None, {
+                    "ok": False, "reason": "failover_already_in_progress", "old_job_id": old_job_id,
+                    "replaced_by_job_id": str(tj.get("replaced_by_job_id") or ""),
+                }
+            tj_st = str(tj.get("status") or "").strip().upper()
+            if tj_st in MONOTONIC_FINAL_JOB_STATUSES:
+                _safe_clean_rt(pre_rt_dir, jid_hint=first_replacement_jid)
+                return None, {
+                    "ok": False, "reason": "job_already_terminal", "status": tj_st, "old_job_id": old_job_id,
+                    "error": f"源任务 {old_job_id} 已处于不可逆终态 ({tj_st})，拒绝故障转移。",
+                }
+        return tj, None
 
     def _reconcile_orphaned_successor_if_any() -> dict[str, Any] | None:
-        """If a previous failover coordinator died after launching a successor (`failover_from == old_job_id`),
-        reconcile a COMPLETED or still-ALIVE successor instead of launching a duplicate replacement!"""
-        cand_succs: list[dict[str, Any]] = []
+        """Reconcile a COMPLETED or still-ALIVE successor left by a crashed failover coordinator."""
         with _manifest_lock(run_dir, readonly=True):
             pre_m = load_manifest(run_dir)
-            tj_now = next((j for j in (pre_m.get("jobs") or []) if isinstance(j, dict) and j.get("job_id") == old_job_id), None)
+            tj_now = _find_job_in_manifest(pre_m, old_job_id)
             if tj_now is not None and _is_active_failover_in_progress(tj_now):
                 return None
-            for sj in pre_m.get("jobs") or []:
-                if isinstance(sj, dict) and str(sj.get("failover_from") or "") == old_job_id:
-                    cand_succs.append(dict(sj))
+            cand_succs = [
+                dict(sj) for sj in (pre_m.get("jobs") or [])
+                if isinstance(sj, dict) and str(sj.get("failover_from") or "") == old_job_id
+            ]
         live_or_done: tuple[str, str, dict[str, Any] | None, dict[str, Any]] | None = None
         for sj in reversed(cand_succs):
-            s_jid = str(sj.get("job_id") or "")
-            s_st = str(sj.get("status") or "").strip().upper()
+            s_jid, s_st = str(sj.get("job_id") or ""), str(sj.get("status") or "").strip().upper()
             if not s_jid or s_st in ("STOPPED", "CANCELLED"):
                 continue
             if s_st == "COMPLETED":
@@ -13896,33 +11073,22 @@ def _execute_failover(
                 break
         if live_or_done is None:
             return None
+
         succ_kind, succ_jid, succ_ex, succ_snap = live_or_done
         succ_delivery_head = ""
         succ_liveness = "ALIVE"
         if succ_kind == "COMPLETED" and succ_ex is not None:
             succ_liveness = _probe_job_liveness(succ_snap, repo=repo)[0]
             succ_delivery_head = str(succ_ex.get("head_commit_full") or "").strip()
-            if (
-                not succ_delivery_head
-                and succ_snap.get("mode", "write") == "write"
-                and succ_snap.get("workdir")
-            ):
+            if not succ_delivery_head and succ_snap.get("mode", "write") == "write" and succ_snap.get("workdir"):
                 succ_delivery_head = _read_head_if_claim_owned(
-                    repo,
-                    Path(str(succ_snap["workdir"])),
-                    job_id=succ_jid,
-                    spawn_token=str(succ_snap.get("spawn_token") or ""),
+                    repo, Path(str(succ_snap["workdir"])), job_id=succ_jid, spawn_token=str(succ_snap.get("spawn_token") or ""),
                 )
-        succ_raw_reply = ""
-        succ_last_msg = ""
+        succ_raw_reply = succ_last_msg = succ_spawn_token = succ_rt_to_clean = ""
         succ_release_wd: Path | None = None
-        succ_spawn_token = ""
-        succ_rt_to_clean = ""
         with _manifest_lock(run_dir):
             rec_m = load_manifest(run_dir)
-            tj_rec = next((j for j in (rec_m.get("jobs") or []) if isinstance(j, dict) and j.get("job_id") == old_job_id), None)
-            sj_rec = next((j for j in (rec_m.get("jobs") or []) if isinstance(j, dict) and j.get("job_id") == succ_jid), None)
-            # Invariant (#7): verify child successor did NOT concurrently transition to STOPPED/CANCELLED!
+            tj_rec, sj_rec = _find_job_in_manifest(rec_m, old_job_id), _find_job_in_manifest(rec_m, succ_jid)
             if sj_rec is not None and str(sj_rec.get("status") or "").strip().upper() in ("STOPPED", "CANCELLED"):
                 return None
             if tj_rec is not None:
@@ -13932,27 +11098,21 @@ def _execute_failover(
                     tj_rec["status"] = "FAILOVER_SWITCHED"
                     tj_rec["replaced_by_job_id"] = succ_jid
                     tj_rec["finished_at"] = tj_rec.get("finished_at") or now_iso()
-                tj_rec["failover_state"] = "DONE"
-                tj_rec["failover_token"] = ""
-                tj_rec["failover_pid"] = 0
-            if succ_kind == "COMPLETED" and succ_ex is not None:
-                if sj_rec is not None and str(sj_rec.get("status") or "").strip().upper() not in MONOTONIC_FINAL_JOB_STATUSES:
+                tj_rec.update({"failover_state": "DONE", "failover_token": "", "failover_pid": 0})
+            if succ_kind == "COMPLETED" and succ_ex is not None and sj_rec is not None:
+                if str(sj_rec.get("status") or "").strip().upper() not in MONOTONIC_FINAL_JOB_STATUSES:
                     prev_sj_st = str(sj_rec.get("status") or "")
                     rec_base_sha = str(rec_m.get("base_commit_full") or rec_m.get("base_commit") or "").strip()
                     is_git_rec = bool(rec_base_sha and rec_base_sha != "NO_GIT")
                     eff_succ_head = str(sj_rec.get("delivery_commit_full") or succ_delivery_head or "").strip()
+                    fin_at = str(succ_ex.get("finished_at") or sj_rec.get("finished_at") or now_iso())
                     if sj_rec.get("mode", "write") == "write" and is_git_rec and not eff_succ_head:
-                        sj_rec["status"] = "BLOCKED_OR_FAILED"
-                        sj_rec["delivery_commit_unverified"] = True
-                        sj_rec["failure_reason"] = "missing_verified_delivery_commit"
-                        sj_rec["exit_code"] = 1
-                        sj_rec["finished_at"] = str(succ_ex.get("finished_at") or sj_rec.get("finished_at") or now_iso())
+                        sj_rec.update({
+                            "status": "BLOCKED_OR_FAILED", "delivery_commit_unverified": True,
+                            "failure_reason": "missing_verified_delivery_commit", "exit_code": 1, "finished_at": fin_at,
+                        })
                     else:
-                        sj_rec["status"] = "COMPLETED"
-                        sj_rec["exit_code"] = 0
-                        sj_rec["finished_at"] = str(succ_ex.get("finished_at") or sj_rec.get("finished_at") or now_iso())
-                        # Invariant (#1): failover successor completion MUST follow the EXACT same delivery_generation
-                        # and delivery_commit_full binding contract as normal `_update_job_terminal_state`!
+                        sj_rec.update({"status": "COMPLETED", "exit_code": 0, "finished_at": fin_at})
                         if sj_rec.get("mode", "write") == "write":
                             if prev_sj_st != "COMPLETED" and str(rec_m.get("phase") or "") not in BLOCKED_DISPATCH_PHASES:
                                 _bump_delivery_generation(rec_m)
@@ -13960,8 +11120,7 @@ def _execute_failover(
                                 sj_rec["delivery_commit_full"] = eff_succ_head
                             if succ_ex.get("head_commit_full"):
                                 sj_rec["head_commit_full"] = str(succ_ex["head_commit_full"])
-                    succ_raw_reply = str(sj_rec.get("raw_reply_file") or "")
-                    succ_last_msg = str(sj_rec.get("last_msg_file") or "")
+                    succ_raw_reply, succ_last_msg = str(sj_rec.get("raw_reply_file") or ""), str(sj_rec.get("last_msg_file") or "")
                     if succ_liveness == "STOPPED":
                         if sj_rec.get("mode", "write") == "write" and sj_rec.get("workdir"):
                             succ_release_wd = Path(str(sj_rec["workdir"]))
@@ -13970,72 +11129,34 @@ def _execute_failover(
                             succ_rt_to_clean = str(sj_rec["runtime_dir"])
             save_manifest(run_dir, rec_m)
         if succ_liveness == "STOPPED" and succ_raw_reply:
-            _publish_redacted_reply_file(
-                Path(succ_raw_reply),
-                Path(succ_last_msg) if succ_last_msg else None,
-            )
+            _publish_redacted_reply_file(Path(succ_raw_reply), Path(succ_last_msg) if succ_last_msg else None)
         if succ_release_wd is not None:
             _release_workdir_writer_claim(repo, succ_release_wd, job_id=succ_jid, spawn_token=succ_spawn_token)
         if succ_rt_to_clean:
             _safe_clean_rt(succ_rt_to_clean, jid_hint=succ_jid)
         _safe_clean_rt(pre_rt_dir, jid_hint=first_replacement_jid)
-        try:
-            render_dialogue(repo, run_dir)
-        except Exception:
-            pass
+        _render_dialogue_quiet()
         return {
             "ok": False,
-            "reason": (
-                "failover_already_completed_by_successor"
-                if succ_kind == "COMPLETED"
-                else "failover_successor_still_running"
-            ),
-            "reconciled": True,
-            "old_job_id": old_job_id,
-            "replaced_by_job_id": succ_jid,
+            "reason": "failover_already_completed_by_successor" if succ_kind == "COMPLETED" else "failover_successor_still_running",
+            "reconciled": True, "old_job_id": old_job_id, "replaced_by_job_id": succ_jid,
         }
 
+    # Step 1 (CAS): observe STARTING if live, reconcile orphaned successor, then claim exclusive failover CAS token.
     with _manifest_lock(run_dir):
-        cur_m = load_manifest(run_dir)
-        if str(cur_m.get("phase") or "") in BLOCKED_DISPATCH_PHASES and not force:
-            _safe_clean_rt(pre_rt_dir, jid_hint=first_replacement_jid)
-            return {"ok": False, "reason": "run_already_terminal", "phase": cur_m.get("phase"), "old_job_id": old_job_id}
-        target_j = next((j for j in (cur_m.get("jobs") or []) if isinstance(j, dict) and j.get("job_id") == old_job["job_id"]), None)
-        if target_j is not None:
-            if _is_active_failover_in_progress(target_j):
-                _safe_clean_rt(pre_rt_dir, jid_hint=first_replacement_jid)
-                return {
-                    "ok": False,
-                    "reason": "failover_already_in_progress",
-                    "old_job_id": old_job_id,
-                    "replaced_by_job_id": str(target_j.get("replaced_by_job_id") or ""),
-                }
-            tj_st1 = str(target_j.get("status") or "").strip().upper()
-            if tj_st1 in MONOTONIC_FINAL_JOB_STATUSES:
-                _safe_clean_rt(pre_rt_dir, jid_hint=first_replacement_jid)
-                return {
-                    "ok": False,
-                    "reason": "job_already_terminal",
-                    "status": tj_st1,
-                    "old_job_id": old_job_id,
-                    "error": f"源任务 {old_job_id} 已处于不可逆终态 ({tj_st1})，拒绝故障转移。",
-                }
-            # Invariant (#7): do NOT arm `cancel_requested = True` while waiting for a live STARTING source job!
-            # Only observe until it settles or its launcher exits so rejecting with `source_job_still_starting`
-            # never leaves cancellation armed on the surviving source job.
-            if target_j.get("status") == "STARTING":
-                starting_launcher_pid = int(target_j.get("launcher_pid") or 0)
+        target_j, chk_err = _check_target_locked(load_manifest(run_dir))
+        if chk_err is not None:
+            return chk_err
+        if target_j is not None and target_j.get("status") == "STARTING":
+            starting_launcher_pid = int(target_j.get("launcher_pid") or 0)
 
     if starting_launcher_pid > 0 or prev_old_status == "STARTING":
         wait_deadline = time.monotonic() + 2.0
         while time.monotonic() < wait_deadline:
             with _manifest_lock(run_dir):
-                poll_m = load_manifest(run_dir)
-                poll_j = next((j for j in (poll_m.get("jobs") or []) if isinstance(j, dict) and j.get("job_id") == old_job["job_id"]), None)
+                poll_j = _find_job_in_manifest(load_manifest(run_dir), old_job_id)
                 poll_st = str((poll_j or {}).get("status") or "")
-            if poll_st != "STARTING":
-                break
-            if starting_launcher_pid > 0 and not is_pid_alive(starting_launcher_pid):
+            if poll_st != "STARTING" or (starting_launcher_pid > 0 and not is_pid_alive(starting_launcher_pid)):
                 break
             time.sleep(0.1)
 
@@ -14045,693 +11166,445 @@ def _execute_failover(
 
     with _manifest_lock(run_dir):
         cur_m = load_manifest(run_dir)
-        if str(cur_m.get("phase") or "") in BLOCKED_DISPATCH_PHASES and not force:
-            _safe_clean_rt(pre_rt_dir, jid_hint=first_replacement_jid)
-            return {"ok": False, "reason": "run_already_terminal", "phase": cur_m.get("phase"), "old_job_id": old_job_id}
-        target_j = next((j for j in (cur_m.get("jobs") or []) if isinstance(j, dict) and j.get("job_id") == old_job["job_id"]), None)
+        target_j, chk_err = _check_target_locked(cur_m)
+        if chk_err is not None:
+            return chk_err
         if target_j is not None:
-            if _is_active_failover_in_progress(target_j):
-                _safe_clean_rt(pre_rt_dir, jid_hint=first_replacement_jid)
-                return {
-                    "ok": False,
-                    "reason": "failover_already_in_progress",
-                    "old_job_id": old_job_id,
-                    "replaced_by_job_id": str(target_j.get("replaced_by_job_id") or ""),
-                }
-            tj_st2 = str(target_j.get("status") or "").strip().upper()
-            if tj_st2 in MONOTONIC_FINAL_JOB_STATUSES:
-                _safe_clean_rt(pre_rt_dir, jid_hint=first_replacement_jid)
-                return {
-                    "ok": False,
-                    "reason": "job_already_terminal",
-                    "status": tj_st2,
-                    "old_job_id": old_job_id,
-                    "error": f"源任务 {old_job_id} 已处于不可逆终态 ({tj_st2})，拒绝故障转移。",
-                }
             if target_j.get("status") == "STARTING":
                 live_lpid = int(target_j.get("launcher_pid") or 0)
                 if live_lpid > 0 and is_pid_alive(live_lpid):
                     _safe_clean_rt(pre_rt_dir, jid_hint=first_replacement_jid)
                     return {
-                        "ok": False,
-                        "reason": "source_job_still_starting",
+                        "ok": False, "reason": "source_job_still_starting", "old_job_id": old_job_id,
                         "error": f"源任务 {old_job_id} 仍处于 STARTING 且启动器 PID {live_lpid} 仍在运行，拒绝并发接管；请稍后重试。",
-                        "old_job_id": old_job_id,
                     }
-            # Refresh old_job snapshot from latest manifest so newly written pid/pgid/bg_id/sid are never missed!
             old_job = dict(target_j)
             refreshed_sid = _verified_job_session_id(old_job, harness, workdir)
             if refreshed_sid:
                 if _is_consult_session_id(run_dir, cur_m, refreshed_sid):
                     _safe_clean_rt(pre_rt_dir, jid_hint=first_replacement_jid)
                     return {
-                        "ok": False,
-                        "reason": "consult_failover_forbidden",
+                        "ok": False, "reason": "consult_failover_forbidden", "old_job_id": old_job_id,
                         "error": f"刷新后的会话 ({refreshed_sid}) 属于只读咨询任务 (consult)，禁止故障转移为可写 delegate worker。",
-                        "old_job_id": old_job_id,
                     }
                 if explicit_sid and refreshed_sid != explicit_sid:
                     _safe_clean_rt(pre_rt_dir, jid_hint=first_replacement_jid)
                     return {
-                        "ok": False,
-                        "reason": "conflicting_failover_selectors",
+                        "ok": False, "reason": "conflicting_failover_selectors", "old_job_id": old_job_id,
                         "error": f"传入的 --session-id ({explicit_sid}) 与源任务最新 session_id ({refreshed_sid}) 不一致，拒绝恢复。",
-                        "old_job_id": old_job_id,
                     }
                 effective_sid = refreshed_sid
             prev_old_status = str(target_j.get("status") or prev_old_status)
-            target_j["failover_state"] = "IN_PROGRESS"
-            target_j["failover_token"] = cas_token
-            target_j["failover_pid"] = os.getpid()
+            target_j.update({"failover_state": "IN_PROGRESS", "failover_token": cas_token, "failover_pid": os.getpid()})
             save_manifest(run_dir, cur_m)
 
     def _rollback_old_job(*, stopped_old: bool) -> None:
         with _manifest_lock(run_dir):
             cur_m = load_manifest(run_dir)
-            for j in cur_m.get("jobs") or []:
-                if isinstance(j, dict) and j.get("job_id") == old_job["job_id"] and j.get("failover_token") == cas_token:
-                    j["failover_state"] = ""
-                    j["failover_token"] = ""
-                    j["failover_pid"] = 0
-                    cur_j_st = str(j.get("status") or "").upper()
-                    if stopped_old and cur_j_st not in (
-                        MONOTONIC_FINAL_JOB_STATUSES | {"BLOCKED_OR_FAILED", "PROCESS_EXITED_FAILED", "STALLED", "TIMEOUT"}
-                    ):
-                        j["status"] = "STOPPED"
-                        j["finished_at"] = j.get("finished_at") or now_iso()
-                    break
+            tj = _find_job_in_manifest(cur_m, old_job_id)
+            if tj is not None and tj.get("failover_token") == cas_token:
+                tj.update({"failover_state": "", "failover_token": "", "failover_pid": 0})
+                cur_j_st = str(tj.get("status") or "").upper()
+                if stopped_old and cur_j_st not in (
+                    MONOTONIC_FINAL_JOB_STATUSES | {"BLOCKED_OR_FAILED", "PROCESS_EXITED_FAILED", "STALLED", "TIMEOUT"}
+                ):
+                    tj["status"] = "STOPPED"
+                    tj["finished_at"] = tj.get("finished_at") or now_iso()
             save_manifest(run_dir, cur_m)
-        try:
-            render_dialogue(repo, run_dir)
-        except Exception:
-            pass
+        _render_dialogue_quiet()
 
     def _commit_old_job_switched(replacement_jid: str) -> tuple[bool, str]:
-        """Atomically verify CAS token + non-terminal run phase + non-monotonic source status before committing FAILOVER_SWITCHED.
-        Dialogue rendering runs best-effort AFTER commit so rendering errors NEVER roll back a committed switch."""
         with _manifest_lock(run_dir):
             cur_m = load_manifest(run_dir)
             if not force and str(cur_m.get("phase") or "") in BLOCKED_DISPATCH_PHASES:
                 return False, f"run transitioned to {cur_m.get('phase')} during failover"
-            target_j = next(
-                (j for j in (cur_m.get("jobs") or []) if isinstance(j, dict) and j.get("job_id") == old_job["job_id"]),
-                None,
-            )
-            if target_j is None or target_j.get("failover_token") != cas_token:
+            tj = _find_job_in_manifest(cur_m, old_job_id)
+            if tj is None or tj.get("failover_token") != cas_token:
                 return False, "failover CAS token lost before commit"
-            if str(target_j.get("status") or "").upper() in MONOTONIC_FINAL_JOB_STATUSES:
-                # Keep `failover_token` intact here so caller's `_rollback_old_job(stopped_old=...)` runs cleanly!
-                return False, f"source job already reached terminal state {target_j.get('status')} before failover commit"
+            if str(tj.get("status") or "").upper() in MONOTONIC_FINAL_JOB_STATUSES:
+                return False, f"source job already reached terminal state {tj.get('status')} before failover commit"
             rep_j = _find_job_in_manifest(cur_m, replacement_jid)
             if rep_j is not None and str(rep_j.get("status") or "").strip().upper() in ("STOPPED", "CANCELLED"):
-                # Keep `failover_token` intact so caller's `_rollback_old_job(stopped_old=True)` transitions old job to STOPPED!
                 return False, f"replacement job {replacement_jid} already reached {rep_j.get('status')} before failover commit"
-            target_j["status"] = "FAILOVER_SWITCHED"
-            target_j["failover_state"] = "DONE"
-            target_j["failover_token"] = ""
-            target_j["failover_pid"] = 0
-            target_j["replaced_by_job_id"] = replacement_jid
-            target_j["finished_at"] = target_j.get("finished_at") or now_iso()
-            target_j["checkpoint_file"] = str(checkpoint_md_path)
-            target_j["failover_reason"] = safe_reason
-            # Atomically advance delivery_generation and clear stale PASS/UX inside commit so even if
-            # subsequent append_event fails, stale pre-failover signoff gates can NEVER remain valid!
+            tj.update({
+                "status": "FAILOVER_SWITCHED", "failover_state": "DONE", "failover_token": "", "failover_pid": 0,
+                "replaced_by_job_id": replacement_jid, "finished_at": tj.get("finished_at") or now_iso(),
+                "checkpoint_file": str(checkpoint_md_path), "failover_reason": safe_reason,
+            })
             _bump_delivery_generation(cur_m)
             save_manifest(run_dir, cur_m)
             return True, ""
 
-    stopped_old_flag = False
+    stopped_old_flag = committed_ok = pre_rt_consumed = False
     handoff_jid = f"failover-handoff-{cas_token}"
-    handoff_tok = ""
-    active_claim_jid = ""
-    active_claim_tok = ""
-    active_rt_dir = pre_rt_dir
-    active_rt_jid = first_replacement_jid
+    active_claim_jid = active_claim_tok = ""
+    active_rt_dir, active_rt_jid = pre_rt_dir, first_replacement_jid
     active_spawned: dict[str, Any] | None = None
-    committed_ok = False
-    pre_rt_consumed = False
 
     def _restore_claim_to_old_job() -> None:
         nonlocal active_claim_jid, active_claim_tok
         if not active_claim_jid:
             return
         o_pid, o_pgid, o_wpid = _read_pid_file_meta(old_job)
-        old_be = str(old_job.get("backend") or ("claude_bg" if harness == "claude" else "wrapper"))
-        restored = _update_workdir_writer_claim(
-            repo,
-            workdir,
-            job_id=active_claim_jid,
-            spawn_token=active_claim_tok,
-            state="RUNNING",
-            new_job_id=old_job_id,
-            new_spawn_token=str(old_job.get("spawn_token") or secrets.token_hex(8)),
-            harness=harness,
-            backend=old_be,
-            pid=o_pid,
-            pgid=o_pgid,
-            wrapper_pid=o_wpid,
-            bg_id=str(old_job.get("bg_id") or ""),
-            session_id=effective_sid,
+        old_be = str(old_job.get("backend") or fo_backend)
+        if _update_workdir_writer_claim(
+            repo, workdir, job_id=active_claim_jid, spawn_token=active_claim_tok, state="RUNNING",
+            new_job_id=old_job_id, new_spawn_token=str(old_job.get("spawn_token") or secrets.token_hex(8)),
+            harness=harness, backend=old_be, pid=o_pid, pgid=o_pgid, wrapper_pid=o_wpid,
+            bg_id=str(old_job.get("bg_id") or ""), session_id=effective_sid,
             pid_file=str(old_job.get("pid_file") or "") if old_be == "wrapper" else "",
             exit_file=str(old_job.get("exit_file") or "") if old_be == "wrapper" else "",
             clear_previous_holder=True,
-        )
-        if restored:
+        ):
+            active_claim_jid = active_claim_tok = ""
+
+    def _release_claim_and_rt(rt_path: str = "", jid_hint: str = "", *, release_claim: bool = True) -> None:
+        nonlocal active_claim_jid, active_rt_dir
+        if release_claim and active_claim_jid:
+            _release_workdir_writer_claim(repo, workdir, job_id=active_claim_jid, spawn_token=active_claim_tok)
             active_claim_jid = ""
-            active_claim_tok = ""
-
-    fo_sig_guard = _SyncSignalGuard()
-    fo_sig_guard.__enter__()
-    try:
-        _atomic_write_text(checkpoint_md_path, cp_md_text)
-        checkpoint_json_path.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write_text(checkpoint_json_path, json.dumps(cp_payload, ensure_ascii=False, indent=2) + "\n")
-
-        # Step 2a: Reserve handoff writer claim BEFORE stopping old worker, embedding previous_holder handles
-        # so even if this failover process crashes before Step 2b completes, the live old worker stays protected!
-        pre_agents_checked = query_claude_agents_checked(workdir)
-        old_claude_ids = {
-            x for x in (str(old_job.get("bg_id") or ""), str(old_job.get("attach_bg_id") or ""), effective_sid) if x
-        }
-        prev_claim_snap = _read_writer_claim_snapshot(repo, workdir)
-        o_pid_h, o_pgid_h, o_wpid_h = _read_pid_file_meta(old_job)
-        old_be_h = str(old_job.get("backend") or fo_backend)
-        prev_holder_payload: dict[str, Any] = {
-            "job_id": old_job_id,
-            "harness": harness,
-            "backend": old_be_h,
-            "workdir": str(workdir.resolve()),
-            "state": "RUNNING",
-            "owner_pid": int((prev_claim_snap or {}).get("owner_pid") or old_job.get("launcher_pid") or 0),
-            "pid": o_pid_h or int((prev_claim_snap or {}).get("pid") or 0),
-            "pgid": o_pgid_h or int((prev_claim_snap or {}).get("pgid") or 0),
-            "wrapper_pid": o_wpid_h or int((prev_claim_snap or {}).get("wrapper_pid") or 0),
-            "bg_id": str(old_job.get("bg_id") or (prev_claim_snap or {}).get("bg_id") or ""),
-            "session_id": effective_sid or str((prev_claim_snap or {}).get("session_id") or ""),
-            "pid_file": str(old_job.get("pid_file") or (prev_claim_snap or {}).get("pid_file") or "") if old_be_h == "wrapper" else "",
-            "exit_file": str(old_job.get("exit_file") or (prev_claim_snap or {}).get("exit_file") or "") if old_be_h == "wrapper" else "",
-        }
-        ok_ho, ho_conflicts, handoff_tok = _acquire_workdir_writer_claim(
-            repo,
-            workdir,
-            run_id=run_scope,
-            job_id=handoff_jid,
-            harness=harness,
-            backend=fo_backend,
-            claude_agents_checked=pre_agents_checked,
-            ignore_job_ids={old_job_id},
-            ignore_claude_ids=old_claude_ids,
-            previous_holder=prev_holder_payload,
-            force=force,
-        )
-        if not ok_ho:
-            _safe_clean_rt(pre_rt_dir, jid_hint=first_replacement_jid)
+        target_rt = rt_path or active_rt_dir
+        if target_rt:
+            _safe_clean_rt(target_rt, jid_hint=jid_hint or active_rt_jid)
             active_rt_dir = ""
-            _rollback_old_job(stopped_old=False)
-            return {
-                "ok": False,
-                "reason": "failover_workdir_conflict",
-                "error": f"workdir write conflict during failover handoff: {ho_conflicts}",
-                "old_job_id": old_job_id,
-                "checkpoint_md": str(checkpoint_md_path),
+
+    with _SyncSignalGuard() as fo_sig_guard:
+        try:
+            _atomic_write_text(checkpoint_md_path, cp_md_text)
+            checkpoint_json_path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_text(checkpoint_json_path, json.dumps(cp_payload, ensure_ascii=False, indent=2) + "\n")
+
+            # Step 2a: Reserve handoff writer claim BEFORE stopping old worker, embedding previous_holder handles.
+            pre_agents_checked = query_claude_agents_checked(workdir)
+            old_claude_ids = {x for x in (str(old_job.get("bg_id") or ""), str(old_job.get("attach_bg_id") or ""), effective_sid) if x}
+            prev_claim_snap = _read_writer_claim_snapshot(repo, workdir) or {}
+            o_pid_h, o_pgid_h, o_wpid_h = _read_pid_file_meta(old_job)
+            old_be_h = str(old_job.get("backend") or fo_backend)
+            prev_holder_payload: dict[str, Any] = {
+                "job_id": old_job_id, "harness": harness, "backend": old_be_h,
+                "workdir": str(workdir.resolve()), "state": "RUNNING",
+                "owner_pid": int(prev_claim_snap.get("owner_pid") or old_job.get("launcher_pid") or 0),
+                "pid": o_pid_h or int(prev_claim_snap.get("pid") or 0),
+                "pgid": o_pgid_h or int(prev_claim_snap.get("pgid") or 0),
+                "wrapper_pid": o_wpid_h or int(prev_claim_snap.get("wrapper_pid") or 0),
+                "bg_id": str(old_job.get("bg_id") or prev_claim_snap.get("bg_id") or ""),
+                "session_id": effective_sid or str(prev_claim_snap.get("session_id") or ""),
+                "pid_file": str(old_job.get("pid_file") or prev_claim_snap.get("pid_file") or "") if old_be_h == "wrapper" else "",
+                "exit_file": str(old_job.get("exit_file") or prev_claim_snap.get("exit_file") or "") if old_be_h == "wrapper" else "",
             }
-        active_claim_jid = handoff_jid
-        active_claim_tok = handoff_tok
-
-        # Step 2b (outside lock, protected by handoff claim): Stop old worker & positively verify termination!
-        fo_other_bg_ids, fo_other_unver = _collect_other_claude_ownership_state(
-            load_manifest(run_dir), exclude_job_id=old_job_id, repo=repo, workdir=workdir
-        )
-        stop_ok, fork_needed, stop_err = _stop_job_worker_checked(
-            old_job,
-            harness,
-            workdir,
-            effective_sid,
-            owned_other_bg_ids=fo_other_bg_ids,
-            other_unverified_claude_jobs=fo_other_unver,
-        )
-        if not stop_ok:
-            _restore_claim_to_old_job()
-            _safe_clean_rt(pre_rt_dir, jid_hint=first_replacement_jid)
-            active_rt_dir = ""
-            _rollback_old_job(stopped_old=False)
-            return {
-                "ok": False,
-                "reason": "stop_old_worker_failed",
-                "error": pf.redact_secret_like_strings(stop_err or "Failed to confirm old worker termination"),
-                "old_job_id": old_job_id,
-                "checkpoint_md": str(checkpoint_md_path),
-            }
-        stopped_old_flag = True
-
-        baseline_log_path, baseline_log_offset = _extract_job_log_offset(harness, workdir, effective_sid, old_job)
-        resolved_tmux_sess = tmux_sess or default_tmux_session_name(manifest, repo)
-        fallback_for_new = fallbacks if fallbacks else _resolve_effective_fallbacks(harness, manifest, job_meta=old_job, cli_fallback=cli_fallback)
-
-        # Step 3: Launch replacement worker keeping continuous writer claim & atomic STARTING reservation
-        def _launch_mode(mode_kind: str, suffix: str = "") -> tuple[dict[str, Any], dict[str, Any], str, str]:
-            nonlocal active_claim_jid, active_claim_tok, active_rt_dir, active_rt_jid, active_spawned, pre_rt_consumed
-            jid = first_replacement_jid if (not suffix and not pre_rt_consumed) else f"{harness}-{label_slug}-{ts_tag}-{rand4}{suffix}"
-            sp_tok = secrets.token_hex(8)
-            jobs_dir_f = run_dir / JOBS_DIR
-            pid_file_f = str(jobs_dir_f / f"{jid}.pid.json") if fo_backend == "wrapper" else ""
-            exit_file_f = str(jobs_dir_f / f"{jid}.exit.json") if fo_backend == "wrapper" else ""
-            last_msg_file_f = str(jobs_dir_f / f"{jid}-last.md")
-            raw_reply_file_f = (
-                str(pf.get_private_reply_path(run_scope, jid, "last.raw.tmp"))
-                if harness == "codex"
-                else ""
+            ok_ho, ho_conflicts, handoff_tok = _acquire_workdir_writer_claim(
+                repo, workdir, run_id=run_scope, job_id=handoff_jid, harness=harness, backend=fo_backend,
+                claude_agents_checked=pre_agents_checked, ignore_job_ids={old_job_id},
+                ignore_claude_ids=old_claude_ids, previous_holder=prev_holder_payload, force=force,
             )
-            handed_off = _update_workdir_writer_claim(
-                repo,
-                workdir,
-                job_id=active_claim_jid,
-                spawn_token=active_claim_tok,
-                state="STARTING",
-                new_job_id=jid,
-                new_spawn_token=sp_tok,
-                harness=harness,
-                backend=fo_backend,
-                pid_file=pid_file_f,
-                exit_file=exit_file_f,
-                clear_previous_holder=True,
-            )
-            if not handed_off:
-                ok_cl, cl_conflicts, sp_tok = _acquire_workdir_writer_claim(
-                    repo,
-                    workdir,
-                    run_id=run_scope,
-                    job_id=jid,
-                    harness=harness,
-                    backend=fo_backend,
-                    pid_file=pid_file_f,
-                    exit_file=exit_file_f,
-                    claude_agents_checked=query_claude_agents_checked(workdir),
-                    ignore_job_ids={old_job_id, active_claim_jid},
-                    handoff_token=active_claim_tok,
-                    force=force,
-                )
-                if not ok_cl:
-                    return {"ok": False, "launched": False, "stopped_ok": True, "stderr": f"workdir write conflict: {cl_conflicts}", "stdout": ""}, {}, jid, ""
-            active_claim_jid = jid
-            active_claim_tok = sp_tok
-
-            if not suffix and not pre_rt_consumed and pre_materialized_rt is not None:
-                rt = pre_materialized_rt
-                pre_rt_consumed = True
-            else:
-                rt = pf.materialize_provider_runtime(
-                    harness,
-                    target_provider["id"],
-                    run_scope,
-                    jid,
-                    workdir,
-                    dry_run=False,
-                    lease_meta={
-                        "repo": str(repo.resolve()),
-                        "workdir": str(workdir.resolve()),
-                        "run_id": run_scope,
-                        "session_name": f"{slug}: {label} [{jid[-4:]}]",
-                        "pid_file": pid_file_f,
-                        "backend": fo_backend,
-                    },
-                )
-            active_rt_dir = str(rt.get("runtime_dir") or "")
-            active_rt_jid = jid
-
-            ok_res, _, _, res_err = _reserve_dispatch_slot(
-                repo,
-                run_dir,
-                job_id=jid,
-                harness=harness,
-                workdir=workdir,
-                branch=branch,
-                spawn_token=sp_tok,
-                from_role="user",
-                is_rework=False,
-                force=force,
-                role_name=role_name,
-                label=label,
-                wave=wave,
-                track=track,
-                mode="write",
-                sandbox=sandbox_mode,
-                session_name=f"{slug}: {label} [{jid[-4:]}]",
-                pid_file=pid_file_f,
-                exit_file=exit_file_f,
-                stdout_jsonl=str(jobs_dir_f / f"{jid}.jsonl") if fo_backend == "wrapper" else "",
-                runtime_dir=active_rt_dir,
-                backend=fo_backend,
-                raw_reply_file=raw_reply_file_f,
-                last_msg_file=last_msg_file_f,
-                failover_from=old_job_id,
-                failover_parent_token=(old_job_id, cas_token),
-            )
-            if not ok_res:
-                if raw_reply_file_f:
-                    pf.cleanup_private_reply_path(raw_reply_file_f)
-                return {"ok": False, "launched": False, "stopped_ok": True, "stderr": str(res_err.get("reason") or "run_already_terminal"), "stdout": ""}, rt, jid, sp_tok
-
-            try:
-                use_sid = effective_sid if mode_kind == "native_resume" else ""
-                p_text = pf.render_native_resume_prompt(cp_payload, checkpoint_md_path) if use_sid else cp_md_text
-                p_file = run_dir / f"FAILOVER-{jid}.md"
-                _atomic_write_text(p_file, p_text)
-                extra_fields: dict[str, Any] = {
-                    "resumed_from_job_id": old_job_id,
-                    "failover_from": old_job_id,
-                    "failover_reason": safe_reason,
-                    "failover_count": new_failover_count,
-                    "tried_providers": list(next_tried),
-                    "checkpoint_file": str(checkpoint_md_path),
-                    "recovery_mode": mode_kind,
-                    "same_provider_downgraded": same_provider_downgrade or bool(suffix),
-                    "baseline_log_path": baseline_log_path if use_sid else "",
-                    "baseline_log_offset": baseline_log_offset if use_sid else 0,
-                    "spawn_token": sp_tok,
-                    "force_commit": force,
-                    "fast_test": bool(os.environ.get(pf.CC_SWITCH_DB_ENV)),
-                    "raw_reply_file": raw_reply_file_f,
+            if not ok_ho:
+                _release_claim_and_rt(pre_rt_dir, first_replacement_jid, release_claim=False)
+                _rollback_old_job(stopped_old=False)
+                return {
+                    "ok": False, "reason": "failover_workdir_conflict", "old_job_id": old_job_id,
+                    "error": f"workdir write conflict during failover handoff: {ho_conflicts}",
+                    "checkpoint_md": str(checkpoint_md_path),
                 }
-                sp = _spawn_worker_job(
-                    repo=repo,
-                    run_dir=run_dir,
-                    manifest=load_manifest(run_dir),
-                    next_env=next_env,
-                    to_harness=harness,
-                    workdir=workdir,
-                    branch=branch,
-                    job_id=jid,
-                    wave=wave,
-                    track=track,
-                    label=label,
-                    win_name=win_name,
-                    role_name=role_name,
-                    cli_model="",
-                    display_model=str(target_provider.get("model") or ""),
-                    reasoning_effort=reasoning_effort,
-                    sid=use_sid,
-                    session_name=f"{slug}: {label} [{jid[-4:]}]",
-                    prompt_text=p_text,
-                    prompt_file=p_file,
-                    sandbox=sandbox_mode,
-                    use_ultracode=False,
-                    use_tmux=use_tmux,
-                    tmux_sess=resolved_tmux_sess,
-                    provider_summary=target_provider,
-                    runtime_info=rt,
-                    fallback_providers=fallback_for_new,
-                    fork_session=fork_needed if use_sid else False,
-                    extra_job_fields=extra_fields,
+            active_claim_jid, active_claim_tok = handoff_jid, handoff_tok
+
+            # Step 2b: Stop old worker & positively verify termination.
+            fo_other_bg_ids, fo_other_unver = _collect_other_claude_ownership_state(
+                load_manifest(run_dir), exclude_job_id=old_job_id, repo=repo, workdir=workdir
+            )
+            stop_ok, fork_needed, stop_err = _stop_job_worker_checked(
+                old_job, harness, workdir, effective_sid,
+                owned_other_bg_ids=fo_other_bg_ids, other_unverified_claude_jobs=fo_other_unver,
+            )
+            if not stop_ok:
+                _restore_claim_to_old_job()
+                _release_claim_and_rt(pre_rt_dir, first_replacement_jid, release_claim=False)
+                _rollback_old_job(stopped_old=False)
+                return {
+                    "ok": False, "reason": "stop_old_worker_failed", "old_job_id": old_job_id,
+                    "error": pf.redact_secret_like_strings(stop_err or "Failed to confirm old worker termination"),
+                    "checkpoint_md": str(checkpoint_md_path),
+                }
+            stopped_old_flag = True
+
+            baseline_log_path, baseline_log_offset = _extract_job_log_offset(harness, workdir, effective_sid, old_job)
+            resolved_tmux_sess = tmux_sess or default_tmux_session_name(manifest, repo)
+            fallback_for_new = fallbacks or _resolve_effective_fallbacks(harness, manifest, job_meta=old_job, cli_fallback=cli_fallback)
+
+            # Step 3: Launch replacement worker keeping continuous writer claim & atomic STARTING reservation.
+            def _launch_mode(mode_kind: str, suffix: str = "") -> tuple[dict[str, Any], dict[str, Any], str, str]:
+                nonlocal active_claim_jid, active_claim_tok, active_rt_dir, active_rt_jid, active_spawned, pre_rt_consumed
+                jid = first_replacement_jid if (not suffix and not pre_rt_consumed) else f"{harness}-{label_slug}-{ts_tag}-{rand4}{suffix}"
+                sp_tok = secrets.token_hex(8)
+                jobs_dir_f = run_dir / JOBS_DIR
+                pid_file_f = str(jobs_dir_f / f"{jid}.pid.json") if fo_backend == "wrapper" else ""
+                exit_file_f = str(jobs_dir_f / f"{jid}.exit.json") if fo_backend == "wrapper" else ""
+                last_msg_file_f = str(jobs_dir_f / f"{jid}-last.md")
+                raw_reply_file_f = str(pf.get_private_reply_path(run_scope, jid, "last.raw.tmp")) if harness == "codex" else ""
+                handed_off = _update_workdir_writer_claim(
+                    repo, workdir, job_id=active_claim_jid, spawn_token=active_claim_tok, state="STARTING",
+                    new_job_id=jid, new_spawn_token=sp_tok, harness=harness, backend=fo_backend,
+                    pid_file=pid_file_f, exit_file=exit_file_f, clear_previous_holder=True,
                 )
-            except BaseException as exc:
-                sp_st = getattr(exc, "_harness_loop_spawn_state", None)
-                sp_jm_fo = sp_st.get("job_meta") if isinstance(sp_st, dict) else None
-                if isinstance(sp_st, dict) and sp_st.get("launched"):
-                    if sp_st.get("stopped_ok"):
-                        _cancel_reserved_dispatch_slot(
-                            repo, run_dir, job_id=jid, spawn_token=sp_tok,
-                            final_status="STOPPED", job_updates=sp_jm_fo,
-                        )
-                        if active_rt_dir:
+                if not handed_off:
+                    ok_cl, cl_conflicts, sp_tok = _acquire_workdir_writer_claim(
+                        repo, workdir, run_id=run_scope, job_id=jid, harness=harness, backend=fo_backend,
+                        pid_file=pid_file_f, exit_file=exit_file_f,
+                        claude_agents_checked=query_claude_agents_checked(workdir),
+                        ignore_job_ids={old_job_id, active_claim_jid}, handoff_token=active_claim_tok, force=force,
+                    )
+                    if not ok_cl:
+                        return {"ok": False, "launched": False, "stopped_ok": True, "stderr": f"workdir write conflict: {cl_conflicts}", "stdout": ""}, {}, jid, ""
+                active_claim_jid, active_claim_tok = jid, sp_tok
+
+                if not suffix and not pre_rt_consumed:
+                    rt, pre_rt_consumed = pre_materialized_rt, True
+                else:
+                    rt = _materialize_fo_rt(jid, pid_file_f)
+                active_rt_dir, active_rt_jid = str(rt.get("runtime_dir") or ""), jid
+
+                ok_res, _, _, res_err = _reserve_dispatch_slot(
+                    repo, run_dir, job_id=jid, harness=harness, workdir=workdir, branch=branch, spawn_token=sp_tok,
+                    from_role="user", is_rework=False, force=force, role_name=role_name, label=label,
+                    wave=wave, track=track, mode="write", sandbox=sandbox_mode,
+                    session_name=f"{slug}: {label} [{jid[-4:]}]", pid_file=pid_file_f, exit_file=exit_file_f,
+                    stdout_jsonl=str(jobs_dir_f / f"{jid}.jsonl") if fo_backend == "wrapper" else "",
+                    runtime_dir=active_rt_dir, backend=fo_backend, raw_reply_file=raw_reply_file_f,
+                    last_msg_file=last_msg_file_f, failover_from=old_job_id, failover_parent_token=(old_job_id, cas_token),
+                )
+                if not ok_res:
+                    if raw_reply_file_f:
+                        pf.cleanup_private_reply_path(raw_reply_file_f)
+                    return {"ok": False, "launched": False, "stopped_ok": True, "stderr": str(res_err.get("reason") or "run_already_terminal"), "stdout": ""}, rt, jid, sp_tok
+
+                try:
+                    use_sid = effective_sid if mode_kind == "native_resume" else ""
+                    p_text = pf.render_native_resume_prompt(cp_payload, checkpoint_md_path) if use_sid else cp_md_text
+                    p_file = run_dir / f"FAILOVER-{jid}.md"
+                    _atomic_write_text(p_file, p_text)
+                    sp = _spawn_worker_job(
+                        repo=repo, run_dir=run_dir, manifest=load_manifest(run_dir), next_env=next_env,
+                        to_harness=harness, workdir=workdir, branch=branch, job_id=jid, wave=wave, track=track,
+                        label=label, win_name=win_name, role_name=role_name, cli_model="",
+                        display_model=str(target_provider.get("model") or ""), reasoning_effort=reasoning_effort,
+                        sid=use_sid, session_name=f"{slug}: {label} [{jid[-4:]}]",
+                        prompt_text=p_text, prompt_file=p_file, sandbox=sandbox_mode,
+                        use_ultracode=False, use_tmux=use_tmux, tmux_sess=resolved_tmux_sess,
+                        provider_summary=target_provider, runtime_info=rt, fallback_providers=fallback_for_new,
+                        fork_session=fork_needed if use_sid else False,
+                        extra_job_fields={
+                            "resumed_from_job_id": old_job_id, "failover_from": old_job_id,
+                            "failover_reason": safe_reason, "failover_count": new_failover_count,
+                            "tried_providers": list(next_tried), "checkpoint_file": str(checkpoint_md_path),
+                            "recovery_mode": mode_kind, "same_provider_downgraded": same_provider_downgrade or bool(suffix),
+                            "baseline_log_path": baseline_log_path if use_sid else "",
+                            "baseline_log_offset": baseline_log_offset if use_sid else 0,
+                            "spawn_token": sp_tok, "force_commit": force,
+                            "fast_test": bool(os.environ.get(pf.CC_SWITCH_DB_ENV)), "raw_reply_file": raw_reply_file_f,
+                        },
+                    )
+                except BaseException as exc:
+                    sp_st = getattr(exc, "_harness_loop_spawn_state", None)
+                    sp_jm_fo = sp_st.get("job_meta") if isinstance(sp_st, dict) else None
+                    if isinstance(sp_st, dict) and sp_st.get("launched"):
+                        st_fo = "STOPPED" if sp_st.get("stopped_ok") else "STOP_FAILED"
+                        _cancel_reserved_dispatch_slot(repo, run_dir, job_id=jid, spawn_token=sp_tok, final_status=st_fo, job_updates=sp_jm_fo)
+                        if sp_st.get("stopped_ok") and active_rt_dir:
                             _safe_clean_rt(active_rt_dir, jid_hint=jid)
                             active_rt_dir = ""
                     else:
-                        # Worker is STILL ALIVE after stop failed: DO NOT clean runtime or release claim!
-                        # Persist any known live handles (bg_id/pid/tmux_window_id) onto manifest for later retries!
-                        _cancel_reserved_dispatch_slot(
-                            repo, run_dir, job_id=jid, spawn_token=sp_tok,
-                            final_status="STOP_FAILED", job_updates=sp_jm_fo,
-                        )
-                else:
-                    _cancel_reserved_dispatch_slot(repo, run_dir, job_id=jid, spawn_token=sp_tok, final_status="CANCELLED")
-                    if active_rt_dir:
-                        _safe_clean_rt(active_rt_dir, jid_hint=jid)
-                        active_rt_dir = ""
-                raise
-            if not sp.get("ok"):
-                stopped_sp = bool(sp.get("stopped_ok", True))
-                final_sp_st = ("STOPPED" if stopped_sp else "STOP_FAILED") if sp.get("aborted_mid_spawn") else "CANCELLED"
-                _cancel_reserved_dispatch_slot(
-                    repo,
-                    run_dir,
-                    job_id=jid,
-                    spawn_token=sp_tok,
-                    final_status=final_sp_st,
-                    job_updates=sp.get("job_meta") if isinstance(sp.get("job_meta"), dict) else None,
-                )
-                return sp, rt, jid, sp_tok
-            active_spawned = sp
-            return sp, rt, jid, sp_tok
-
-        downgraded = False
-        tier1_jid = ""
-        mode_used = "native_resume" if want_tier1 else "checkpoint_handoff"
-        spawned, rt_used, cur_new_jid, cur_sp_tok = _launch_mode(mode_used)
-
-        if mode_used == "native_resume":
-            tier1_failed_reason = ""
-            if not spawned.get("ok"):
-                err_msg = pf.redact_secret_like_strings(f"{spawned.get('stderr') or ''}\n{spawned.get('stdout') or ''}").strip()
-                stopped_sp1 = bool(spawned.get("stopped_ok", True))
-                if (
-                    not spawned.get("aborted_mid_spawn")
-                    and stopped_sp1
-                    and norm_mode == "auto"
-                    and (pf.is_resume_incompatible_error(err_msg) or "resume" in err_msg.lower() or "session" in err_msg.lower())
-                ):
-                    tier1_failed_reason = err_msg
-                    _safe_clean_rt(str(rt_used.get("runtime_dir") or ""), jid_hint=cur_new_jid)
-                    active_rt_dir = ""
-                else:
-                    if stopped_sp1:
-                        _safe_clean_rt(str(rt_used.get("runtime_dir") or ""), jid_hint=cur_new_jid)
-                        active_rt_dir = ""
-                        _release_workdir_writer_claim(repo, workdir, job_id=active_claim_jid, spawn_token=active_claim_tok)
-                        active_claim_jid = ""
-                    _rollback_old_job(stopped_old=stopped_old_flag)
-                    return {
-                        "ok": False,
-                        "reason": "run_aborted_during_failover" if spawned.get("aborted_mid_spawn") else "failover_spawn_failed",
-                        "stopped_ok": stopped_sp1,
-                        "error": err_msg,
-                        "old_job_id": old_job_id,
-                        "to_provider": target_provider,
-                        "checkpoint_md": str(checkpoint_md_path),
-                    }
-            elif norm_mode == "auto" and resume_probe_seconds > 0:
-                probe_verdict, probe_info = _probe_tier1_resume(
-                    spawned["job_meta"],
-                    resume_probe_seconds,
-                    cancel_check=lambda: bool(fo_sig_guard.signum),
-                )
-                if probe_verdict == "INCOMPATIBLE":
-                    tier1_failed_reason = pf.redact_secret_like_strings(
-                        str(probe_info.get("diagnostic_text") or "Tier-1 native resume incompatible")
+                        _cancel_reserved_dispatch_slot(repo, run_dir, job_id=jid, spawn_token=sp_tok, final_status="CANCELLED")
+                        if active_rt_dir:
+                            _safe_clean_rt(active_rt_dir, jid_hint=jid)
+                            active_rt_dir = ""
+                    raise
+                if not sp.get("ok"):
+                    stopped_sp = bool(sp.get("stopped_ok", True))
+                    final_sp_st = ("STOPPED" if stopped_sp else "STOP_FAILED") if sp.get("aborted_mid_spawn") else "CANCELLED"
+                    _cancel_reserved_dispatch_slot(
+                        repo, run_dir, job_id=jid, spawn_token=sp_tok, final_status=final_sp_st,
+                        job_updates=sp.get("job_meta") if isinstance(sp.get("job_meta"), dict) else None,
                     )
-                    stop1_ok, _, stop1_err = _stop_job_worker_checked(spawned["job_meta"], harness, workdir, effective_sid)
-                    if not stop1_ok:
+                    return sp, rt, jid, sp_tok
+                active_spawned = sp
+                return sp, rt, jid, sp_tok
+
+            downgraded = False
+            tier1_jid = ""
+            mode_used = "native_resume" if want_tier1 else "checkpoint_handoff"
+            spawned, rt_used, cur_new_jid, cur_sp_tok = _launch_mode(mode_used)
+
+            if mode_used == "native_resume":
+                tier1_failed_reason = ""
+                if not spawned.get("ok"):
+                    err_msg = pf.redact_secret_like_strings(f"{spawned.get('stderr') or ''}\n{spawned.get('stdout') or ''}").strip()
+                    stopped_sp1 = bool(spawned.get("stopped_ok", True))
+                    if (
+                        not spawned.get("aborted_mid_spawn") and stopped_sp1 and norm_mode == "auto"
+                        and (pf.is_resume_incompatible_error(err_msg) or "resume" in err_msg.lower() or "session" in err_msg.lower())
+                    ):
+                        tier1_failed_reason = err_msg
+                        _release_claim_and_rt(str(rt_used.get("runtime_dir") or ""), cur_new_jid, release_claim=False)
+                    else:
+                        if stopped_sp1:
+                            _release_claim_and_rt(str(rt_used.get("runtime_dir") or ""), cur_new_jid)
                         _rollback_old_job(stopped_old=stopped_old_flag)
                         return {
                             "ok": False,
-                            "reason": "stop_tier1_worker_failed",
-                            "error": pf.redact_secret_like_strings(stop1_err or "Tier-1 worker did not stop before Tier-2 downgrade"),
-                            "old_job_id": old_job_id,
-                            "to_provider": target_provider,
-                            "checkpoint_md": str(checkpoint_md_path),
+                            "reason": "run_aborted_during_failover" if spawned.get("aborted_mid_spawn") else "failover_spawn_failed",
+                            "stopped_ok": stopped_sp1, "error": err_msg, "old_job_id": old_job_id,
+                            "to_provider": target_provider, "checkpoint_md": str(checkpoint_md_path),
                         }
-                    _safe_clean_rt(str(rt_used.get("runtime_dir") or ""), jid_hint=cur_new_jid)
-                    active_rt_dir = ""
-                    active_spawned = None
-                    tier1_jid = spawned["job_meta"]["job_id"]
-                elif probe_verdict == "FAILED":
-                    stop1_ok, _, stop1_err = _stop_job_worker_checked(spawned["job_meta"], harness, workdir, effective_sid)
-                    if stop1_ok:
-                        _release_workdir_writer_claim(repo, workdir, job_id=active_claim_jid, spawn_token=active_claim_tok)
-                        active_claim_jid = ""
-                        _safe_clean_rt(str(rt_used.get("runtime_dir") or ""), jid_hint=cur_new_jid)
-                        active_rt_dir = ""
-                    _update_job_terminal_state(
-                        repo,
-                        run_dir,
-                        spawned["job_meta"]["job_id"],
-                        reason="PROCESS_EXITED_FAILED",
-                        sid=spawned["job_meta"].get("session_id") or "",
-                        log_path=Path(spawned["job_meta"]["stdout_jsonl"]) if spawned["job_meta"].get("stdout_jsonl") else None,
-                        exit_code=probe_info.get("exit_code"),
+                elif norm_mode == "auto" and resume_probe_seconds > 0:
+                    probe_verdict, probe_info = _probe_tier1_resume(
+                        spawned["job_meta"], resume_probe_seconds, cancel_check=lambda: bool(fo_sig_guard.signum),
                     )
-                    ok_c1, err_c1 = _commit_old_job_switched(spawned["job_meta"]["job_id"])
-                    if ok_c1:
-                        committed_ok = True
-                        try:
-                            render_dialogue(repo, run_dir)
-                        except Exception:
-                            pass
-                        _safe_clean_rt(str(old_job.get("runtime_dir") or ""), jid_hint=old_job_id)
-                    else:
-                        _rollback_old_job(stopped_old=stopped_old_flag)
-                    return {
-                        "ok": False,
-                        "reason": "target_provider_failed" if ok_c1 else "failover_commit_aborted",
-                        "diagnostic": pf.redact_secret_like_strings(str(probe_info.get("diagnostic_text") or err_c1)),
-                        "old_job_id": old_job_id,
-                        "failed_job": spawned["job_meta"],
-                        "to_provider": target_provider,
-                        "checkpoint_md": str(checkpoint_md_path),
-                    }
+                    if probe_verdict == "INCOMPATIBLE":
+                        tier1_failed_reason = pf.redact_secret_like_strings(str(probe_info.get("diagnostic_text") or "Tier-1 native resume incompatible"))
+                        stop1_ok, _, stop1_err = _stop_job_worker_checked(spawned["job_meta"], harness, workdir, effective_sid)
+                        if not stop1_ok:
+                            _rollback_old_job(stopped_old=stopped_old_flag)
+                            return {
+                                "ok": False, "reason": "stop_tier1_worker_failed", "old_job_id": old_job_id,
+                                "error": pf.redact_secret_like_strings(stop1_err or "Tier-1 worker did not stop before Tier-2 downgrade"),
+                                "to_provider": target_provider, "checkpoint_md": str(checkpoint_md_path),
+                            }
+                        _release_claim_and_rt(str(rt_used.get("runtime_dir") or ""), cur_new_jid, release_claim=False)
+                        active_spawned = None
+                        tier1_jid = spawned["job_meta"]["job_id"]
+                    elif probe_verdict == "FAILED":
+                        stop1_ok, _, _ = _stop_job_worker_checked(spawned["job_meta"], harness, workdir, effective_sid)
+                        if stop1_ok:
+                            _release_claim_and_rt(str(rt_used.get("runtime_dir") or ""), cur_new_jid)
+                        _update_job_terminal_state(
+                            repo, run_dir, spawned["job_meta"]["job_id"], reason="PROCESS_EXITED_FAILED",
+                            sid=spawned["job_meta"].get("session_id") or "",
+                            log_path=Path(spawned["job_meta"]["stdout_jsonl"]) if spawned["job_meta"].get("stdout_jsonl") else None,
+                            exit_code=probe_info.get("exit_code"),
+                        )
+                        ok_c1, err_c1 = _commit_old_job_switched(spawned["job_meta"]["job_id"])
+                        if ok_c1:
+                            committed_ok = True
+                            _render_dialogue_quiet()
+                            _safe_clean_rt(str(old_job.get("runtime_dir") or ""), jid_hint=old_job_id)
+                        else:
+                            _rollback_old_job(stopped_old=stopped_old_flag)
+                        return {
+                            "ok": False, "reason": "target_provider_failed" if ok_c1 else "failover_commit_aborted",
+                            "diagnostic": pf.redact_secret_like_strings(str(probe_info.get("diagnostic_text") or err_c1)),
+                            "old_job_id": old_job_id, "failed_job": spawned["job_meta"],
+                            "to_provider": target_provider, "checkpoint_md": str(checkpoint_md_path),
+                        }
 
-            if tier1_failed_reason:
-                downgraded = True
-                mode_used = "checkpoint_handoff"
-                spawned, rt_used, cur_new_jid, cur_sp_tok = _launch_mode("checkpoint_handoff", suffix="-cp")
-                if tier1_jid:
-                    safe_t1 = pf.redact_secret_like_strings(tier1_failed_reason)[:200]
-                    with _manifest_lock(run_dir):
-                        cur_m = load_manifest(run_dir)
-                        for j in cur_m.get("jobs") or []:
-                            if isinstance(j, dict) and j.get("job_id") == tier1_jid:
-                                if str(j.get("status") or "").strip().upper() not in MONOTONIC_FINAL_JOB_STATUSES:
-                                    j["status"] = "FAILOVER_SWITCHED" if spawned.get("ok") else "PROCESS_EXITED_FAILED"
+                if tier1_failed_reason:
+                    downgraded, mode_used = True, "checkpoint_handoff"
+                    spawned, rt_used, cur_new_jid, cur_sp_tok = _launch_mode("checkpoint_handoff", suffix="-cp")
+                    if tier1_jid:
+                        safe_t1 = pf.redact_secret_like_strings(tier1_failed_reason)[:200]
+                        with _manifest_lock(run_dir):
+                            cur_m = load_manifest(run_dir)
+                            t1_j = _find_job_in_manifest(cur_m, tier1_jid)
+                            if t1_j is not None:
+                                if str(t1_j.get("status") or "").strip().upper() not in MONOTONIC_FINAL_JOB_STATUSES:
+                                    t1_j["status"] = "FAILOVER_SWITCHED" if spawned.get("ok") else "PROCESS_EXITED_FAILED"
                                     if spawned.get("ok"):
-                                        j["replaced_by_job_id"] = cur_new_jid
-                                    j["finished_at"] = j.get("finished_at") or now_iso()
-                                j["failover_reason"] = f"Tier-1 incompatible: {safe_t1}"
-                                break
-                        save_manifest(run_dir, cur_m)
+                                        t1_j["replaced_by_job_id"] = cur_new_jid
+                                    t1_j["finished_at"] = t1_j.get("finished_at") or now_iso()
+                                t1_j["failover_reason"] = f"Tier-1 incompatible: {safe_t1}"
+                            save_manifest(run_dir, cur_m)
 
-        if not spawned.get("ok"):
-            stopped_sp_final = bool(spawned.get("stopped_ok", True))
-            if stopped_sp_final:
-                _safe_clean_rt(str(rt_used.get("runtime_dir") or ""), jid_hint=cur_new_jid)
-                active_rt_dir = ""
-                if active_claim_jid:
-                    _release_workdir_writer_claim(repo, workdir, job_id=active_claim_jid, spawn_token=active_claim_tok)
-                    active_claim_jid = ""
-            _rollback_old_job(stopped_old=stopped_old_flag)
-            return {
-                "ok": False,
-                "reason": "run_aborted_during_failover" if spawned.get("aborted_mid_spawn") else "failover_spawn_failed",
-                "stopped_ok": stopped_sp_final,
-                "error": pf.redact_secret_like_strings(f"{spawned.get('stderr') or ''} {spawned.get('stdout') or ''}").strip(),
-                "old_job_id": old_job_id,
-                "to_provider": target_provider,
-                "checkpoint_md": str(checkpoint_md_path),
-            }
+            if not spawned.get("ok"):
+                stopped_sp_final = bool(spawned.get("stopped_ok", True))
+                if stopped_sp_final:
+                    _release_claim_and_rt(str(rt_used.get("runtime_dir") or ""), cur_new_jid)
+                _rollback_old_job(stopped_old=stopped_old_flag)
+                return {
+                    "ok": False,
+                    "reason": "run_aborted_during_failover" if spawned.get("aborted_mid_spawn") else "failover_spawn_failed",
+                    "stopped_ok": stopped_sp_final,
+                    "error": pf.redact_secret_like_strings(f"{spawned.get('stderr') or ''} {spawned.get('stdout') or ''}").strip(),
+                    "old_job_id": old_job_id, "to_provider": target_provider, "checkpoint_md": str(checkpoint_md_path),
+                }
 
-        # Step 4 (CAS + phase verified commit under lock): ONLY now mark old_job FAILOVER_SWITCHED!
-        if fo_sig_guard.signum:
-            raise KeyboardInterrupt(f"Failover interrupted by signal {fo_sig_guard.signum} before commit")
-        new_job = spawned["job_meta"]
-        ok_commit, commit_err = _commit_old_job_switched(new_job["job_id"])
-        if not ok_commit:
-            stop_new_ok, _, _ = _stop_job_worker_checked(new_job, harness, workdir, str(new_job.get("session_id") or ""))
-            if stop_new_ok:
-                _release_workdir_writer_claim(repo, workdir, job_id=active_claim_jid, spawn_token=active_claim_tok)
-                active_claim_jid = ""
-                _safe_clean_rt(str(rt_used.get("runtime_dir") or ""), jid_hint=new_job["job_id"])
-                active_rt_dir = ""
-            cur_nj_rec = _find_job_in_manifest(load_manifest(run_dir), new_job["job_id"])
-            if not (cur_nj_rec and str(cur_nj_rec.get("status") or "") == "COMPLETED"):
-                _update_job_terminal_state(
-                    repo,
-                    run_dir,
-                    new_job["job_id"],
-                    reason="STOPPED" if stop_new_ok else "STOP_FAILED",
-                    sid=str(new_job.get("session_id") or ""),
-                    log_path=None,
-                    keep_runtime=not stop_new_ok,
-                )
-            _rollback_old_job(stopped_old=stopped_old_flag)
-            return {
-                "ok": False,
-                "reason": "failover_commit_aborted",
-                "stopped_ok": stop_new_ok,
-                "error": commit_err,
-                "old_job_id": old_job_id,
-                "checkpoint_md": str(checkpoint_md_path),
-            }
-        committed_ok = True
-        if old_job.get("runtime_dir"):
-            _safe_clean_rt(str(old_job["runtime_dir"]), jid_hint=old_job_id)
-    except BaseException as exc:
-        if not committed_ok:
-            sp_st = getattr(exc, "_harness_loop_spawn_state", None)
-            stop_ok_exc = True
-            if isinstance(sp_st, dict) and sp_st.get("launched"):
-                stop_ok_exc = bool(sp_st.get("stopped_ok", False))
-            elif active_spawned and active_spawned.get("ok") and active_spawned.get("job_meta"):
-                jm_ex = active_spawned["job_meta"]
-                stop_ok_exc, _, _ = _stop_job_worker_checked(jm_ex, harness, workdir, str(jm_ex.get("session_id") or ""))
-                _update_job_terminal_state(
-                    repo,
-                    run_dir,
-                    str(jm_ex.get("job_id") or ""),
-                    reason="STOPPED" if stop_ok_exc else "STOP_FAILED",
-                    sid=str(jm_ex.get("session_id") or ""),
-                    log_path=None,
-                    keep_runtime=not stop_ok_exc,
-                )
-            if stop_ok_exc:
-                if active_claim_jid:
-                    if not stopped_old_flag:
-                        _restore_claim_to_old_job()
-                    else:
-                        _release_workdir_writer_claim(repo, workdir, job_id=active_claim_jid, spawn_token=active_claim_tok)
-                if active_rt_dir:
-                    _safe_clean_rt(active_rt_dir, jid_hint=active_rt_jid or active_claim_jid)
-            _rollback_old_job(stopped_old=stopped_old_flag)
-        raise
-    finally:
-        fo_sig_guard.__exit__(None, None, None)
+            # Step 4 (CAS + phase verified commit under lock): ONLY now mark old_job FAILOVER_SWITCHED!
+            if fo_sig_guard.signum:
+                raise KeyboardInterrupt(f"Failover interrupted by signal {fo_sig_guard.signum} before commit")
+            new_job = spawned["job_meta"]
+            ok_commit, commit_err = _commit_old_job_switched(new_job["job_id"])
+            if not ok_commit:
+                stop_new_ok, _, _ = _stop_job_worker_checked(new_job, harness, workdir, str(new_job.get("session_id") or ""))
+                if stop_new_ok:
+                    _release_claim_and_rt(str(rt_used.get("runtime_dir") or ""), new_job["job_id"])
+                cur_nj_rec = _find_job_in_manifest(load_manifest(run_dir), new_job["job_id"])
+                if not (cur_nj_rec and str(cur_nj_rec.get("status") or "") == "COMPLETED"):
+                    _update_job_terminal_state(
+                        repo, run_dir, new_job["job_id"], reason="STOPPED" if stop_new_ok else "STOP_FAILED",
+                        sid=str(new_job.get("session_id") or ""), log_path=None, keep_runtime=not stop_new_ok,
+                    )
+                _rollback_old_job(stopped_old=stopped_old_flag)
+                return {
+                    "ok": False, "reason": "failover_commit_aborted", "stopped_ok": stop_new_ok,
+                    "error": commit_err, "old_job_id": old_job_id, "checkpoint_md": str(checkpoint_md_path),
+                }
+            committed_ok = True
+            if old_job.get("runtime_dir"):
+                _safe_clean_rt(str(old_job["runtime_dir"]), jid_hint=old_job_id)
+        except BaseException as exc:
+            if not committed_ok:
+                sp_st = getattr(exc, "_harness_loop_spawn_state", None)
+                stop_ok_exc = True
+                if isinstance(sp_st, dict) and sp_st.get("launched"):
+                    stop_ok_exc = bool(sp_st.get("stopped_ok", False))
+                elif active_spawned and active_spawned.get("ok") and active_spawned.get("job_meta"):
+                    jm_ex = active_spawned["job_meta"]
+                    stop_ok_exc, _, _ = _stop_job_worker_checked(jm_ex, harness, workdir, str(jm_ex.get("session_id") or ""))
+                    _update_job_terminal_state(
+                        repo, run_dir, str(jm_ex.get("job_id") or ""),
+                        reason="STOPPED" if stop_ok_exc else "STOP_FAILED",
+                        sid=str(jm_ex.get("session_id") or ""), log_path=None, keep_runtime=not stop_ok_exc,
+                    )
+                if stop_ok_exc:
+                    if active_claim_jid:
+                        if not stopped_old_flag:
+                            _restore_claim_to_old_job()
+                        else:
+                            _release_workdir_writer_claim(repo, workdir, job_id=active_claim_jid, spawn_token=active_claim_tok)
+                    if active_rt_dir:
+                        _safe_clean_rt(active_rt_dir, jid_hint=active_rt_jid or active_claim_jid)
+                _rollback_old_job(stopped_old=stopped_old_flag)
+            raise
 
-    # Best-effort post-commit dialogue/event update (NEVER rolls back committed replacement worker!)
-    try:
-        render_dialogue(repo, run_dir)
-    except Exception:
-        pass
-
-    mode_desc = "Tier-2 断点交接（Tier-1 兼容失败自动降级）" if downgraded else ("Tier-1 原生续接 (--resume)" if mode_used == "native_resume" else "Tier-2 断点交接")
+    _render_dialogue_quiet()
+    mode_desc = (
+        "Tier-2 断点交接（Tier-1 兼容失败自动降级）" if downgraded
+        else ("Tier-1 原生续接 (--resume)" if mode_used == "native_resume" else "Tier-2 断点交接")
+    )
     fo_verdict = "PENDING" if load_manifest(run_dir).get("verdict") == "PASS" else None
     try:
         append_event(
-            repo,
-            run_dir,
-            role="user",
-            event="failover",
+            repo, run_dir, role="user", event="failover",
             summary=f"{harness} 故障转移：{old_prov_name or old_prov_id or '默认'} → {target_provider['name'] or target_provider['id']}（{mode_desc}）",
             body=(
-                f"- **原任务**：`{old_job_id}`\n"
-                f"- **新任务**：`{new_job['job_id']}`\n"
+                f"- **原任务**：`{old_job_id}`\n- **新任务**：`{new_job['job_id']}`\n"
                 f"- **恢复方式**：`{mode_used}`" + ("（自动降级）" if downgraded else "") + "\n"
-                f"- **原因**：{safe_reason}\n"
-                f"- **断点快照**：`{checkpoint_md_path}`\n"
+                f"- **原因**：{safe_reason}\n- **断点快照**：`{checkpoint_md_path}`\n"
             ),
             phase="CC_EXECUTING" if harness == "claude" else f"{harness.upper()}_EXECUTING",
-            verdict=fo_verdict,
-            terminal_reason="",
+            verdict=fo_verdict, terminal_reason="",
             extra={
-                "target": harness,
-                "model": new_job.get("model") or "",
-                "provider": target_provider.get("name") or "",
-                "old_job_id": old_job_id,
-                "job_id": new_job["job_id"],
-                "recovery_mode": mode_used,
-                "checkpoint_md": str(checkpoint_md_path),
+                "target": harness, "model": new_job.get("model") or "",
+                "provider": target_provider.get("name") or "", "old_job_id": old_job_id,
+                "job_id": new_job["job_id"], "recovery_mode": mode_used, "checkpoint_md": str(checkpoint_md_path),
             },
             force_phase=force,
         )
     except Exception:
         pass
+
     out_fo: dict[str, Any] = {
-        "ok": True,
-        "old_job_id": old_job_id,
-        "new_job": new_job,
-        "from_provider": old_prov_name or old_prov_id,
-        "to_provider": target_provider,
-        "recovery_mode": mode_used,
-        "downgraded_from_resume": downgraded,
-        "checkpoint_md": str(checkpoint_md_path),
-        "checkpoint_json": str(checkpoint_json_path),
+        "ok": True, "old_job_id": old_job_id, "new_job": new_job,
+        "from_provider": old_prov_name or old_prov_id, "to_provider": target_provider,
+        "recovery_mode": mode_used, "downgraded_from_resume": downgraded,
+        "checkpoint_md": str(checkpoint_md_path), "checkpoint_json": str(checkpoint_json_path),
         "failover_count": new_failover_count,
         "tmux_target": (spawned.get("tmux_info") or {}).get("tmux_target") or "",
         "dialogue_md": str(run_dir / DIALOGUE_FILE),
@@ -14751,44 +11624,43 @@ def cmd_failover(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     run_dir = resolve_run_dir(repo, args.run_id)
     manifest = load_manifest(run_dir)
-
     job_id_arg = (getattr(args, "job_id", "") or "").strip()
     explicit_sid = (getattr(args, "session_id", "") or "").strip()
     all_jobs = [j for j in (manifest.get("jobs") or []) if isinstance(j, dict)]
     old_job: dict[str, Any] | None = None
     reject_res: dict[str, Any] | None = None
 
+    def _emit_reject(payload: dict[str, Any]) -> int:
+        if args.json:
+            _emit_json(payload)
+        else:
+            print(f"[failover:FAILED] {payload.get('reason')}: {payload.get('error')}", file=sys.stderr)
+        return 1
+
     if job_id_arg:
         old_job = _find_job_in_manifest(manifest, job_id_arg)
         if not old_job:
             raise ValueError(f"Job not found: {job_id_arg}")
-        job_h = str(old_job.get("harness") or "").strip().lower()
-        arg_h = (args.harness or "").strip().lower()
+        job_h, arg_h = str(old_job.get("harness") or "").strip().lower(), (args.harness or "").strip().lower()
         if arg_h and job_h and arg_h != job_h:
             reject_res = {
-                "ok": False,
-                "reason": "conflicting_failover_selectors",
+                "ok": False, "reason": "conflicting_failover_selectors", "old_job_id": job_id_arg,
                 "error": f"--harness {arg_h} 与任务 {job_id_arg} 的 harness ({job_h}) 冲突",
-                "old_job_id": job_id_arg,
             }
         harness = arg_h or job_h
         if explicit_sid:
             wd_check = Path(args.workdir).resolve() if getattr(args, "workdir", "") else Path(str(old_job.get("workdir") or repo)).resolve()
             if _is_consult_session_id(run_dir, manifest, explicit_sid):
                 reject_res = {
-                    "ok": False,
-                    "reason": "consult_failover_forbidden",
+                    "ok": False, "reason": "consult_failover_forbidden", "old_job_id": job_id_arg,
                     "error": f"--session-id {explicit_sid} 属于只读咨询任务 (consult)，禁止故障转移为可写 delegate worker。",
-                    "old_job_id": job_id_arg,
                 }
             else:
                 verified_sid_arg = _verified_job_session_id(old_job, harness, wd_check)
                 if not verified_sid_arg or verified_sid_arg != explicit_sid:
                     reject_res = {
-                        "ok": False,
-                        "reason": "conflicting_failover_selectors",
+                        "ok": False, "reason": "conflicting_failover_selectors", "old_job_id": job_id_arg,
                         "error": f"--session-id {explicit_sid} 与任务 {job_id_arg} 已验证的 session_id ({verified_sid_arg or '<empty>'}) 不一致",
-                        "old_job_id": job_id_arg,
                     }
     else:
         harness = (args.harness or "").strip().lower()
@@ -14797,50 +11669,36 @@ def cmd_failover(args: argparse.Namespace) -> int:
             if sid_any:
                 harness = str(sid_any[-1].get("harness") or "").strip().lower()
         if not harness:
-            r_spec = (manifest.get("roster") or {}).get("executor")
-            harness = str((r_spec or {}).get("harness") or "")
+            harness = str(((manifest.get("roster") or {}).get("executor") or {}).get("harness") or "")
         if harness not in HARNESSES:
             raise ValueError("Specify --job-id <id> or --harness <claude|codex|agy>")
 
         if explicit_sid:
-            # Search ALL jobs (write AND consult) for explicit_sid so consult sessions can NEVER masquerade as write!
             sid_hits = [
                 j for j in all_jobs
                 if str(j.get("session_id") or "").strip() == explicit_sid
                 and (not harness or str(j.get("harness") or "").strip().lower() == harness)
             ]
             if sid_hits:
-                # If ANY matching job with this session_id is read-only/consult, block immediately!
                 consult_hit = next(
-                    (
-                        j for j in sid_hits
-                        if str(j.get("mode") or "").strip().lower() != "write"
-                        or str(j.get("sandbox") or "").strip().lower() == "read-only"
-                    ),
+                    (j for j in sid_hits if str(j.get("mode") or "").strip().lower() != "write" or str(j.get("sandbox") or "").strip().lower() == "read-only"),
                     None,
                 )
                 old_job = consult_hit if consult_hit is not None else sid_hits[-1]
+            elif any(
+                isinstance(ev, dict) and ev.get("event") in ("cross_consult", "cross_feedback")
+                and str((ev.get("extra") or {}).get("session_id") or "").strip() == explicit_sid
+                for ev in load_events(run_dir)
+            ):
+                reject_res = {
+                    "ok": False, "reason": "consult_failover_forbidden",
+                    "error": f"会话 {explicit_sid} 属于只读咨询任务 (consult)，禁止故障转移为可写 delegate worker。",
+                }
             else:
-                # Also inspect events.jsonl for consult sessions recorded via cross_consult / cross_feedback
-                events_fo = load_events(run_dir)
-                is_consult_ev = any(
-                    isinstance(ev, dict)
-                    and ev.get("event") in ("cross_consult", "cross_feedback")
-                    and str((ev.get("extra") or {}).get("session_id") or "").strip() == explicit_sid
-                    for ev in events_fo
-                )
-                if is_consult_ev:
-                    reject_res = {
-                        "ok": False,
-                        "reason": "consult_failover_forbidden",
-                        "error": f"会话 {explicit_sid} 属于只读咨询任务 (consult)，禁止故障转移为可写 delegate worker。",
-                    }
-                else:
-                    reject_res = {
-                        "ok": False,
-                        "reason": "unverified_failover_source",
-                        "error": f"未在台账中找到 --session-id {explicit_sid} 对应的可写任务 (mode=write)，拒绝在权限上限未知时写恢复。",
-                    }
+                reject_res = {
+                    "ok": False, "reason": "unverified_failover_source",
+                    "error": f"未在台账中找到 --session-id {explicit_sid} 对应的可写任务 (mode=write)，拒绝在权限上限未知时写恢复。",
+                }
         else:
             matching = [j for j in all_jobs if j.get("harness") == harness and j.get("mode") == "write"]
             if matching:
@@ -14848,75 +11706,49 @@ def cmd_failover(args: argparse.Namespace) -> int:
                 old_job = active_hits[-1] if active_hits else matching[-1]
             else:
                 any_h = [j for j in all_jobs if j.get("harness") == harness]
-                if any_h:
-                    old_job = any_h[-1]
+                old_job = any_h[-1] if any_h else None
 
     if reject_res is not None:
-        if args.json:
-            print(json.dumps(reject_res, ensure_ascii=False, indent=2))
-        else:
-            print(f"[failover:FAILED] {reject_res.get('reason')}: {reject_res.get('error')}", file=sys.stderr)
-        return 1
-
+        return _emit_reject(reject_res)
     if harness not in HARNESSES:
         raise ValueError(f"Unsupported harness: {harness!r}")
 
     old_job_wd_raw = str((old_job or {}).get("workdir") or "").strip()
     cli_wd_raw = str(getattr(args, "workdir", "") or "").strip()
-    if cli_wd_raw and old_job_wd_raw:
-        if not _same_physical_dir(cli_wd_raw, old_job_wd_raw):
-            wd_reject = {
-                "ok": False,
-                "reason": "conflicting_failover_selectors",
-                "error": f"--workdir ({Path(cli_wd_raw).resolve()}) 与源任务目录 ({Path(old_job_wd_raw).resolve()}) 不一致，拒绝跨目录停机/恢复。",
-                "old_job_id": str((old_job or {}).get("job_id") or ""),
-            }
-            if args.json:
-                print(json.dumps(wd_reject, ensure_ascii=False, indent=2))
-            else:
-                print(f"[failover:FAILED] {wd_reject['reason']}: {wd_reject['error']}", file=sys.stderr)
-            return 1
+    if cli_wd_raw and old_job_wd_raw and not _same_physical_dir(cli_wd_raw, old_job_wd_raw):
+        return _emit_reject({
+            "ok": False, "reason": "conflicting_failover_selectors",
+            "error": f"--workdir ({Path(cli_wd_raw).resolve()}) 与源任务目录 ({Path(old_job_wd_raw).resolve()}) 不一致，拒绝跨目录停机/恢复。",
+            "old_job_id": str((old_job or {}).get("job_id") or ""),
+        })
     workdir = Path(old_job_wd_raw).resolve() if old_job_wd_raw else (Path(cli_wd_raw).resolve() if cli_wd_raw else repo)
     if not workdir.exists():
         raise FileNotFoundError(f"Workdir not found: {workdir}")
 
-    session_id = explicit_sid
     use_tmux = _should_use_tmux(getattr(args, "tmux", None)) if not args.dry_run else bool(
         getattr(args, "tmux", None) if getattr(args, "tmux", None) is not None else tmux_bin()
     )
-    tmux_sess = _resolve_tmux_session_from_args(manifest, repo, args)
     policy = (manifest.get("failover") or {}).get(harness) or {}
     rec_mode = (getattr(args, "recovery_mode", "") or str(policy.get("recovery_mode") or "auto")).strip().lower()
     max_fo = int(args.max_failovers) if int(getattr(args, "max_failovers", 0) or 0) > 0 else int(policy.get("max_failovers") or DEFAULT_MAX_FAILOVERS)
 
     res = _execute_failover(
-        repo=repo,
-        run_dir=run_dir,
-        manifest=manifest,
-        old_job=old_job,
-        harness=harness,
-        workdir=workdir,
-        session_id=session_id,
-        to_provider_spec=getattr(args, "to_provider", "") or "",
-        reason=getattr(args, "reason", "") or "手动切换上游并断点恢复",
-        recovery_mode=rec_mode,
-        resume_probe_seconds=float(getattr(args, "resume_probe_seconds", 4.0)),
-        max_failovers=max_fo,
-        use_tmux=use_tmux,
-        tmux_sess=tmux_sess,
-        force=bool(getattr(args, "force", False)),
-        dry_run=bool(getattr(args, "dry_run", False)),
+        repo=repo, run_dir=run_dir, manifest=manifest, old_job=old_job, harness=harness,
+        workdir=workdir, session_id=explicit_sid, to_provider_spec=getattr(args, "to_provider", "") or "",
+        reason=getattr(args, "reason", "") or "手动切换上游并断点恢复", recovery_mode=rec_mode,
+        resume_probe_seconds=float(getattr(args, "resume_probe_seconds", 4.0)), max_failovers=max_fo,
+        use_tmux=use_tmux, tmux_sess=_resolve_tmux_session_from_args(manifest, repo, args),
+        force=bool(getattr(args, "force", False)), dry_run=bool(getattr(args, "dry_run", False)),
         cli_fallback=getattr(args, "fallback", "") or "",
     )
     if args.json:
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        _emit_json(res)
+    elif res.get("ok"):
+        nj = res.get("new_job") or {}
+        to_p = (res.get("to_provider") or {}).get("name") or "-"
+        print(f"[failover:{res.get('recovery_mode')}] {res.get('old_job_id')} -> {nj.get('job_id', 'dry-run')} ({to_p})")
     else:
-        if res.get("ok"):
-            nj = res.get("new_job") or {}
-            to_p = (res.get("to_provider") or {}).get("name") or "-"
-            print(f"[failover:{res.get('recovery_mode')}] {res.get('old_job_id')} -> {nj.get('job_id', 'dry-run')} ({to_p})")
-        else:
-            print(f"[failover:FAILED] {res.get('reason')}: {res.get('error') or res.get('diagnostic') or ''}", file=sys.stderr)
+        print(f"[failover:FAILED] {res.get('reason')}: {res.get('error') or res.get('diagnostic') or ''}", file=sys.stderr)
     return 0 if res.get("ok") else (2 if res.get("reason") == "max_failovers_reached" else 1)
 
 
@@ -14980,35 +11812,198 @@ def _validate_inspect_job_selectors(
     return job
 
 
+def _commits_since_base(workdir: Path, repo: Path, base: str) -> list[str]:
+    if base and base != "NO_GIT":
+        rc, out, _ = run_git(workdir if workdir.exists() else repo, ["log", f"{base}..HEAD", "--oneline"])
+        if rc == 0 and out:
+            return out.splitlines()
+    return []
+
+
+def _classify_supervised_inspect_state(
+    job: dict[str, Any] | None,
+    *,
+    is_alive: bool,
+    fallback_state: str,
+    unverified_launch: bool = False,
+) -> str:
+    if unverified_launch:
+        return "UNVERIFIED_LAUNCH"
+    j_status = str((job or {}).get("status") or "").upper()
+    if j_status in _DELIVERY_SYNC_BLOCKED_STATUSES:
+        return j_status
+    if job and str(job.get("exit_file") or "").strip():
+        ex = _is_job_exit_recorded(job)
+        if ex is None:
+            return "RUNNING" if is_alive else "BLOCKED_OR_FAILED"
+        if not _exit_data_is_clean_completed(ex):
+            return "BLOCKED_OR_FAILED"
+    return fallback_state
+
+
+def _commit_delivery_sync(
+    repo: Path,
+    run_dir: Path | None,
+    *,
+    harness: str,
+    job: dict[str, Any] | None,
+    job_id: str,
+    sid: str,
+    workdir: Path | None,
+    log_path: Path | None,
+    last_msg: dict[str, Any] | None,
+    commits_since_base: list[str],
+    is_watch: bool,
+    fresh_ok: bool = True,
+    check_upper_bounds: bool = True,
+    model: str = "",
+    thread_name: str = "",
+) -> bool:
+    """Shared locked delivery-sync, WAL dedup, and atomic manifest commit for `inspect` and `watch`."""
+    if run_dir is None or not last_msg or not fresh_ok:
+        return False
+    body_text = str(last_msg.get("text") or "")
+    if is_watch and not body_text.strip():
+        return False
+    raw_msg_ts = str(last_msg.get("timestamp") or "")
+    msg_ts = (raw_msg_ts or sha256_prefix(body_text)) if is_watch else raw_msg_ts
+    if not msg_ts:
+        return False
+
+    ts_key = "synced_codex_ts" if harness == "codex" else ("synced_cc_assistant_ts" if harness == "claude" else "synced_delivery_ts")
+    with _manifest_lock(run_dir):
+        manifest = load_manifest(run_dir)
+        j_auth = (
+            _find_job_in_manifest(manifest, job_id)
+            if job_id
+            else _find_matching_manifest_job(manifest, harness=harness, sid=sid, workdir=workdir, log_path=log_path)
+        )
+        eff_jid = str(j_auth.get("job_id") or "") if j_auth else job_id
+        if _is_consult_job_or_session(run_dir, manifest, job=j_auth or job, job_id=eff_jid, sid=sid):
+            return False
+        if (job_id and j_auth is None) or (j_auth is None and _has_unbound_starting_job(manifest, harness=harness, workdir=workdir)):
+            return False
+        if j_auth is not None:
+            if bool(j_auth.get("delivery_synced")):
+                return False
+            allow_sync, _ = _job_allows_delivery_sync(j_auth, require_completed=bool(job_id) if is_watch else False)
+            if not allow_sync:
+                return False
+            if raw_msg_ts and check_upper_bounds:
+                _, u_incl, u_excl = _job_log_upper_bounds(manifest, j_auth, log_path)
+                ep = parse_iso_epoch(raw_msg_ts)
+                if ep > 0.0 and ((u_excl > 0.0 and ep >= u_excl) or (u_incl > 0.0 and ep > u_incl)):
+                    return False
+
+        already = set(manifest.get(ts_key) or [])
+        dedup_key = _delivery_dedup_key(msg_ts, job_id=eff_jid, sid=sid)
+        sid_key = f"{sid}:{msg_ts}" if sid else ""
+        is_synced = dedup_key in already or (
+            not eff_jid and ((bool(sid_key) and sid_key in already) or (not sid and msg_ts in already))
+        )
+        if not is_watch and is_synced:
+            return False
+
+        prev_ev, prev_ev_latest = _find_recorded_delivery_event(
+            run_dir, job_id=eff_jid, sid=sid, body=body_text, msg_ts=msg_ts, manifest=manifest,
+        )
+        if is_synced or prev_ev is not None:
+            if is_watch:
+                _sync_discovered_session(repo, manifest, harness, session_id=sid, model=model, run_dir=run_dir)
+            if prev_ev is not None:
+                _reconcile_manifest_from_recorded_delivery(
+                    manifest, prev_ev, job_id=eff_jid, ts_key=ts_key,
+                    dedup_key=dedup_key, sid_key=sid_key, is_latest_event=prev_ev_latest,
+                )
+            elif is_watch:
+                recorded = manifest.setdefault(ts_key, [])
+                if dedup_key and dedup_key not in recorded:
+                    recorded.append(dedup_key)
+                j_heal = _find_job_in_manifest(manifest, eff_jid) if eff_jid else None
+                if j_heal is not None:
+                    j_heal["delivery_synced"] = True
+            save_manifest(run_dir, manifest)
+            return False
+
+        ev_name = "cc_delivery" if harness == "claude" else "delivery"
+        default_summary = f"{harness} 已交卷" if is_watch else ("Claude Code 已交卷" if harness == "claude" else "Codex 已交卷")
+        first_line = body_text.splitlines()[0][:100] if (body_text.strip() if is_watch else body_text) else default_summary
+        ev_extra: dict[str, Any] = ({"source": "watch", "reply_ts": msg_ts} if is_watch else {"workdir": str(workdir), "reply_ts": msg_ts})
+        if is_watch and model:
+            ev_extra["model"] = model
+        if sid:
+            ev_extra["session_id"] = sid
+        if is_watch and workdir:
+            ev_extra["workdir"] = str(workdir)
+        if eff_jid:
+            ev_extra["job_id"] = eff_jid
+        resolved_tname = thread_name or (lookup_codex_thread_names().get(sid, "") if (is_watch and harness == "codex" and sid) else "")
+
+        def _patch_delivery(m_cur: dict[str, Any]) -> None:
+            sync_manifest_session(
+                m_cur, harness, session_id=sid or None, model=(model or None) if is_watch else None,
+                name=(resolved_tname or None) if (harness == "codex" or is_watch) else None,
+                path=str(log_path) if log_path else None,
+            )
+            recorded = m_cur.setdefault(ts_key, [])
+            if dedup_key not in recorded:
+                recorded.append(dedup_key)
+            if sid_key and sid_key != dedup_key and sid_key not in recorded:
+                recorded.append(sid_key)
+            j_done = _find_job_in_manifest(m_cur, eff_jid) if eff_jid else None
+            if j_done is not None:
+                j_done["delivery_synced"] = True
+                if raw_msg_ts and not j_done.get("completed_reply_ts"):
+                    j_done["completed_reply_ts"] = raw_msg_ts
+
+        append_event(
+            repo, run_dir, role=harness, event=ev_name, summary=first_line, body=body_text,
+            phase="POST_VERIFIER",
+            commits=",".join(c.split()[0] for c in commits_since_base) if commits_since_base else None,
+            extra=ev_extra, post_event_manifest_fn=_patch_delivery,
+        )
+        return True
+
+
+def _sync_inspect_delivery(
+    repo: Path,
+    run_dir: Path,
+    *,
+    harness: str,
+    job: dict[str, Any] | None,
+    sid: str,
+    workdir: Path,
+    log_path: Path | None,
+    last_msg: dict[str, Any] | None,
+    fresh_ok: bool,
+    commits_since_base: list[str],
+    check_upper_bounds: bool = True,
+    thread_name: str = "",
+) -> bool:
+    return _commit_delivery_sync(
+        repo, run_dir, harness=harness, job=job, job_id=str(job.get("job_id") or "") if job else "",
+        sid=sid, workdir=workdir, log_path=log_path, last_msg=last_msg, commits_since_base=commits_since_base,
+        is_watch=False, fresh_ok=fresh_ok, check_upper_bounds=check_upper_bounds, thread_name=thread_name,
+    )
+
+
 def cmd_inspect_cc(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     run_dir, manifest = _try_load_run(repo, args.run_id)
     explicit_sid = (getattr(args, "session_id", "") or "").strip()
     explicit_wd = (getattr(args, "workdir", "") or "").strip()
     job = _validate_inspect_job_selectors(
-        manifest,
-        job_id=str(getattr(args, "job_id", "") or ""),
-        expected_harness="claude",
-        explicit_sid=explicit_sid,
-        explicit_workdir=explicit_wd,
+        manifest, job_id=str(getattr(args, "job_id", "") or ""), expected_harness="claude",
+        explicit_sid=explicit_sid, explicit_workdir=explicit_wd,
     )
-    workdir = (
-        Path(explicit_wd).resolve()
-        if explicit_wd
-        else (Path(job["workdir"]).resolve() if (job and job.get("workdir")) else repo)
-    )
+    workdir = Path(explicit_wd).resolve() if explicit_wd else (Path(job["workdir"]).resolve() if (job and job.get("workdir")) else repo)
+
+    def _is_unverified_cc(j: dict[str, Any] | None, vbg: str) -> bool:
+        return bool(j and str(j.get("backend") or "").strip().lower() != "cmux" and bool(j.get("launch_identity_unverified")) and not vbg)
 
     verified_bg = _verified_claude_bg_id(job)
-    unverified_launch = bool(
-        job
-        and str(job.get("backend") or "").strip().lower() != "cmux"
-        and bool(job.get("launch_identity_unverified"))
-        and not verified_bg
-    )
-    if job is not None:
-        sid = str(job.get("session_id") or "").strip()
-    else:
-        sid = explicit_sid or str(manifest.get("cc_session_id") or "").strip()
+    unverified_launch = _is_unverified_cc(job, verified_bg)
+    sid = str(job.get("session_id") or "").strip() if job is not None else (explicit_sid or str(manifest.get("cc_session_id") or "").strip())
     agents = query_claude_agents(workdir)
     agent_entry: dict[str, Any] | None = None
     if verified_bg:
@@ -15025,258 +12020,105 @@ def cmd_inspect_cc(args: argparse.Namespace) -> int:
 
     jsonl_path = _safe_job_artifact_path(job.get("stdout_jsonl")) if job else None
     if jsonl_path is None:
-        if job is not None:
-            lookup_key = sid or verified_bg
-            jsonl_path = _safe_job_artifact_path(find_cc_jsonl(workdir, lookup_key)) if lookup_key else None
-        else:
-            jsonl_path = _safe_job_artifact_path(find_cc_jsonl(workdir, sid or None))
+        lookup_key = (sid or verified_bg) if job is not None else (sid or None)
+        jsonl_path = _safe_job_artifact_path(find_cc_jsonl(workdir, lookup_key)) if (lookup_key or job is None) else None
     if jsonl_path and not unverified_launch:
         if not sid or (len(sid) < len(jsonl_path.stem) and (jsonl_path.stem.startswith(sid) or jsonl_path.stem.endswith(sid))):
             sid = jsonl_path.stem
-    # Invariant (#1): even when `--job-id` is omitted, bind to the owning manifest job (by sid, log_path, or workdir)
-    # so STOPPED/failed/missing-exit_file/consult gates can NEVER be bypassed by omitting `--job-id`!
+
+    # Invariant (#1): even when `--job-id` is omitted, bind to owning manifest job so STOPPED/consult gates hold!
     if job is None and manifest:
         matched_cc_job = _find_matching_manifest_job(
-            manifest,
-            harness="claude",
-            sid=sid,
-            workdir=workdir,
-            log_path=jsonl_path,
-            allow_workdir_fallback=(not explicit_sid),
+            manifest, harness="claude", sid=sid, workdir=workdir, log_path=jsonl_path, allow_workdir_fallback=(not explicit_sid),
         )
         if matched_cc_job is not None:
             m_wd_raw = str(matched_cc_job.get("workdir") or "").strip()
             if explicit_wd and m_wd_raw and not _same_physical_dir(workdir, Path(m_wd_raw).resolve()):
-                raise ValueError(
-                    f"Conflicting matched job ({matched_cc_job.get('job_id')}: workdir={Path(m_wd_raw).resolve()}) and --workdir ({workdir})"
-                )
+                raise ValueError(f"Conflicting matched job ({matched_cc_job.get('job_id')}: workdir={Path(m_wd_raw).resolve()}) and --workdir ({workdir})")
             job = matched_cc_job
             if m_wd_raw:
                 workdir = Path(m_wd_raw).resolve()
             verified_bg = _verified_claude_bg_id(job)
-            unverified_launch = bool(
-                str(job.get("backend") or "").strip().lower() != "cmux"
-                and bool(job.get("launch_identity_unverified"))
-                and not verified_bg
-            )
+            unverified_launch = _is_unverified_cc(job, verified_bg)
             if jsonl_path is None and job.get("stdout_jsonl"):
                 jsonl_path = _safe_job_artifact_path(job.get("stdout_jsonl"))
+
     min_off = _job_log_min_offset(job, jsonl_path)
     max_off_cc, max_ts_incl_cc, max_ts_excl_cc = _job_log_upper_bounds(manifest, job, jsonl_path)
     jsonl_info = (
         parse_cc_jsonl_tail(
-            jsonl_path,
-            args.tail_turns,
-            min_offset=min_off,
-            max_offset=max_off_cc,
-            max_ts_incl=max_ts_incl_cc,
-            max_ts_excl=max_ts_excl_cc,
-        )
-        if jsonl_path
-        else None
+            jsonl_path, args.tail_turns, min_offset=min_off, max_offset=max_off_cc,
+            max_ts_incl=max_ts_incl_cc, max_ts_excl=max_ts_excl_cc,
+        ) if jsonl_path else None
     )
-    job_terminal_failed = str((job or {}).get("status") or "").upper() in _DELIVERY_SYNC_BLOCKED_STATUSES
-    job_has_exit_file = bool(job and str(job.get("exit_file") or "").strip())
-    job_ex_cc = _is_job_exit_recorded(job) if job_has_exit_file else None
-    if unverified_launch:
-        normalized_state = "UNVERIFIED_LAUNCH"
-    elif job_terminal_failed:
-        normalized_state = str(job["status"]).upper()
-    elif job_has_exit_file:
-        # Invariant (#2): supervised jobs ALWAYS require a present, clean-completed `exit_file` regardless of manifest status!
-        if job_ex_cc is None:
-            normalized_state = "RUNNING" if (agent_entry and _is_claude_agent_active(agent_entry)) else "BLOCKED_OR_FAILED"
-        elif not _exit_data_is_clean_completed(job_ex_cc):
-            normalized_state = "BLOCKED_OR_FAILED"
-        else:
-            normalized_state = classify_cc_state(agent_entry, jsonl_info)
-    else:
-        normalized_state = classify_cc_state(agent_entry, jsonl_info)
-    # Invariant (#1): when inspecting a specific dispatched job (cmux or resumed claude_bg), a reply timestamp
-    # strictly older than this job's dispatch timestamp MUST NEVER be attributed as THIS job's delivery!
+    cc_active = bool(agent_entry and _is_claude_agent_active(agent_entry))
+    normalized_state = _classify_supervised_inspect_state(
+        job, is_alive=cc_active, fallback_state=classify_cc_state(agent_entry, jsonl_info), unverified_launch=unverified_launch,
+    )
     eff_since_cc = _job_effective_since(job)
     cc_last_msg = jsonl_info.get("last_assistant_message") if jsonl_info else None
     cc_msg_ep = parse_iso_epoch(cc_last_msg.get("timestamp")) if cc_last_msg else 0.0
     if job and eff_since_cc > 0 and normalized_state == "IDLE_COMPLETED":
         if not cc_last_msg or cc_msg_ep <= 0 or cc_msg_ep < eff_since_cc:
-            normalized_state = "RUNNING" if (agent_entry and _is_claude_agent_active(agent_entry)) else "PENDING_REPLY"
+            normalized_state = "RUNNING" if cc_active else "PENDING_REPLY"
 
-    base = manifest.get("base_commit") or ""
-    commits_since_base: list[str] = []
-    if base and base != "NO_GIT":
-        rc, out, _ = run_git(workdir if workdir.exists() else repo, ["log", f"{base}..HEAD", "--oneline"])
-        if rc == 0 and out:
-            commits_since_base = out.splitlines()
-
+    commits_since_base = _commits_since_base(workdir, repo, manifest.get("base_commit") or "")
     synced = False
-    if (
-        args.sync_ledger
-        and not unverified_launch
-        and run_dir is not None
-        and normalized_state == "IDLE_COMPLETED"
-        and jsonl_info
-    ):
-        last_msg = jsonl_info.get("last_assistant_message")
-        msg_ts = last_msg.get("timestamp") if last_msg else None
-        msg_fresh_ok = (not job) or (eff_since_cc <= 0) or (parse_iso_epoch(msg_ts) >= eff_since_cc)
-        job_id = str(job.get("job_id") or "") if job else ""
-        with _manifest_lock(run_dir):
-            manifest = load_manifest(run_dir)
-            j_auth_cc = (
-                _find_job_in_manifest(manifest, job_id)
-                if job_id
-                else _find_matching_manifest_job(manifest, harness="claude", sid=sid, workdir=workdir, log_path=jsonl_path)
-            )
-            eff_cc_jid = str(j_auth_cc.get("job_id") or "") if j_auth_cc else job_id
-            allow_cc_sync = True
-            if job_id and j_auth_cc is None:
-                allow_cc_sync = False
-            elif j_auth_cc is None and _has_unbound_starting_job(manifest, harness="claude", workdir=workdir):
-                allow_cc_sync = False
-            elif j_auth_cc is not None:
-                if bool(j_auth_cc.get("delivery_synced")):
-                    allow_cc_sync = False
-                else:
-                    allow_cc_sync, _ = _job_allows_delivery_sync(j_auth_cc, require_completed=False)
-                if allow_cc_sync and msg_ts:
-                    _, u_incl_cc, u_excl_cc = _job_log_upper_bounds(manifest, j_auth_cc, jsonl_path)
-                    ep_cc = parse_iso_epoch(str(msg_ts))
-                    if ep_cc > 0.0 and ((u_excl_cc > 0.0 and ep_cc >= u_excl_cc) or (u_incl_cc > 0.0 and ep_cc > u_incl_cc)):
-                        allow_cc_sync = False
-            if allow_cc_sync and msg_fresh_ok and not _is_consult_job_or_session(run_dir, manifest, job=j_auth_cc or job, job_id=eff_cc_jid, sid=sid):
-                already = set(manifest.get("synced_cc_assistant_ts") or [])
-                dedup_key = _delivery_dedup_key(str(msg_ts or ""), job_id=eff_cc_jid, sid=sid) if msg_ts else ""
-                sid_key = f"{sid}:{msg_ts}" if (sid and msg_ts) else ""
-                is_synced = bool(msg_ts) and (
-                    dedup_key in already
-                    or (not eff_cc_jid and ((sid_key and sid_key in already) or (not sid and msg_ts in already)))
-                )
-                if last_msg and msg_ts and not is_synced:
-                    prev_ev_cc, prev_ev_cc_latest = _find_recorded_delivery_event(
-                        run_dir, job_id=eff_cc_jid, sid=sid, body=str(last_msg.get("text") or ""), msg_ts=str(msg_ts or ""), manifest=manifest
-                    )
-                    if prev_ev_cc is not None:
-                        _reconcile_manifest_from_recorded_delivery(
-                            manifest,
-                            prev_ev_cc,
-                            job_id=eff_cc_jid,
-                            ts_key="synced_cc_assistant_ts",
-                            dedup_key=dedup_key,
-                            sid_key=sid_key,
-                            is_latest_event=prev_ev_cc_latest,
-                        )
-                        save_manifest(run_dir, manifest)
-                    else:
-                        first_line = last_msg["text"].splitlines()[0][:100] if last_msg["text"] else "Claude Code 已交卷"
-                        cc_extra: dict[str, Any] = {"workdir": str(workdir), "reply_ts": str(msg_ts)}
-                        if eff_cc_jid:
-                            cc_extra["job_id"] = eff_cc_jid
-                        if sid:
-                            cc_extra["session_id"] = sid
-                        # Invariant (#9 / R33 #3): commit delivery event + dedup key + delivery_synced atomically in ONE manifest save!
-                        def _patch_cc_delivery(m_cc: dict[str, Any]) -> None:
-                            sync_manifest_session(
-                                m_cc,
-                                "claude",
-                                session_id=sid or None,
-                                path=str(jsonl_path) if jsonl_path else None,
-                            )
-                            recorded = m_cc.setdefault("synced_cc_assistant_ts", [])
-                            if dedup_key not in recorded:
-                                recorded.append(dedup_key)
-                            if sid_key and sid_key != dedup_key and sid_key not in recorded:
-                                recorded.append(sid_key)
-                            if eff_cc_jid:
-                                j_done_cc = _find_job_in_manifest(m_cc, eff_cc_jid)
-                                if j_done_cc is not None:
-                                    j_done_cc["delivery_synced"] = True
-                                    if msg_ts and not j_done_cc.get("completed_reply_ts"):
-                                        j_done_cc["completed_reply_ts"] = str(msg_ts)
-                        append_event(
-                            repo,
-                            run_dir,
-                            role="claude",
-                            event="cc_delivery",
-                            summary=first_line,
-                            body=last_msg["text"],
-                            phase="POST_VERIFIER",
-                            commits=",".join(c.split()[0] for c in commits_since_base) if commits_since_base else None,
-                            extra=cc_extra,
-                            post_event_manifest_fn=_patch_cc_delivery,
-                        )
-                        synced = True
+    if args.sync_ledger and not unverified_launch and run_dir is not None and normalized_state == "IDLE_COMPLETED" and jsonl_info:
+        synced = _sync_inspect_delivery(
+            repo, run_dir, harness="claude", job=job, sid=sid, workdir=workdir, log_path=jsonl_path,
+            last_msg=cc_last_msg, fresh_ok=(not job) or (eff_since_cc <= 0) or (cc_msg_ep >= eff_since_cc),
+            commits_since_base=commits_since_base,
+        )
 
-    result = {
-        "harness": "claude",
-        "repo": str(repo),
-        "workdir": str(workdir),
-        "job_id": job.get("job_id") if job else "",
-        "normalized_state": normalized_state,
-        "session_id": sid,
-        "agent_entry": agent_entry,
-        "all_repo_agents": agents,
-        "jsonl": jsonl_info,
-        "git_status_short": git_status_short(workdir) if workdir.exists() else [],
-        "commits_since_base": commits_since_base,
-        "synced_to_ledger": synced,
-    }
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    _emit_json({
+        "harness": "claude", "repo": str(repo), "workdir": str(workdir),
+        "job_id": job.get("job_id") if job else "", "normalized_state": normalized_state,
+        "session_id": sid, "agent_entry": agent_entry, "all_repo_agents": agents,
+        "jsonl": jsonl_info, "git_status_short": git_status_short(workdir) if workdir.exists() else [],
+        "commits_since_base": commits_since_base, "synced_to_ledger": synced,
+    })
     return 0
 
 
 def cmd_inspect_codex(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     run_dir, manifest = _try_load_run(repo, args.run_id)
-    ensure_manifest_v2(manifest) if manifest else None
+    if manifest:
+        ensure_manifest_v2(manifest)
 
     explicit_sid = (args.session_id or "").strip()
     explicit_wd = (getattr(args, "workdir", "") or "").strip()
-    req_jid = str(getattr(args, "job_id", "") or "").strip()
     job = _validate_inspect_job_selectors(
-        manifest,
-        job_id=req_jid,
-        expected_harness="codex",
-        explicit_sid=explicit_sid,
-        explicit_workdir=explicit_wd,
+        manifest, job_id=str(getattr(args, "job_id", "") or "").strip(), expected_harness="codex",
+        explicit_sid=explicit_sid, explicit_workdir=explicit_wd,
     )
     if job is not None:
         latest_job: dict[str, Any] | None = job
     elif explicit_sid:
-        # Strict explicit identity: match by manifest `session_id` OR unbound job's `stdout_jsonl`!
         latest_job = _find_matching_manifest_job(manifest, harness="codex", sid=explicit_sid)
     else:
-        codex_jobs = [
-            j for j in (manifest.get("jobs") or [])
-            if isinstance(j, dict) and j.get("harness") == "codex"
-        ]
+        codex_jobs = [j for j in (manifest.get("jobs") or []) if isinstance(j, dict) and j.get("harness") == "codex"]
         latest_job = codex_jobs[-1] if codex_jobs else None
 
     if latest_job is not None and str(latest_job.get("workdir") or "").strip():
         matched_cx_wd = Path(str(latest_job["workdir"])).resolve()
         if explicit_wd and not _same_physical_dir(Path(explicit_wd).resolve(), matched_cx_wd):
-            raise ValueError(
-                f"Conflicting matched job ({latest_job.get('job_id')}: workdir={matched_cx_wd}) and --workdir ({Path(explicit_wd).resolve()})"
-            )
+            raise ValueError(f"Conflicting matched job ({latest_job.get('job_id')}: workdir={matched_cx_wd}) and --workdir ({Path(explicit_wd).resolve()})")
         workdir = matched_cx_wd
     else:
         workdir = Path(explicit_wd).resolve() if explicit_wd else repo
-    # Invariant (#1): when bound to ANY job (`latest_job is not None`), NEVER fall back to
-    # `manifest["sessions"]["codex"]["session_id"]` — `sid` MUST come solely from explicit_sid,
-    # `latest_job["session_id"]`, or `latest_job["stdout_jsonl"]`!
-    if latest_job is not None:
-        sid = explicit_sid or str(latest_job.get("session_id") or "").strip()
-    else:
-        sid = (
-            explicit_sid
-            or (manifest.get("sessions", {}).get("codex", {}).get("session_id") if manifest else "")
-            or ""
-        )
+
+    sid = (
+        (explicit_sid or str(latest_job.get("session_id") or "").strip())
+        if latest_job is not None
+        else (explicit_sid or (manifest.get("sessions", {}).get("codex", {}).get("session_id") if manifest else "") or "")
+    )
     job_alive = is_pid_alive(latest_job.get("pid")) if latest_job else False
 
     if not sid and latest_job and latest_job.get("stdout_jsonl"):
         log_path = Path(latest_job["stdout_jsonl"])
-        ok_lp, _ = _validate_public_reply_path(log_path)
-        if ok_lp and log_path.exists():
+        if _validate_public_reply_path(log_path)[0] and log_path.exists():
             try:
                 _, extracted_sid = extract_reply_and_session("codex", _read_public_reply_text(log_path))
                 if extracted_sid:
@@ -15284,211 +12126,76 @@ def cmd_inspect_codex(args: argparse.Namespace) -> int:
             except (OSError, RuntimeError):
                 pass
 
-    # Invariant (#1): when inspecting a specific bound Codex job (`latest_job is not None`) whose `sid` has NOT
-    # been discovered from manifest or THIS job's own `stdout_jsonl`, NEVER fall back to scanning workdir rollouts!
     rollout_path = _safe_job_artifact_path(find_codex_rollout(workdir, sid or None)) if (sid or latest_job is None) else None
-    min_off_cx = _job_log_min_offset(latest_job, rollout_path)
-    max_off_cx, max_ts_incl_cx, max_ts_excl_cx = _job_log_upper_bounds(manifest, latest_job, rollout_path)
-    rollout_info = (
-        parse_codex_rollout_tail(
-            rollout_path,
-            args.tail_turns,
-            min_offset=min_off_cx,
-            max_offset=max_off_cx,
-            max_ts_incl=max_ts_incl_cx,
-            max_ts_excl=max_ts_excl_cx,
+
+    def _parse_cx_rollout(j_ref: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not rollout_path:
+            return None
+        u_off, u_incl, u_excl = _job_log_upper_bounds(manifest, j_ref, rollout_path)
+        return parse_codex_rollout_tail(
+            rollout_path, args.tail_turns, min_offset=_job_log_min_offset(j_ref, rollout_path),
+            max_offset=u_off, max_ts_incl=u_incl, max_ts_excl=u_excl,
         )
-        if rollout_path
-        else None
-    )
+
+    rollout_info = _parse_cx_rollout(latest_job)
     if not sid and rollout_info and latest_job is None:
         sid = rollout_info.get("session_id") or ""
-    # Re-bind to manifest job if resolved full rollout session_id / rollout_path belongs to a manifest job
-    # (catches abbreviated `--session-id` prefixes that expanded via `find_codex_rollout`!)
     if latest_job is None and manifest and (sid or rollout_path):
         full_sid_cx = str((rollout_info or {}).get("session_id") or sid or "").strip()
-        rebound_cx = _find_matching_manifest_job(
-            manifest, harness="codex", sid=full_sid_cx, workdir=workdir, log_path=rollout_path
-        )
+        rebound_cx = _find_matching_manifest_job(manifest, harness="codex", sid=full_sid_cx, workdir=workdir, log_path=rollout_path)
         if rebound_cx is not None:
             latest_job = rebound_cx
             if full_sid_cx:
                 sid = full_sid_cx
             job_alive = is_pid_alive(latest_job.get("pid"))
-            min_off_cx = _job_log_min_offset(latest_job, rollout_path)
-            max_off_cx, max_ts_incl_cx, max_ts_excl_cx = _job_log_upper_bounds(manifest, latest_job, rollout_path)
-            if rollout_path:
-                rollout_info = parse_codex_rollout_tail(
-                    rollout_path,
-                    args.tail_turns,
-                    min_offset=min_off_cx,
-                    max_offset=max_off_cx,
-                    max_ts_incl=max_ts_incl_cx,
-                    max_ts_excl=max_ts_excl_cx,
-                )
+            rollout_info = _parse_cx_rollout(latest_job)
 
     used_last_msg_fallback = False
     if latest_job and not rollout_info and latest_job.get("last_msg_file") and (not explicit_sid or str(latest_job.get("session_id") or "") == explicit_sid):
         lmf = Path(latest_job["last_msg_file"])
-        ok_lmf, _ = _validate_public_reply_path(lmf)
-        if ok_lmf and lmf.exists() and not job_alive:
+        if _validate_public_reply_path(lmf)[0] and lmf.exists() and not job_alive:
             try:
                 txt = pf.redact_secret_like_strings(_read_public_reply_text(lmf).strip())
             except (OSError, RuntimeError):
                 txt = ""
             if txt:
                 used_last_msg_fallback = True
-                stable_lm_ts = _stable_artifact_reply_ts(latest_job, lmf)
                 rollout_info = {
-                    "rollout_path": str(lmf),
-                    "session_id": sid,
-                    "has_task_complete": True,
-                    "has_aborted": False,
-                    "last_assistant_message": {"role": "codex", "timestamp": stable_lm_ts, "text": txt},
+                    "rollout_path": str(lmf), "session_id": sid, "has_task_complete": True, "has_aborted": False,
+                    "last_assistant_message": {"role": "codex", "timestamp": _stable_artifact_reply_ts(latest_job, lmf), "text": txt},
                     "recent_turns": [],
                 }
 
-    cx_job_status = str((latest_job or {}).get("status") or "").upper()
-    cx_terminal_failed = cx_job_status in _DELIVERY_SYNC_BLOCKED_STATUSES
-    cx_has_exit_file = bool(latest_job and str(latest_job.get("exit_file") or "").strip())
-    cx_exit_rec = _is_job_exit_recorded(latest_job) if cx_has_exit_file else None
-    if cx_terminal_failed:
-        normalized_state = cx_job_status
-    elif cx_has_exit_file:
-        # Invariant (#2): supervised jobs ALWAYS require a present, clean-completed `exit_file` regardless of manifest status!
-        if cx_exit_rec is None:
-            normalized_state = "RUNNING" if job_alive else "BLOCKED_OR_FAILED"
-        elif not _exit_data_is_clean_completed(cx_exit_rec):
-            normalized_state = "BLOCKED_OR_FAILED"
-        else:
-            normalized_state = classify_codex_state(job_alive, rollout_info)
-    else:
-        normalized_state = classify_codex_state(job_alive, rollout_info)
+    normalized_state = _classify_supervised_inspect_state(
+        latest_job, is_alive=job_alive, fallback_state=classify_codex_state(job_alive, rollout_info),
+    )
     eff_since_cx = _job_effective_since(latest_job) if (latest_job and not used_last_msg_fallback) else 0.0
-    if latest_job and eff_since_cx > 0 and normalized_state == "IDLE_COMPLETED" and rollout_info:
-        cx_tc_ep = parse_iso_epoch(rollout_info.get("task_complete_ts"))
-        cx_msg = rollout_info.get("last_assistant_message")
-        cx_msg_ep = parse_iso_epoch(cx_msg.get("timestamp")) if cx_msg else 0.0
-        if max(cx_tc_ep, cx_msg_ep) < eff_since_cx:
-            normalized_state = "RUNNING" if job_alive else "PENDING_REPLY"
+    cx_msg = rollout_info.get("last_assistant_message") if rollout_info else None
+    cx_fresh_ep = max(
+        parse_iso_epoch(rollout_info.get("task_complete_ts")) if rollout_info else 0.0,
+        parse_iso_epoch(cx_msg.get("timestamp")) if cx_msg else 0.0,
+    )
+    if latest_job and eff_since_cx > 0 and normalized_state == "IDLE_COMPLETED" and rollout_info and cx_fresh_ep < eff_since_cx:
+        normalized_state = "RUNNING" if job_alive else "PENDING_REPLY"
     thread_name = lookup_codex_thread_names().get(sid, "") if sid else ""
 
-    base = manifest.get("base_commit") or ""
-    commits_since_base: list[str] = []
-    if base and base != "NO_GIT":
-        rc, out, _ = run_git(workdir if workdir.exists() else repo, ["log", f"{base}..HEAD", "--oneline"])
-        if rc == 0 and out:
-            commits_since_base = out.splitlines()
-
+    commits_since_base = _commits_since_base(workdir, repo, manifest.get("base_commit") or "")
     synced = False
     if args.sync_ledger and run_dir is not None and normalized_state == "IDLE_COMPLETED" and rollout_info:
-        last_msg = rollout_info.get("last_assistant_message")
-        msg_ts = last_msg.get("timestamp") if last_msg else None
-        cx_fresh_ok = (eff_since_cx <= 0) or (max(parse_iso_epoch(rollout_info.get("task_complete_ts")), parse_iso_epoch(msg_ts)) >= eff_since_cx)
-        job_id = str(latest_job.get("job_id") or "") if latest_job else ""
-        with _manifest_lock(run_dir):
-            manifest = load_manifest(run_dir)
-            j_auth_cx = (
-                _find_job_in_manifest(manifest, job_id)
-                if job_id
-                else _find_matching_manifest_job(manifest, harness="codex", sid=sid, workdir=workdir, log_path=rollout_path)
-            )
-            eff_cx_jid = str(j_auth_cx.get("job_id") or "") if j_auth_cx else job_id
-            allow_cx_sync = True
-            if job_id and j_auth_cx is None:
-                allow_cx_sync = False
-            elif j_auth_cx is None and _has_unbound_starting_job(manifest, harness="codex", workdir=workdir):
-                allow_cx_sync = False
-            elif j_auth_cx is not None:
-                if bool(j_auth_cx.get("delivery_synced")):
-                    allow_cx_sync = False
-                else:
-                    allow_cx_sync, _ = _job_allows_delivery_sync(j_auth_cx, require_completed=False)
-                if allow_cx_sync and msg_ts and not used_last_msg_fallback:
-                    _, u_incl_cx, u_excl_cx = _job_log_upper_bounds(manifest, j_auth_cx, rollout_path)
-                    ep_cx = parse_iso_epoch(str(msg_ts))
-                    if ep_cx > 0.0 and ((u_excl_cx > 0.0 and ep_cx >= u_excl_cx) or (u_incl_cx > 0.0 and ep_cx > u_incl_cx)):
-                        allow_cx_sync = False
-            if allow_cx_sync and cx_fresh_ok and not _is_consult_job_or_session(run_dir, manifest, job=j_auth_cx or latest_job, job_id=eff_cx_jid, sid=sid):
-                already = set(manifest.get("synced_codex_ts") or [])
-                dedup_key = _delivery_dedup_key(str(msg_ts or ""), job_id=eff_cx_jid, sid=sid) if msg_ts else ""
-                sid_key = f"{sid}:{msg_ts}" if (sid and msg_ts) else ""
-                is_synced = bool(msg_ts) and (
-                    dedup_key in already
-                    or (not eff_cx_jid and ((sid_key and sid_key in already) or (not sid and msg_ts in already)))
-                )
-                if last_msg and msg_ts and not is_synced:
-                    prev_ev_cx, prev_ev_cx_latest = _find_recorded_delivery_event(
-                        run_dir, job_id=eff_cx_jid, sid=sid, body=str(last_msg.get("text") or ""), msg_ts=str(msg_ts or ""), manifest=manifest
-                    )
-                    if prev_ev_cx is not None:
-                        _reconcile_manifest_from_recorded_delivery(
-                            manifest,
-                            prev_ev_cx,
-                            job_id=eff_cx_jid,
-                            ts_key="synced_codex_ts",
-                            dedup_key=dedup_key,
-                            sid_key=sid_key,
-                            is_latest_event=prev_ev_cx_latest,
-                        )
-                        save_manifest(run_dir, manifest)
-                    else:
-                        first_line = last_msg["text"].splitlines()[0][:100] if last_msg["text"] else "Codex 已交卷"
-                        cx_extra: dict[str, Any] = {"workdir": str(workdir), "reply_ts": str(msg_ts)}
-                        if eff_cx_jid:
-                            cx_extra["job_id"] = eff_cx_jid
-                        if sid:
-                            cx_extra["session_id"] = sid
-                        # Invariant (#9 / R33 #3): commit delivery event + dedup key + delivery_synced atomically in ONE manifest save!
-                        def _patch_cx_delivery(m_cx: dict[str, Any]) -> None:
-                            sync_manifest_session(
-                                m_cx,
-                                "codex",
-                                session_id=sid or None,
-                                name=thread_name or None,
-                                path=str(rollout_path) if rollout_path else None,
-                            )
-                            recorded = m_cx.setdefault("synced_codex_ts", [])
-                            if dedup_key not in recorded:
-                                recorded.append(dedup_key)
-                            if sid_key and sid_key != dedup_key and sid_key not in recorded:
-                                recorded.append(sid_key)
-                            if eff_cx_jid:
-                                j_done_cx = _find_job_in_manifest(m_cx, eff_cx_jid)
-                                if j_done_cx is not None:
-                                    j_done_cx["delivery_synced"] = True
-                                    if msg_ts and not j_done_cx.get("completed_reply_ts"):
-                                        j_done_cx["completed_reply_ts"] = str(msg_ts)
-                        append_event(
-                            repo,
-                            run_dir,
-                            role="codex",
-                            event="delivery",
-                            summary=first_line,
-                            body=last_msg["text"],
-                            phase="POST_VERIFIER",
-                            commits=",".join(c.split()[0] for c in commits_since_base) if commits_since_base else None,
-                            extra=cx_extra,
-                            post_event_manifest_fn=_patch_cx_delivery,
-                        )
-                        synced = True
+        synced = _sync_inspect_delivery(
+            repo, run_dir, harness="codex", job=latest_job, sid=sid, workdir=workdir, log_path=rollout_path,
+            last_msg=cx_msg, fresh_ok=(eff_since_cx <= 0) or (cx_fresh_ep >= eff_since_cx),
+            commits_since_base=commits_since_base, check_upper_bounds=not used_last_msg_fallback, thread_name=thread_name,
+        )
 
-    result = {
-        "harness": "codex",
-        "repo": str(repo),
-        "workdir": str(workdir),
-        "job_id": latest_job.get("job_id") if latest_job else "",
-        "normalized_state": normalized_state,
-        "session_id": sid,
-        "thread_name": thread_name,
-        "job_alive": job_alive,
-        "latest_job": latest_job,
-        "rollout": rollout_info,
+    _emit_json({
+        "harness": "codex", "repo": str(repo), "workdir": str(workdir),
+        "job_id": latest_job.get("job_id") if latest_job else "", "normalized_state": normalized_state,
+        "session_id": sid, "thread_name": thread_name, "job_alive": job_alive,
+        "latest_job": latest_job, "rollout": rollout_info,
         "git_status_short": git_status_short(workdir) if workdir.exists() else [],
-        "commits_since_base": commits_since_base,
-        "synced_to_ledger": synced,
-    }
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+        "commits_since_base": commits_since_base, "synced_to_ledger": synced,
+    })
     return 0
 
 
@@ -15569,6 +12276,21 @@ def _print_agy_view(agy_id: str, last_n: int) -> int:
     return 0
 
 
+def _print_view_turns(
+    turns: list[dict[str, Any]], *, assistant_label: str, full_text: bool, show_tools: bool = False
+) -> None:
+    for idx, t in enumerate(turns, 1):
+        role_label = "USER" if t.get("role") == "user" else assistant_label
+        tools = (t.get("tools") or []) if show_tools else []
+        tools_tag = f" [tools: {', '.join(tools[:8])}{'...' if len(tools) > 8 else ''}]" if tools else ""
+        print(f"\n--- [{idx}] [{role_label}] ({t.get('timestamp') or ''}){tools_tag} ---")
+        body = (t.get("text") if full_text else (t.get("text_preview") or t.get("text"))) or ""
+        if body or not show_tools:
+            print(body)
+        elif tools:
+            print(f"(tool calls only: {', '.join(tools)})")
+
+
 def _print_claude_view(
     repo: Path | None,
     manifest: dict[str, Any] | None,
@@ -15581,18 +12303,12 @@ def _print_claude_view(
     """Print readable Claude Code JSONL turns and native attach/resume commands."""
     cc_slot = (manifest or {}).get("sessions", {}).get("claude", {}) if manifest else {}
     cid = (
-        claude_id
-        or (job.get("session_id") if job else "")
-        or (job.get("bg_id") if job else "")
-        or cc_slot.get("session_id")
-        or cc_slot.get("bg_id")
-        or ""
+        claude_id or (job.get("session_id") if job else "") or (job.get("bg_id") if job else "")
+        or cc_slot.get("session_id") or cc_slot.get("bg_id") or ""
     )
     workdir = Path(job["workdir"]).resolve() if (job and job.get("workdir")) else repo
 
-    jsonl_path: Path | None = None
-    if job and job.get("stdout_jsonl"):
-        jsonl_path = _safe_job_artifact_path(job["stdout_jsonl"])
+    jsonl_path = _safe_job_artifact_path(job["stdout_jsonl"]) if (job and job.get("stdout_jsonl")) else None
     if not jsonl_path and workdir:
         jsonl_path = _safe_job_artifact_path(find_cc_jsonl(workdir, cid or None))
     if not jsonl_path and cid:
@@ -15606,50 +12322,29 @@ def _print_claude_view(
     branch = meta.get("git_branch") or (job.get("branch") if job else "") or ""
 
     all_agents = query_claude_agents(None) if cid else []
-    agent = next(
-        (a for a in all_agents if (sid and a.get("sessionId") == sid) or (cid and a.get("id") == cid)),
-        None,
-    )
+    agent = next((a for a in all_agents if (sid and a.get("sessionId") == sid) or (cid and a.get("id") == cid)), None)
     bg_id = (agent.get("id") if agent else "") or (job.get("bg_id") if job else "") or cc_slot.get("bg_id") or (cid if len(cid) == 8 else "")
     state = (agent.get("state") if agent else "") or (job.get("status") if job else "") or ""
 
     print("=== Claude Code 对话记录 ===")
     print(f"Session ID: {sid or '未绑定'}" + (f" (bg: {bg_id})" if bg_id else "") + (f" [state={state}]" if state else ""))
     if cwd:
-        cwd_note = "" if Path(cwd).exists() else " [目录已清理]"
-        br_note = f" | Branch: {branch}" if branch else ""
-        print(f"Workdir: {cwd}{cwd_note}{br_note}")
+        print(f"Workdir: {cwd}{'' if Path(cwd).exists() else ' [目录已清理]'}{f' | Branch: {branch}' if branch else ''}")
     print(f"Log: {jsonl_path or '未找到'}")
     if bg_id:
         print(f"Terminal Quick View: claude logs {bg_id}  |  claude attach {bg_id}")
     if sid:
-        if cwd and Path(cwd).exists():
-            print(f'Interactive Resume: cd "{cwd}" && claude --resume {sid}')
-        elif repo:
-            print(f'Interactive Resume: cd "{repo}" && claude --resume {sid}')
-        else:
-            print(f"Interactive Resume: claude --resume {sid}")
+        r_dir = cwd if (cwd and Path(cwd).exists()) else (str(repo) if repo else "")
+        print(f'Interactive Resume: cd "{r_dir}" && claude --resume {sid}' if r_dir else f"Interactive Resume: claude --resume {sid}")
 
     if not jsonl_path or not jsonl_path.exists():
         print("\n(未找到 Claude Code JSONL 日志)")
         return 0 if (sid or bg_id) else 1
-
-    info = parse_cc_jsonl_tail(jsonl_path, last_n, include_full_text=True)
-    turns = info.get("recent_turns") or []
+    turns = parse_cc_jsonl_tail(jsonl_path, last_n, include_full_text=True).get("recent_turns") or []
     if not turns:
         print("\n(暂无可读文本轮次)")
         return 0
-
-    for idx, t in enumerate(turns, 1):
-        role_label = "USER" if t.get("role") == "user" else "CLAUDE"
-        tools = t.get("tools") or []
-        tools_tag = f" [tools: {', '.join(tools[:8])}{'...' if len(tools) > 8 else ''}]" if tools else ""
-        print(f"\n--- [{idx}] [{role_label}] ({t.get('timestamp') or ''}){tools_tag} ---")
-        body = (t.get("text") if full_text else (t.get("text_preview") or t.get("text"))) or ""
-        if body:
-            print(body)
-        elif tools:
-            print(f"(tool calls only: {', '.join(tools)})")
+    _print_view_turns(turns, assistant_label="CLAUDE", full_text=full_text, show_tools=True)
     return 0
 
 
@@ -15666,49 +12361,37 @@ def _print_codex_view(
     if manifest:
         ensure_manifest_v2(manifest)
     codex_slot = (manifest or {}).get("sessions", {}).get("codex", {})
-    sid = (
-        codex_id
-        or (job.get("session_id") if job else "")
-        or codex_slot.get("session_id")
-        or ""
-    )
+    sid = codex_id or (job.get("session_id") if job else "") or codex_slot.get("session_id") or ""
     model = (job.get("model") if job else "") or codex_slot.get("model") or ""
     workdir = Path(job["workdir"]).resolve() if (job and job.get("workdir")) else repo
 
     rollout_str = codex_slot.get("rollout_path") or ""
-    rollout_path: Path | None = None
-    explicit_codex_id = bool(codex_id or (job and job.get("session_id")))
-    if sid:
-        rollout_path = find_codex_rollout(workdir or repo or Path.cwd(), sid)
-    if not explicit_codex_id:
+    rollout_path = find_codex_rollout(workdir or repo or Path.cwd(), sid) if sid else None
+    if not (codex_id or (job and job.get("session_id"))):
         if not rollout_path and rollout_str and Path(rollout_str).exists() and not job:
             rollout_path = Path(rollout_str)
         if not rollout_path and (workdir or repo):
             rollout_path = find_codex_rollout(workdir or repo or Path.cwd(), None)
 
     meta = read_codex_session_meta(rollout_path) if rollout_path else {}
-    if not sid and meta.get("id"):
-        sid = str(meta["id"])
+    sid = sid or str(meta.get("id") or "")
     cwd = str(meta.get("cwd") or (workdir if workdir else repo or ""))
 
     print("=== Codex 对话记录 ===")
     print(f"Session ID: {sid or '未绑定'}")
     print(f"Model: {model or '继承全局默认'}")
     if cwd:
-        cwd_note = "" if Path(cwd).exists() else " [原 worktree 已清理]"
-        print(f"Workdir: {cwd}{cwd_note}")
+        print(f"Workdir: {cwd}{'' if Path(cwd).exists() else ' [原 worktree 已清理]'}")
     print(f"Rollout: {rollout_path or '未找到'}")
     if sid:
         if cwd and Path(cwd).exists():
             print(f'Interactive Resume: cd "{cwd}" && codex resume {sid}')
         else:
-            fallback_dir = str(repo) if repo else str(Path.cwd())
-            print(f'Interactive Resume: codex resume --all -C "{fallback_dir}" {sid}')
+            print(f'Interactive Resume: codex resume --all -C "{repo or Path.cwd()}" {sid}')
     if not rollout_path or not rollout_path.exists():
         if job and job.get("last_msg_file"):
             lmf_v = Path(str(job["last_msg_file"]))
-            ok_v, _ = _validate_public_reply_path(lmf_v)
-            if ok_v and lmf_v.exists():
+            if _validate_public_reply_path(lmf_v)[0] and lmf_v.exists():
                 try:
                     safe_lm = pf.redact_secret_like_strings(_read_public_reply_text(lmf_v).strip())
                     if safe_lm:
@@ -15724,16 +12407,11 @@ def _print_codex_view(
     if not turns:
         last_msg = info.get("last_assistant_message")
         if last_msg and last_msg.get("text"):
-            print(f"\n--- [1] [CODEX] ({last_msg.get('timestamp') or ''}) ---")
-            print(last_msg["text"])
+            print(f"\n--- [1] [CODEX] ({last_msg.get('timestamp') or ''}) ---\n{last_msg['text']}")
         else:
             print("\n(暂无可读文本轮次)")
         return 0
-
-    for idx, t in enumerate(turns, 1):
-        role_label = "USER" if t.get("role") == "user" else "CODEX"
-        print(f"\n--- [{idx}] [{role_label}] ({t.get('timestamp') or ''}) ---")
-        print((t.get("text") if full_text else (t.get("text_preview") or t.get("text"))) or "")
+    _print_view_turns(turns, assistant_label="CODEX", full_text=full_text)
     return 0
 
 
@@ -16141,125 +12819,11 @@ def _sync_watch_delivery(
     job_id: str = "",
 ) -> bool:
     """Sync completed delivery message from watch into manifest + DIALOGUE.md once."""
-    if run_dir is None or not last_msg or not str(last_msg.get("text") or "").strip():
-        return False
-
-    with _manifest_lock(run_dir):
-        manifest = load_manifest(run_dir)
-        # Invariant (#8): read-only `consult` jobs and sessions MUST NEVER emit write delivery events,
-        # invalidate PASS/UX evidence, or overwrite global write-session bindings (`manifest["sessions"]`)!
-        if _is_consult_job_or_session(run_dir, manifest, job_id=job_id, sid=sid):
-            return False
-        # Invariant (#1/#2/#3): resolve authoritative job record (by `job_id` OR matching manifest job for
-        # `sid`/`log_path`) under `_manifest_lock` and verify status, clean supervised `exit_file`, dedup, & upper bounds!
-        j_auth: dict[str, Any] | None = (
-            _find_job_in_manifest(manifest, job_id)
-            if job_id
-            else _find_matching_manifest_job(manifest, harness=harness, sid=sid, workdir=workdir, log_path=log_path)
-        )
-        eff_jid = str(j_auth.get("job_id") or "") if j_auth else job_id
-        if job_id and j_auth is None:
-            return False
-        if j_auth is None and _has_unbound_starting_job(manifest, harness=harness, workdir=workdir):
-            return False
-        if j_auth is not None:
-            if bool(j_auth.get("delivery_synced")):
-                return False
-            allow_sync, _ = _job_allows_delivery_sync(j_auth, require_completed=bool(job_id))
-            if not allow_sync:
-                return False
-            msg_ts_chk = str(last_msg.get("timestamp") or "")
-            if msg_ts_chk:
-                _, u_incl_w, u_excl_w = _job_log_upper_bounds(manifest, j_auth, log_path)
-                ep_w = parse_iso_epoch(msg_ts_chk)
-                if ep_w > 0.0 and ((u_excl_w > 0.0 and ep_w >= u_excl_w) or (u_incl_w > 0.0 and ep_w > u_incl_w)):
-                    return False
-        ts_key = (
-            "synced_codex_ts"
-            if harness == "codex"
-            else ("synced_cc_assistant_ts" if harness == "claude" else "synced_delivery_ts")
-        )
-        msg_ts = str(last_msg.get("timestamp") or "") or sha256_prefix(str(last_msg["text"]))
-        already = set(manifest.get(ts_key) or [])
-        dedup_key = _delivery_dedup_key(msg_ts, job_id=eff_jid, sid=sid)
-        sid_key = f"{sid}:{msg_ts}" if sid else ""
-        is_synced = dedup_key in already
-        if not eff_jid:
-            is_synced = is_synced or bool(sid_key and sid_key in already) or (not sid and msg_ts in already)
-        prev_ev_w, prev_ev_w_latest = _find_recorded_delivery_event(
-            run_dir, job_id=eff_jid, sid=sid, body=str(last_msg["text"]), msg_ts=msg_ts, manifest=manifest
-        )
-        if is_synced or prev_ev_w is not None:
-            _sync_discovered_session(repo, manifest, harness, session_id=sid, model=model, run_dir=run_dir)
-            if prev_ev_w is not None:
-                _reconcile_manifest_from_recorded_delivery(
-                    manifest,
-                    prev_ev_w,
-                    job_id=eff_jid,
-                    ts_key=ts_key,
-                    dedup_key=dedup_key,
-                    sid_key=sid_key,
-                    is_latest_event=prev_ev_w_latest,
-                )
-            else:
-                recorded = manifest.setdefault(ts_key, [])
-                if dedup_key and dedup_key not in recorded:
-                    recorded.append(dedup_key)
-                if eff_jid:
-                    j_heal_w = _find_job_in_manifest(manifest, eff_jid)
-                    if j_heal_w is not None:
-                        j_heal_w["delivery_synced"] = True
-            save_manifest(run_dir, manifest)
-            return False
-
-        ev_name = "cc_delivery" if harness == "claude" else "delivery"
-        fallback_summary = f"{harness} 已交卷"
-        first_line = str(last_msg["text"]).splitlines()[0][:100] if str(last_msg["text"]).strip() else fallback_summary
-        extra: dict[str, Any] = {"source": "watch", "reply_ts": msg_ts}
-        if model:
-            extra["model"] = model
-        if sid:
-            extra["session_id"] = sid
-        if workdir:
-            extra["workdir"] = str(workdir)
-        if eff_jid:
-            extra["job_id"] = eff_jid
-        # Invariant (#9 / R33 #3): commit delivery event + dedup key + delivery_synced atomically in ONE manifest save!
-        extra_path = str(log_path) if log_path else None
-        thread_name = lookup_codex_thread_names().get(sid, "") if (harness == "codex" and sid) else ""
-        def _patch_watch_delivery(m_w: dict[str, Any]) -> None:
-            sync_manifest_session(
-                m_w,
-                harness,
-                session_id=sid or None,
-                model=model or None,
-                name=thread_name or None,
-                path=extra_path,
-            )
-            recorded = m_w.setdefault(ts_key, [])
-            if dedup_key not in recorded:
-                recorded.append(dedup_key)
-            if sid_key and sid_key != dedup_key and sid_key not in recorded:
-                recorded.append(sid_key)
-            if eff_jid:
-                j_synced = _find_job_in_manifest(m_w, eff_jid)
-                if j_synced is not None:
-                    j_synced["delivery_synced"] = True
-                    if last_msg.get("timestamp") and not j_synced.get("completed_reply_ts"):
-                        j_synced["completed_reply_ts"] = str(last_msg["timestamp"])
-        append_event(
-            repo,
-            run_dir,
-            role=harness,
-            event=ev_name,
-            summary=first_line,
-            body=str(last_msg["text"]),
-            phase="POST_VERIFIER",
-            commits=",".join(c.split()[0] for c in commits_since_base) if commits_since_base else None,
-            extra=extra,
-            post_event_manifest_fn=_patch_watch_delivery,
-        )
-        return True
+    return _commit_delivery_sync(
+        repo, run_dir, harness=harness, job=None, job_id=job_id, sid=sid, workdir=workdir,
+        log_path=log_path, last_msg=last_msg, commits_since_base=commits_since_base,
+        is_watch=True, model=model,
+    )
 
 
 def _update_job_terminal_state(
@@ -16274,45 +12838,28 @@ def _update_job_terminal_state(
     keep_runtime: bool = False,
     last_msg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Monotonically update a job entry in manifest.json when it reaches terminal state.
-
-    Returns `{"finalized": bool, "claim_released": bool, "worker_liveness": str}`.
-    Invariant (#3): for `cmux` write jobs reaching `COMPLETED`, NEVER mark `COMPLETED` while `worker_liveness`
-    is not positively confirmed `STOPPED` (so job status and writer lock stay consistent and `watch --all-active`
-    can automatically retry finalization).
-    """
+    """Monotonically update a job entry in manifest.json when it reaches terminal state."""
     if not run_dir or not job_id:
         return {"finalized": True, "claim_released": False, "worker_liveness": "STOPPED"}
     rt_to_clean = ""
     release_wd: Path | None = None
-    job_snap: dict[str, Any] | None = None
     with _manifest_lock(run_dir):
-        manifest = load_manifest(run_dir)
-        for j in manifest.get("jobs") or []:
-            if isinstance(j, dict) and j.get("job_id") == job_id:
-                job_snap = dict(j)
-                break
-    # Conservative 3-state liveness probe & atomic claim-locked HEAD capture OUTSIDE manifest lock
-    # (preserves global lock hierarchy: `_writers_lock` NEVER acquired inside `_manifest_lock`!)
-    worker_liveness = "STOPPED"
-    fallback_locked_head = ""
+        j_found = _find_job_in_manifest(load_manifest(run_dir), job_id)
+        job_snap = dict(j_found) if j_found is not None else None
+
+    worker_liveness, fallback_locked_head = "STOPPED", ""
     is_cmux_write_completion = bool(
-        job_snap is not None
-        and str(job_snap.get("backend") or "").strip().lower() == "cmux"
-        and job_snap.get("mode", "write") == "write"
-        and reason == "COMPLETED"
+        job_snap is not None and str(job_snap.get("backend") or "").strip().lower() == "cmux"
+        and job_snap.get("mode", "write") == "write" and reason == "COMPLETED"
     )
     if job_snap is not None:
         if is_cmux_write_completion:
-            # Invariant (#2/#3): when `watch` positively confirmed a fresh `end_turn` reply for a `cmux` delivery
-            # AND the interactive session is not busy/running/blocked, finalize job AND release writer claim together!
-            cm_wd = Path(str(job_snap.get("workdir") or repo or ".")).resolve()
-            cm_sid = str(job_snap.get("session_id") or sid or "").strip()
-            worker_liveness, _, _ = _probe_claude_bg_state(cm_wd, session_id=cm_sid)
+            worker_liveness, _, _ = _probe_claude_bg_state(
+                Path(str(job_snap.get("workdir") or repo or ".")).resolve(),
+                session_id=str(job_snap.get("session_id") or sid or "").strip(),
+            )
         else:
             worker_liveness, _ = _probe_job_liveness(job_snap, repo=repo)
-        # If `_run-job` just wrote exit_file with group_stopped=True and is in its final teardown ms,
-        # wait briefly for wrapper exit so we still strictly verify STOPPED before releasing claim/runtime.
         if worker_liveness == "ALIVE":
             ex_snap = _is_job_exit_recorded(job_snap)
             if isinstance(ex_snap, dict) and ex_snap.get("group_stopped") is True:
@@ -16323,10 +12870,8 @@ def _update_job_terminal_state(
                     if worker_liveness == "STOPPED":
                         break
         if (
-            reason == "COMPLETED"
-            and (not is_cmux_write_completion or worker_liveness == "STOPPED")
-            and job_snap.get("mode", "write") == "write"
-            and not job_snap.get("delivery_commit_full")
+            reason == "COMPLETED" and (not is_cmux_write_completion or worker_liveness == "STOPPED")
+            and job_snap.get("mode", "write") == "write" and not job_snap.get("delivery_commit_full")
             and str(job_snap.get("workdir") or "").strip()
         ):
             wd_snap = Path(str(job_snap["workdir"]))
@@ -16334,82 +12879,58 @@ def _update_job_terminal_state(
             if isinstance(ex_rec_snap, dict) and str(ex_rec_snap.get("head_commit_full") or "").strip():
                 fallback_locked_head = str(ex_rec_snap["head_commit_full"]).strip()
             elif wd_snap.exists():
-                fallback_locked_head = _read_head_if_claim_owned(
-                    repo,
-                    wd_snap,
-                    job_id=job_id,
-                    spawn_token=str(job_snap.get("spawn_token") or ""),
-                )
+                fallback_locked_head = _read_head_if_claim_owned(repo, wd_snap, job_id=job_id, spawn_token=str(job_snap.get("spawn_token") or ""))
 
     raw_reply_to_clean: tuple[Path, Path | None] | None = None
-    finalized = True
-    effective_reason = reason
+    finalized, effective_reason = True, reason
     with _manifest_lock(run_dir):
         manifest = load_manifest(run_dir)
         m_base_term = str(manifest.get("base_commit_full") or manifest.get("base_commit") or "").strip()
         is_git_term_run = bool(m_base_term and m_base_term != "NO_GIT")
-        for j in manifest.get("jobs") or []:
-            if isinstance(j, dict) and j.get("job_id") == job_id:
-                cur_status = str(j.get("status") or "")
-                if cur_status in MONOTONIC_FINAL_JOB_STATUSES:
-                    eff_mono = cur_status
-                    if cur_status == "COMPLETED" and not _job_allows_delivery_sync(j, require_completed=True)[0]:
-                        eff_mono = "BLOCKED_OR_FAILED"
-                    return {
-                        "finalized": True,
-                        "claim_released": False,
-                        "worker_liveness": worker_liveness,
-                        "effective_reason": eff_mono,
-                        "already_terminal_job": dict(j),
-                    }
-                if is_cmux_write_completion and worker_liveness != "STOPPED":
-                    # Invariant (#3): do NOT commit `COMPLETED` while writer claim cannot be released!
-                    # Keep non-terminal `COMPLETING` so watch retries and `watch --all-active` always recovers it.
-                    j["status"] = "COMPLETING"
-                    j["claim_release_pending"] = True
-                    if sid:
-                        j["session_id"] = sid
-                    if log_path and not j.get("stdout_jsonl"):
-                        j["stdout_jsonl"] = str(log_path)
-                    finalized = False
-                    effective_reason = "COMPLETING"
-                    break
+        j = _find_job_in_manifest(manifest, job_id)
+        if j is not None:
+            cur_status = str(j.get("status") or "")
+            if cur_status in MONOTONIC_FINAL_JOB_STATUSES:
+                eff_mono = "BLOCKED_OR_FAILED" if (cur_status == "COMPLETED" and not _job_allows_delivery_sync(j, require_completed=True)[0]) else cur_status
+                return {
+                    "finalized": True, "claim_released": False, "worker_liveness": worker_liveness,
+                    "effective_reason": eff_mono, "already_terminal_job": dict(j),
+                }
+            if is_cmux_write_completion and worker_liveness != "STOPPED":
+                j["status"], j["claim_release_pending"] = "COMPLETING", True
+                if sid:
+                    j["session_id"] = sid
+                if log_path and not j.get("stdout_jsonl"):
+                    j["stdout_jsonl"] = str(log_path)
+                finalized, effective_reason = False, "COMPLETING"
+            else:
                 j.pop("claim_release_pending", None)
                 wd_str = str(j.get("workdir") or "")
                 locked_head = ""
                 if reason == "COMPLETED" and j.get("mode", "write") == "write" and wd_str:
-                    locked_head = str(j.get("delivery_commit_full") or "").strip()
-                    if not locked_head:
-                        ex_rec = _is_job_exit_recorded(j)
-                        if isinstance(ex_rec, dict) and str(ex_rec.get("head_commit_full") or "").strip():
-                            locked_head = str(ex_rec["head_commit_full"]).strip()
-                        elif fallback_locked_head:
-                            locked_head = fallback_locked_head
-                # Invariant (#4): in a Git-backed run, NEVER mark a write job `COMPLETED` without a verifiable
-                # `delivery_commit_full` (e.g., if another run took over the writer claim before HEAD capture)!
+                    ex_rec = _is_job_exit_recorded(j)
+                    locked_head = (
+                        str(j.get("delivery_commit_full") or "").strip()
+                        or (str(ex_rec.get("head_commit_full") or "").strip() if isinstance(ex_rec, dict) else "")
+                        or fallback_locked_head
+                    )
+                j["finished_at"] = j.get("finished_at") or now_iso()
+                if sid:
+                    j["session_id"] = sid
+                if log_path and not j.get("stdout_jsonl"):
+                    j["stdout_jsonl"] = str(log_path)
                 if reason == "COMPLETED" and j.get("mode", "write") == "write" and is_git_term_run and not locked_head:
                     effective_reason = "BLOCKED_OR_FAILED"
-                    j["status"] = "BLOCKED_OR_FAILED"
-                    j["delivery_commit_unverified"] = True
-                    j["failure_reason"] = "missing_verified_delivery_commit"
-                    j["finished_at"] = j.get("finished_at") or now_iso()
-                    if sid:
-                        j["session_id"] = sid
-                    if log_path and not j.get("stdout_jsonl"):
-                        j["stdout_jsonl"] = str(log_path)
-                    j["exit_code"] = exit_code if (exit_code is not None and exit_code != 0) else 1
+                    j.update({
+                        "status": "BLOCKED_OR_FAILED", "delivery_commit_unverified": True,
+                        "failure_reason": "missing_verified_delivery_commit",
+                        "exit_code": exit_code if (exit_code is not None and exit_code != 0) else 1,
+                    })
                 else:
                     j["status"] = reason
-                    j["finished_at"] = j.get("finished_at") or now_iso()
-                    if sid:
-                        j["session_id"] = sid
-                    if log_path and not j.get("stdout_jsonl"):
-                        j["stdout_jsonl"] = str(log_path)
                     if exit_code is not None:
                         j["exit_code"] = exit_code
                     if reason == "COMPLETED":
-                        # Invariant (#3): pin completion log offset & reply timestamp so re-watching or late inspect
-                        # on a shared session log can NEVER absorb a subsequent job's turns!
                         if log_path is not None and not j.get("completed_log_offset"):
                             safe_lp = _safe_job_artifact_path(log_path)
                             if safe_lp is not None:
@@ -16419,90 +12940,58 @@ def _update_job_terminal_state(
                                     if later_off is not None and later_off > 0:
                                         lp_size = min(lp_size, later_off)
                                     if lp_size > 0:
-                                        j["completed_log_path"] = str(safe_lp.resolve())
-                                        j["completed_log_offset"] = lp_size
+                                        j["completed_log_path"], j["completed_log_offset"] = str(safe_lp.resolve()), lp_size
                                 except OSError:
                                     pass
                         if isinstance(last_msg, dict) and last_msg.get("timestamp") and not j.get("completed_reply_ts"):
                             j["completed_reply_ts"] = str(last_msg["timestamp"])
                     if reason == "COMPLETED" and j.get("mode", "write") == "write":
-                        # Invariant (#5/#7): if this completed job was a failover replacement AND its failover coordinator
-                        # is DEAD (e.g. crashed mid-probe before committing `old_job`), reconcile `old_job` now!
-                        # NEVER revoke a LIVE failover coordinator's `IN_PROGRESS` token or overwrite a monotonic final status!
                         parent_fo_id = str(j.get("failover_from") or "").strip()
-                        if parent_fo_id:
-                            for pj in manifest.get("jobs") or []:
-                                if (
-                                    isinstance(pj, dict)
-                                    and pj.get("job_id") == parent_fo_id
-                                    and str(pj.get("status") or "").upper() not in MONOTONIC_FINAL_JOB_STATUSES
-                                ):
-                                    fo_pid_p = int(pj.get("failover_pid") or 0)
-                                    coord_alive = bool(
-                                        pj.get("failover_state") == "IN_PROGRESS"
-                                        and fo_pid_p > 0
-                                        and is_pid_alive(fo_pid_p)
-                                    )
-                                    if not coord_alive:
-                                        pj["status"] = "FAILOVER_SWITCHED"
-                                        pj["failover_state"] = "DONE"
-                                        pj["failover_token"] = ""
-                                        pj["failover_pid"] = 0
-                                        pj["replaced_by_job_id"] = job_id
-                                        pj["finished_at"] = pj.get("finished_at") or now_iso()
-                                    break
-                        # Invariant (#9/#6): atomically advance delivery_generation when write job completes,
-                        # UNLESS the run has already reached a terminal/blocked phase (e.g. DONE/ABORTED)!
+                        pj = _find_job_in_manifest(manifest, parent_fo_id) if parent_fo_id else None
+                        if pj is not None and str(pj.get("status") or "").upper() not in MONOTONIC_FINAL_JOB_STATUSES:
+                            fo_pid_p = int(pj.get("failover_pid") or 0)
+                            if not (pj.get("failover_state") == "IN_PROGRESS" and fo_pid_p > 0 and is_pid_alive(fo_pid_p)):
+                                pj.update({
+                                    "status": "FAILOVER_SWITCHED", "failover_state": "DONE", "failover_token": "",
+                                    "failover_pid": 0, "replaced_by_job_id": job_id,
+                                    "finished_at": pj.get("finished_at") or now_iso(),
+                                })
                         if cur_status != "COMPLETED" and str(manifest.get("phase") or "") not in BLOCKED_DISPATCH_PHASES:
                             _bump_delivery_generation(manifest)
                         if locked_head and not j.get("delivery_commit_full"):
                             j["delivery_commit_full"] = locked_head
-                # ONLY release writer claim and runtime credentials when worker is positively confirmed STOPPED!
                 if worker_liveness == "STOPPED":
                     if j.get("raw_reply_file"):
                         raw_reply_to_clean = (
                             Path(str(j["raw_reply_file"])),
                             Path(str(j["last_msg_file"])) if j.get("last_msg_file") else None,
                         )
-                    if j.get("mode", "write") == "write" and wd_str:
-                        if effective_reason in ("COMPLETED", "PROCESS_EXITED_FAILED", "STOPPED") or (
-                            effective_reason == "BLOCKED_OR_FAILED" and not keep_runtime
-                        ):
-                            release_wd = Path(wd_str)
-                    if (
-                        effective_reason in ("COMPLETED", "PROCESS_EXITED_FAILED", "BLOCKED_OR_FAILED", "STOPPED")
-                        and not keep_runtime
-                        and j.get("runtime_dir")
+                    if j.get("mode", "write") == "write" and wd_str and (
+                        effective_reason in ("COMPLETED", "PROCESS_EXITED_FAILED", "STOPPED")
+                        or (effective_reason == "BLOCKED_OR_FAILED" and not keep_runtime)
                     ):
+                        release_wd = Path(wd_str)
+                    if effective_reason in ("COMPLETED", "PROCESS_EXITED_FAILED", "BLOCKED_OR_FAILED", "STOPPED") and not keep_runtime and j.get("runtime_dir"):
                         rt_to_clean = str(j["runtime_dir"])
-                break
         save_manifest(run_dir, manifest)
         render_dialogue(repo, run_dir)
+
     if raw_reply_to_clean is not None:
         _publish_redacted_reply_file(raw_reply_to_clean[0], raw_reply_to_clean[1])
     if release_wd is not None:
         _release_workdir_writer_claim(repo, release_wd, job_id=job_id)
     if rt_to_clean:
-        pf.release_runtime_lease(rt_to_clean, job_id=job_id)
-        cleaned = False
-        try:
-            pf.cleanup_runtime_dir(rt_to_clean)
-            cleaned = not Path(rt_to_clean).exists()
-        except (OSError, ValueError):
-            cleaned = False
-        if cleaned:
+        _cleanup_job_runtime(rt_to_clean, job_id)
+        if not Path(rt_to_clean).exists():
             with _manifest_lock(run_dir):
                 m2 = load_manifest(run_dir)
-                for j2 in m2.get("jobs") or []:
-                    if isinstance(j2, dict) and j2.get("job_id") == job_id:
-                        j2["runtime_dir"] = ""
-                        break
+                j2 = _find_job_in_manifest(m2, job_id)
+                if j2 is not None:
+                    j2["runtime_dir"] = ""
                 save_manifest(run_dir, m2)
     return {
-        "finalized": finalized,
-        "claim_released": release_wd is not None,
-        "worker_liveness": worker_liveness,
-        "effective_reason": effective_reason,
+        "finalized": finalized, "claim_released": release_wd is not None,
+        "worker_liveness": worker_liveness, "effective_reason": effective_reason,
     }
 
 
@@ -16589,40 +13078,42 @@ class _WatchTarget:
         manifest: dict[str, Any] | None = None,
         run_dir: Path | None = None,
     ) -> None:
-        self.repo = repo
-        self.workdir = workdir
-        self.harness = harness
-        self.sid = sid
-        self.bg_id = bg_id
+        self.repo, self.workdir, self.harness = repo, workdir, harness
+        self.sid, self.bg_id = sid, bg_id
         self.job_id = str(job_meta.get("job_id") or "") if job_meta else ""
         self.model = str(job_meta.get("model") or "") if job_meta else ""
         self.tracked_pid = tracked_pid
         self.ever_saw_pid_alive = is_pid_alive(tracked_pid) if tracked_pid else False
         self.effective_since = effective_since
-        self.job_meta = job_meta
-        self.manifest = manifest
-        self.run_dir = run_dir
+        self.job_meta, self.manifest, self.run_dir = job_meta, manifest, run_dir
         self.baseline_log_path = str(job_meta.get("baseline_log_path") or "") if job_meta else ""
         self.baseline_log_offset = int(job_meta.get("baseline_log_offset") or 0) if job_meta else 0
-        self.settle_sec = settle_sec
-        self.stall_timeout = stall_timeout
-        self.overall_deadline = overall_deadline
-
-        self.start_mono = time.monotonic()
-        self.last_activity_mono = self.start_mono
+        self.settle_sec, self.stall_timeout, self.overall_deadline = settle_sec, stall_timeout, overall_deadline
+        self.start_mono = self.last_activity_mono = time.monotonic()
         self.last_git_check_mono = 0.0
-        self.last_size = -1
-        self.last_event_ts = ""
+        self.last_size, self.last_event_ts = -1, ""
         self.last_git_sig = (git_head_short(workdir), tuple(git_status_short(workdir)))
         self.terminal: dict[str, Any] | None = None
 
+    def _finish(
+        self,
+        reason: str,
+        exit_code: int,
+        log_path: Path | None = None,
+        *,
+        proc_exit_code: int | None = None,
+        last_msg: dict[str, Any] | None = None,
+        diagnostic: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        self.terminal = {
+            "reason": reason, "exit_code": exit_code, "proc_exit_code": proc_exit_code,
+            "sid": self.sid, "log_path": log_path, "last_msg": last_msg, "diagnostic": diagnostic,
+        }
+        return self.terminal
+
     def _clamped_wait(self, requested: float) -> float:
-        """Bound settle/grace sleep by remaining overall_deadline so watch never overshoots timeout."""
         val = max(float(requested), 0.0)
-        if self.overall_deadline is None:
-            return val
-        rem = max(self.overall_deadline - time.monotonic(), 0.0)
-        return min(val, rem)
+        return val if self.overall_deadline is None else min(val, max(self.overall_deadline - time.monotonic(), 0.0))
 
     def _log_min_offset(self, path: Path | None) -> int:
         if not path or self.baseline_log_offset <= 0 or not self.baseline_log_path:
@@ -16637,23 +13128,46 @@ class _WatchTarget:
     def _log_upper_bounds(self, path: Path | None) -> tuple[int | None, float, float]:
         return _job_log_upper_bounds(self.manifest, self.job_meta, path)
 
-    def _extract_job_completion_msg(self, log_path: Path | None) -> tuple[str, Path | None, dict[str, Any] | None]:
-        cur_sid = self.sid
-        chosen_path = log_path
-        if self.harness == "codex":
-            u_off, u_incl, u_excl = self._log_upper_bounds(chosen_path)
-            info = (
-                parse_codex_rollout_tail(
-                    chosen_path,
-                    5,
-                    min_offset=self._log_min_offset(chosen_path),
-                    max_offset=u_off,
-                    max_ts_incl=u_incl,
-                    max_ts_excl=u_excl,
-                )
-                if (chosen_path and chosen_path.exists())
-                else None
+    def _parse_log_tail(self, path: Path | None, *, harness: str | None = None) -> dict[str, Any] | None:
+        if not (path and path.exists()):
+            return None
+        u_off, u_incl, u_excl = self._log_upper_bounds(path)
+        fn = parse_codex_rollout_tail if (harness or self.harness) == "codex" else parse_cc_jsonl_tail
+        return fn(
+            path, 5, min_offset=self._log_min_offset(path),
+            max_offset=u_off, max_ts_incl=u_incl, max_ts_excl=u_excl,
+        )
+
+    def _dead_tracked_pid(self, pid_alive: bool) -> bool:
+        return bool(
+            self.tracked_pid and not pid_alive and (
+                self.ever_saw_pid_alive
+                or (self.job_meta and self.job_meta.get("stdout_jsonl") and not self.job_meta.get("attach_bg_id"))
             )
+        )
+
+    def _resolve_supervised_exit(
+        self, log_path: Path | None, *, max_wait: float, is_supervised: bool, wrapper_pid: int
+    ) -> tuple[bool, dict[str, Any] | None]:
+        ex = self._wait_for_exit_file(max_wait)
+        if ex is not None:
+            return True, self._terminal_from_exit_file(ex, log_path, already_settled=True)
+        if is_supervised:
+            if wrapper_pid > 0 and is_pid_alive(wrapper_pid):
+                return True, None
+            return True, self._finish(
+                "PROCESS_EXITED_FAILED", 1, log_path,
+                diagnostic={
+                    "reason": "supervised_wrapper_missing_exit_file",
+                    "pid": self.tracked_pid, "stdout_tail": _read_job_stdout_tail(self.job_meta),
+                },
+            )
+        return False, None
+
+    def _extract_job_completion_msg(self, log_path: Path | None) -> tuple[str, Path | None, dict[str, Any] | None]:
+        cur_sid, chosen_path = self.sid, log_path
+        if self.harness == "codex":
+            info = self._parse_log_tail(chosen_path, harness="codex")
             if not info:
                 info = _synthesize_codex_rollout_from_job(self.job_meta, cur_sid, self.effective_since)
                 if info and info.get("rollout_path"):
@@ -16670,26 +13184,10 @@ class _WatchTarget:
                     if found_sid and not cur_sid:
                         cur_sid = found_sid
                     if txt:
-                        last_msg = {
-                            "role": "codex",
-                            "timestamp": _stable_artifact_reply_ts(self.job_meta, jl_cx),
-                            "text": txt,
-                        }
+                        last_msg = {"role": "codex", "timestamp": _stable_artifact_reply_ts(self.job_meta, jl_cx), "text": txt}
             return cur_sid, chosen_path, last_msg
         if self.harness == "claude":
-            u_off, u_incl, u_excl = self._log_upper_bounds(chosen_path)
-            info = (
-                parse_cc_jsonl_tail(
-                    chosen_path,
-                    5,
-                    min_offset=self._log_min_offset(chosen_path),
-                    max_offset=u_off,
-                    max_ts_incl=u_incl,
-                    max_ts_excl=u_excl,
-                )
-                if (chosen_path and chosen_path.exists())
-                else None
-            )
+            info = self._parse_log_tail(chosen_path, harness="claude")
             if info and info.get("last_assistant_message"):
                 return cur_sid, chosen_path, info["last_assistant_message"]
         if self.job_meta and self.job_meta.get("stdout_jsonl"):
@@ -16697,40 +13195,25 @@ class _WatchTarget:
             lm_p = Path(str(self.job_meta["last_msg_file"])) if self.job_meta.get("last_msg_file") else None
             ok_jl, jl_txt = _safe_read_job_artifact_text(jl)
             if ok_jl:
-                txt, found_sid = extract_reply_and_session(
-                    self.harness,
-                    jl_txt,
-                    reply_file=lm_p,
-                )
+                txt, found_sid = extract_reply_and_session(self.harness, jl_txt, reply_file=lm_p)
                 if found_sid and not cur_sid:
                     cur_sid = found_sid
                 if txt:
-                    return cur_sid, jl, {
-                        "role": self.harness,
-                        "timestamp": _stable_artifact_reply_ts(self.job_meta, jl, lm_p),
-                        "text": txt,
-                    }
+                    return cur_sid, jl, {"role": self.harness, "timestamp": _stable_artifact_reply_ts(self.job_meta, jl, lm_p), "text": txt}
         return cur_sid, chosen_path, None
 
     def _wait_for_exit_file(self, max_wait: float) -> dict[str, Any] | None:
         if not self.job_meta or not self.job_meta.get("exit_file"):
             return None
-        bounded = self._clamped_wait(max_wait)
-        deadline = time.monotonic() + bounded
+        deadline = time.monotonic() + self._clamped_wait(max_wait)
         while True:
             ex = _is_job_exit_recorded(self.job_meta)
-            if ex is not None:
+            if ex is not None or time.monotonic() >= deadline:
                 return ex
-            if time.monotonic() >= deadline:
-                return None
             time.sleep(0.05)
 
     def _terminal_from_exit_file(
-        self,
-        ex: dict[str, Any],
-        log_path: Path | None,
-        *,
-        already_settled: bool = False,
+        self, ex: dict[str, Any], log_path: Path | None, *, already_settled: bool = False
     ) -> dict[str, Any]:
         rc = int(ex.get("exit_code", 1))
         clean_ok = _exit_data_is_clean_completed(ex)
@@ -16747,49 +13230,23 @@ class _WatchTarget:
                 log_path = ref_path
         if clean_ok:
             self.sid, log_path, final_msg = self._extract_job_completion_msg(log_path)
-            self.terminal = {
-                "reason": "COMPLETED",
-                "exit_code": 0,
-                "proc_exit_code": 0,
-                "sid": self.sid,
-                "log_path": log_path,
-                "last_msg": final_msg,
-                "diagnostic": None,
-            }
-            return self.terminal
+            return self._finish("COMPLETED", 0, log_path, proc_exit_code=0, last_msg=final_msg)
         term_reason = _exit_data_status(ex)
-        self.terminal = {
-            "reason": term_reason,
-            "exit_code": 124 if term_reason == "TIMEOUT" else 1,
-            "proc_exit_code": rc,
-            "sid": self.sid,
-            "log_path": log_path,
-            "last_msg": None,
-            "diagnostic": {
-                "exit_code": rc,
-                "outcome": ex.get("outcome") or "",
+        return self._finish(
+            term_reason, 124 if term_reason == "TIMEOUT" else 1, log_path, proc_exit_code=rc,
+            diagnostic={
+                "exit_code": rc, "outcome": ex.get("outcome") or "",
                 "group_stopped": ex.get("group_stopped", True),
                 "error": pf.redact_secret_like_strings(str(ex.get("error") or "")),
                 "stdout_tail": pf.redact_secret_like_strings(_read_job_stdout_tail(self.job_meta)),
             },
-        }
-        return self.terminal
+        )
 
     def _refresh_starting_job_from_manifest(self) -> None:
-        """Refresh a STARTING or handle-less job snapshot from live manifest (R31 #1).
-
-        When `watch --all-active` or `watch --job-id` attaches while a `claude_bg` or wrapper job is still
-        `STARTING`, `_commit_started_job` later writes `session_id`, `bg_id`, `pid`, `exit_file`, and `RUNNING`.
-        Refreshing avoids stalling/timing out on a stale initial snapshot!
-        """
         if self.run_dir is None or not self.job_id or self.job_meta is None:
             return
         cur_st = str(self.job_meta.get("status") or "").strip().upper()
-        needs_refresh = (
-            cur_st == "STARTING"
-            or (not self.sid and not self.bg_id and cur_st not in MONOTONIC_FINAL_JOB_STATUSES)
-        )
-        if not needs_refresh:
+        if not (cur_st == "STARTING" or (not self.sid and not self.bg_id and cur_st not in MONOTONIC_FINAL_JOB_STATUSES)):
             return
         try:
             fresh_m = load_manifest(self.run_dir)
@@ -16798,8 +13255,7 @@ class _WatchTarget:
         fresh_j = _find_job_in_manifest(fresh_m, self.job_id)
         if not isinstance(fresh_j, dict):
             return
-        self.manifest = fresh_m
-        self.job_meta = fresh_j
+        self.manifest, self.job_meta = fresh_m, fresh_j
         new_st = str(fresh_j.get("status") or "").strip().upper()
         if not self.model and str(fresh_j.get("model") or "").strip():
             self.model = str(fresh_j["model"]).strip()
@@ -16824,9 +13280,7 @@ class _WatchTarget:
             elif cur_st == "STARTING" and (
                 str(fresh_j.get("backend") or "").strip().lower() == "cmux"
                 or int(fresh_j.get("baseline_log_offset") or 0) > 0
-                or fresh_j.get("session_id")
-                or fresh_j.get("resumed_from_job_id")
-                or fresh_j.get("failover_from")
+                or fresh_j.get("session_id") or fresh_j.get("resumed_from_job_id") or fresh_j.get("failover_from")
             ):
                 self.effective_since = max(self.effective_since, dts)
         if cur_st == "STARTING" and new_st != "STARTING":
@@ -16835,79 +13289,43 @@ class _WatchTarget:
     def poll_once(self) -> dict[str, Any] | None:
         if self.terminal is not None:
             return self.terminal
-
         self._refresh_starting_job_from_manifest()
 
-        # Invariant (#2/#3): if the watched job ALREADY reached a monotonic final state in manifest,
-        # short-circuit directly to its pinned state instead of polling a shared session log for newer turns!
         if self.job_meta:
             jm_st = str(self.job_meta.get("status") or "").strip().upper()
             if jm_st == "STARTING":
-                # R32 #1: If a supervised wrapper was spawned and finished writing its dedicated atomic
-                # `exit_file` before the launcher wrote `RUNNING` (e.g. launcher killed mid-commit),
-                # honor this job's OWN `exit_file` + dedicated artifacts immediately so its delivery is never lost!
                 ex_start = _is_job_exit_recorded(self.job_meta)
-                if ex_start is not None:
-                    own_jl = _safe_job_artifact_path(self.job_meta.get("stdout_jsonl"))
-                    return self._terminal_from_exit_file(ex_start, own_jl, already_settled=True)
-                # Track activity on this job's OWN stdout_jsonl (if present) so an orphaned live wrapper
-                # still streaming output before exit_file does not falsely stall while `STARTING`.
-                now_s = time.monotonic()
                 own_jl = _safe_job_artifact_path(self.job_meta.get("stdout_jsonl"))
+                if ex_start is not None:
+                    return self._terminal_from_exit_file(ex_start, own_jl, already_settled=True)
+                now_s = time.monotonic()
                 if own_jl is not None and own_jl.exists():
                     try:
                         st_jl = own_jl.stat()
-                        jl_sz = int(st_jl.st_size)
-                        jl_ts = str(st_jl.st_mtime_ns)
+                        jl_sz, jl_ts = int(st_jl.st_size), str(st_jl.st_mtime_ns)
                         if jl_sz != self.last_size or jl_ts != self.last_event_ts:
-                            self.last_size = jl_sz
-                            self.last_event_ts = jl_ts
-                            self.last_activity_mono = now_s
+                            self.last_size, self.last_event_ts, self.last_activity_mono = jl_sz, jl_ts, now_s
                     except OSError:
                         pass
-                # Still launching: do NOT bind unrelated workdir logs or complete prematurely; wait until promoted or stalled!
                 if self.stall_timeout > 0 and (now_s - self.last_activity_mono) >= int(self.stall_timeout):
-                    self.terminal = {
-                        "reason": "STALLED",
-                        "exit_code": 2,
-                        "proc_exit_code": None,
-                        "sid": self.sid,
-                        "log_path": own_jl,
-                        "last_msg": None,
-                        "diagnostic": {
-                            "idle_sec": round(now_s - self.last_activity_mono, 1),
-                            "status": "STARTING",
-                        },
-                    }
-                    return self.terminal
+                    return self._finish("STALLED", 2, own_jl, diagnostic={"idle_sec": round(now_s - self.last_activity_mono, 1), "status": "STARTING"})
                 return None
             if jm_st in MONOTONIC_FINAL_JOB_STATUSES:
+                own_jl = _safe_job_artifact_path(self.job_meta.get("stdout_jsonl"))
                 if jm_st != "COMPLETED":
-                    self.terminal = {
-                        "reason": jm_st,
-                        "exit_code": 1,
-                        "proc_exit_code": self.job_meta.get("exit_code"),
-                        "sid": self.sid,
-                        "log_path": _safe_job_artifact_path(self.job_meta.get("stdout_jsonl")),
-                        "last_msg": None,
-                        "diagnostic": {"reason": "job_already_terminal", "status": jm_st},
-                    }
-                    return self.terminal
-                # Already COMPLETED: supervised jobs still require a clean exit_file!
+                    return self._finish(
+                        jm_st, 1, own_jl, proc_exit_code=self.job_meta.get("exit_code"),
+                        diagnostic={"reason": "job_already_terminal", "status": jm_st},
+                    )
                 if str(self.job_meta.get("exit_file") or "").strip():
                     ex_pin = _is_job_exit_recorded(self.job_meta)
                     if ex_pin is None or not _exit_data_is_clean_completed(ex_pin):
-                        self.terminal = {
-                            "reason": "BLOCKED_OR_FAILED",
-                            "exit_code": 1,
-                            "proc_exit_code": int(ex_pin.get("exit_code", 1)) if isinstance(ex_pin, dict) else None,
-                            "sid": self.sid,
-                            "log_path": _safe_job_artifact_path(self.job_meta.get("stdout_jsonl")),
-                            "last_msg": None,
-                            "diagnostic": {"reason": "supervised_exit_file_missing_or_unclean"},
-                        }
-                        return self.terminal
-                pinned_lp = _safe_job_artifact_path(self.job_meta.get("completed_log_path")) or _safe_job_artifact_path(self.job_meta.get("stdout_jsonl"))
+                        return self._finish(
+                            "BLOCKED_OR_FAILED", 1, own_jl,
+                            proc_exit_code=int(ex_pin.get("exit_code", 1)) if isinstance(ex_pin, dict) else None,
+                            diagnostic={"reason": "supervised_exit_file_missing_or_unclean"},
+                        )
+                pinned_lp = _safe_job_artifact_path(self.job_meta.get("completed_log_path")) or own_jl
                 if pinned_lp is None and self.sid:
                     if self.harness == "claude":
                         pinned_lp = _safe_job_artifact_path(find_cc_jsonl(self.workdir, self.sid))
@@ -16920,29 +13338,14 @@ class _WatchTarget:
                     p_ceil = (p_ep + 0.999999) if (p_ep > 0 and "." not in p_ts_raw) else p_ep
                     if p_ep > 0 and p_ceil + 1e-3 < self.effective_since:
                         pinned_msg = None
-                self.terminal = {
-                    "reason": "COMPLETED",
-                    "exit_code": 0,
-                    "proc_exit_code": 0,
-                    "sid": self.sid,
-                    "log_path": pinned_lp,
-                    "last_msg": pinned_msg,
-                    "diagnostic": None,
-                }
-                return self.terminal
+                return self._finish("COMPLETED", 0, pinned_lp, proc_exit_code=0, last_msg=pinned_msg)
 
         discovered_sid, log_path, agent_entry = _discover_fresh_log(
-            self.harness,
-            self.workdir,
-            self.sid,
-            self.effective_since,
-            latest_job=self.job_meta,
-            bg_id=self.bg_id,
+            self.harness, self.workdir, self.sid, self.effective_since, latest_job=self.job_meta, bg_id=self.bg_id,
         )
         if discovered_sid:
             self.sid = discovered_sid
 
-        # Signal 0: Atomic tmux runner exit_file (authoritative for codex/agy/sync workers)
         ex = _is_job_exit_recorded(self.job_meta) if self.job_meta else None
         if ex is not None:
             return self._terminal_from_exit_file(ex, log_path)
@@ -16952,207 +13355,69 @@ class _WatchTarget:
             self.ever_saw_pid_alive = True
 
         now_mono = time.monotonic()
-        cur_size = -1
-        cur_event_ts = ""
-
-        is_supervised_job = bool(self.job_meta and str(self.job_meta.get("exit_file") or "").strip())
-        wrapper_pid_cur = int((self.job_meta or {}).get("wrapper_pid") or 0)
+        cur_size, cur_event_ts = -1, ""
+        is_supervised = bool(self.job_meta and str(self.job_meta.get("exit_file") or "").strip())
+        wrapper_pid = int((self.job_meta or {}).get("wrapper_pid") or 0)
 
         if self.harness == "codex":
-            u_off_cx, u_incl_cx, u_excl_cx = self._log_upper_bounds(log_path)
-            rollout_info = (
-                parse_codex_rollout_tail(
-                    log_path,
-                    5,
-                    min_offset=self._log_min_offset(log_path),
-                    max_offset=u_off_cx,
-                    max_ts_incl=u_incl_cx,
-                    max_ts_excl=u_excl_cx,
-                )
-                if (log_path and log_path.exists())
-                else None
-            )
+            rollout_info = self._parse_log_tail(log_path, harness="codex")
             if rollout_info:
                 if rollout_info.get("session_id"):
                     self.sid = str(rollout_info["session_id"])
                 cur_size = int(rollout_info.get("file_size_bytes") or -1)
                 cur_event_ts = str(rollout_info.get("last_event_ts") or "")
                 last_msg = rollout_info.get("last_assistant_message")
-                msg_epoch = parse_iso_epoch(last_msg.get("timestamp")) if last_msg else 0.0
                 evt_epoch = parse_iso_epoch(cur_event_ts)
                 tc_epoch = parse_iso_epoch(rollout_info.get("task_complete_ts"))
-
                 if rollout_info.get("has_aborted") and not rollout_info.get("has_task_complete") and evt_epoch >= self.effective_since:
-                    self.terminal = {
-                        "reason": "BLOCKED_OR_FAILED",
-                        "exit_code": 1,
-                        "proc_exit_code": None,
-                        "sid": self.sid,
-                        "log_path": log_path,
-                        "last_msg": last_msg,
-                        "diagnostic": {"rollout": rollout_info},
-                    }
-                    return self.terminal
-
+                    return self._finish("BLOCKED_OR_FAILED", 1, log_path, last_msg=last_msg, diagnostic={"rollout": rollout_info})
                 if rollout_info.get("has_task_complete") and tc_epoch >= self.effective_since and not pid_alive:
-                    ex = self._wait_for_exit_file(min(max(self.settle_sec, 1.5), 2.0))
-                    if ex is not None:
-                        return self._terminal_from_exit_file(ex, log_path, already_settled=True)
-                    if is_supervised_job:
-                        # Invariant (#3): supervised wrapper jobs MUST NOT bypass missing/failed supervisor
-                        # `exit_file` (e.g. ENOSPC during stdout or exit_file write) via native rollout!
-                        if wrapper_pid_cur > 0 and is_pid_alive(wrapper_pid_cur):
-                            return None
-                        self.terminal = {
-                            "reason": "PROCESS_EXITED_FAILED",
-                            "exit_code": 1,
-                            "proc_exit_code": None,
-                            "sid": self.sid,
-                            "log_path": log_path,
-                            "last_msg": None,
-                            "diagnostic": {
-                                "reason": "supervised_wrapper_missing_exit_file",
-                                "pid": self.tracked_pid,
-                                "stdout_tail": _read_job_stdout_tail(self.job_meta),
-                            },
-                        }
-                        return self.terminal
+                    handled, term = self._resolve_supervised_exit(
+                        log_path, max_wait=min(max(self.settle_sec, 1.5), 2.0), is_supervised=is_supervised, wrapper_pid=wrapper_pid,
+                    )
+                    if handled:
+                        return term
                     wait_s = self._clamped_wait(self.settle_sec)
                     if wait_s > 0:
                         time.sleep(wait_s)
                     refreshed_path = (find_codex_rollout(self.workdir, self.sid) if self.sid else None) or log_path
-                    ru_off, ru_incl, ru_excl = self._log_upper_bounds(refreshed_path)
-                    refreshed_info = (
-                        parse_codex_rollout_tail(
-                            refreshed_path,
-                            5,
-                            min_offset=self._log_min_offset(refreshed_path),
-                            max_offset=ru_off,
-                            max_ts_incl=ru_incl,
-                            max_ts_excl=ru_excl,
-                        )
-                        if (refreshed_path and refreshed_path.exists())
-                        else rollout_info
-                    )
-                    final_msg = refreshed_info.get("last_assistant_message") or last_msg
-                    self.terminal = {
-                        "reason": "COMPLETED",
-                        "exit_code": 0,
-                        "proc_exit_code": 0,
-                        "sid": self.sid,
-                        "log_path": refreshed_path,
-                        "last_msg": final_msg,
-                        "diagnostic": None,
-                    }
-                    return self.terminal
+                    refreshed_info = self._parse_log_tail(refreshed_path, harness="codex") or rollout_info
+                    return self._finish("COMPLETED", 0, refreshed_path, proc_exit_code=0, last_msg=refreshed_info.get("last_assistant_message") or last_msg)
 
-            if self.tracked_pid and not pid_alive and (
-                self.ever_saw_pid_alive or (self.job_meta and self.job_meta.get("stdout_jsonl") and not self.job_meta.get("attach_bg_id"))
-            ):
-                if is_supervised_job:
-                    ex = self._wait_for_exit_file(min(max(self.settle_sec, 1.5), 2.5))
-                    if ex is not None:
-                        return self._terminal_from_exit_file(ex, log_path, already_settled=True)
-                    if wrapper_pid_cur > 0 and is_pid_alive(wrapper_pid_cur):
-                        return None
-                    self.terminal = {
-                        "reason": "PROCESS_EXITED_FAILED",
-                        "exit_code": 1,
-                        "proc_exit_code": None,
-                        "sid": self.sid,
-                        "log_path": log_path,
-                        "last_msg": None,
-                        "diagnostic": {
-                            "reason": "supervised_wrapper_missing_exit_file",
-                            "pid": self.tracked_pid,
-                            "stdout_tail": _read_job_stdout_tail(self.job_meta),
-                        },
-                    }
-                    return self.terminal
+            if self._dead_tracked_pid(pid_alive):
+                if is_supervised:
+                    _, term = self._resolve_supervised_exit(
+                        log_path, max_wait=min(max(self.settle_sec, 1.5), 2.5), is_supervised=True, wrapper_pid=wrapper_pid,
+                    )
+                    return term
                 flush_wait = self._clamped_wait(min(max(self.settle_sec, 0.5), 2.0))
                 if flush_wait > 0:
                     time.sleep(flush_wait)
                 _, flush_path, _ = _discover_fresh_log("codex", self.workdir, self.sid, self.effective_since, latest_job=self.job_meta)
                 flush_path = flush_path or log_path
-                fu_off, fu_incl, fu_excl = self._log_upper_bounds(flush_path)
-                flush_info = (
-                    parse_codex_rollout_tail(
-                        flush_path,
-                        5,
-                        min_offset=self._log_min_offset(flush_path),
-                        max_offset=fu_off,
-                        max_ts_incl=fu_incl,
-                        max_ts_excl=fu_excl,
-                    )
-                    if (flush_path and flush_path.exists())
-                    else None
-                )
+                flush_info = self._parse_log_tail(flush_path, harness="codex")
                 if not flush_info:
                     flush_info = _synthesize_codex_rollout_from_job(self.job_meta, self.sid, self.effective_since)
                     if flush_info and flush_info.get("rollout_path"):
                         flush_path = Path(flush_info["rollout_path"])
                 if flush_info:
                     f_msg = flush_info.get("last_assistant_message")
-                    f_tc_ep = parse_iso_epoch(flush_info.get("task_complete_ts"))
-                    f_msg_ep = parse_iso_epoch(f_msg.get("timestamp")) if f_msg else 0.0
-                    if flush_info.get("has_task_complete") and max(f_tc_ep, f_msg_ep) >= self.effective_since:
-                        self.terminal = {
-                            "reason": "COMPLETED",
-                            "exit_code": 0,
-                            "proc_exit_code": 0,
-                            "sid": self.sid,
-                            "log_path": flush_path,
-                            "last_msg": f_msg,
-                            "diagnostic": None,
-                        }
-                        return self.terminal
-                self.terminal = {
-                    "reason": "PROCESS_EXITED_FAILED",
-                    "exit_code": 1,
-                    "proc_exit_code": None,
-                    "sid": self.sid,
-                    "log_path": flush_path,
-                    "last_msg": None,
-                    "diagnostic": {"pid": self.tracked_pid, "stdout_tail": _read_job_stdout_tail(self.job_meta)},
-                }
-                return self.terminal
+                    f_ep = max(parse_iso_epoch(flush_info.get("task_complete_ts")), parse_iso_epoch(f_msg.get("timestamp")) if f_msg else 0.0)
+                    if flush_info.get("has_task_complete") and f_ep >= self.effective_since:
+                        return self._finish("COMPLETED", 0, flush_path, proc_exit_code=0, last_msg=f_msg)
+                return self._finish("PROCESS_EXITED_FAILED", 1, flush_path, diagnostic={"pid": self.tracked_pid, "stdout_tail": _read_job_stdout_tail(self.job_meta)})
 
         elif self.harness == "claude":
-            # Invariant (#2): NEVER attribute a shared session's reply or mark COMPLETED/cc_delivery for an
-            # unverified `claude_bg` dispatch that has no confirmed fresh `bg_id`!
             jm_be = str((self.job_meta or {}).get("backend") or "").strip().lower()
-            if (
-                self.job_meta
-                and jm_be != "cmux"
-                and bool(self.job_meta.get("launch_identity_unverified"))
-                and not self.bg_id
-            ):
-                self.terminal = {
-                    "reason": "BLOCKED_OR_FAILED",
-                    "exit_code": 1,
-                    "proc_exit_code": None,
-                    "sid": self.sid,
-                    "log_path": log_path,
-                    "last_msg": None,
-                    "diagnostic": {
+            if self.job_meta and jm_be != "cmux" and bool(self.job_meta.get("launch_identity_unverified")) and not self.bg_id:
+                return self._finish(
+                    "BLOCKED_OR_FAILED", 1, log_path,
+                    diagnostic={
                         "reason": "unverified_claude_bg_launch_identity",
                         "detail": "unverified claude_bg launch without confirmed bg_id; refusing to attribute shared session reply or mark COMPLETED",
                     },
-                }
-                return self.terminal
-            u_off_cc, u_incl_cc, u_excl_cc = self._log_upper_bounds(log_path)
-            jsonl_info = (
-                parse_cc_jsonl_tail(
-                    log_path,
-                    5,
-                    min_offset=self._log_min_offset(log_path),
-                    max_offset=u_off_cc,
-                    max_ts_incl=u_incl_cc,
-                    max_ts_excl=u_excl_cc,
                 )
-                if (log_path and log_path.exists())
-                else None
-            )
+            jsonl_info = self._parse_log_tail(log_path, harness="claude")
             if jsonl_info:
                 cur_size = int(jsonl_info.get("file_size_bytes") or -1)
                 cur_event_ts = str(jsonl_info.get("last_record_ts") or "")
@@ -17162,115 +13427,36 @@ class _WatchTarget:
             agent_busy = bool(agent_entry and (agent_entry.get("status") == "busy" or agent_entry.get("state") == "running"))
 
             if agent_entry and agent_entry.get("state") in ("blocked", "failed"):
-                self.terminal = {
-                    "reason": "BLOCKED_OR_FAILED",
-                    "exit_code": 1,
-                    "proc_exit_code": None,
-                    "sid": self.sid,
-                    "log_path": log_path,
-                    "last_msg": last_msg,
-                    "diagnostic": {"agent_entry": agent_entry},
-                }
-                return self.terminal
+                return self._finish("BLOCKED_OR_FAILED", 1, log_path, last_msg=last_msg, diagnostic={"agent_entry": agent_entry})
             if jsonl_info and jsonl_info.get("has_stop_failure") and rec_epoch >= self.effective_since:
-                self.terminal = {
-                    "reason": "BLOCKED_OR_FAILED",
-                    "exit_code": 1,
-                    "proc_exit_code": None,
-                    "sid": self.sid,
-                    "log_path": log_path,
-                    "last_msg": last_msg,
-                    "diagnostic": {"jsonl": jsonl_info},
-                }
-                return self.terminal
+                return self._finish("BLOCKED_OR_FAILED", 1, log_path, last_msg=last_msg, diagnostic={"jsonl": jsonl_info})
 
-            # Freshness invariant: require the assistant message ITSELF to be newer than effective_since
-            # (never allow a newly written user prompt record's timestamp to validate an older assistant turn!)
             if (
-                jsonl_info
-                and jsonl_info.get("last_stop_reason") == "end_turn"
-                and last_msg
-                and msg_epoch >= self.effective_since
-                and not agent_busy
-                and not pid_alive
+                jsonl_info and jsonl_info.get("last_stop_reason") == "end_turn"
+                and last_msg and msg_epoch >= self.effective_since and not agent_busy and not pid_alive
             ):
-                ex = self._wait_for_exit_file(min(max(self.settle_sec, 1.5), 2.0))
-                if ex is not None:
-                    return self._terminal_from_exit_file(ex, log_path, already_settled=True)
-                if is_supervised_job:
-                    if wrapper_pid_cur > 0 and is_pid_alive(wrapper_pid_cur):
-                        return None
-                    self.terminal = {
-                        "reason": "PROCESS_EXITED_FAILED",
-                        "exit_code": 1,
-                        "proc_exit_code": None,
-                        "sid": self.sid,
-                        "log_path": log_path,
-                        "last_msg": None,
-                        "diagnostic": {
-                            "reason": "supervised_wrapper_missing_exit_file",
-                            "pid": self.tracked_pid,
-                            "stdout_tail": _read_job_stdout_tail(self.job_meta),
-                        },
-                    }
-                    return self.terminal
+                handled, term = self._resolve_supervised_exit(
+                    log_path, max_wait=min(max(self.settle_sec, 1.5), 2.0), is_supervised=is_supervised, wrapper_pid=wrapper_pid,
+                )
+                if handled:
+                    return term
                 wait_s = self._clamped_wait(self.settle_sec)
                 if wait_s > 0:
                     time.sleep(wait_s)
-                re_agents = query_claude_agents(self.workdir)
-                re_entry, _ = select_repo_agent(re_agents, self.sid or None)
+                re_entry, _ = select_repo_agent(query_claude_agents(self.workdir), self.sid or None)
                 re_busy = bool(re_entry and (re_entry.get("status") == "busy" or re_entry.get("state") == "running"))
                 re_path = (find_cc_jsonl(self.workdir, self.sid) if self.sid else None) or log_path
-                reu_off, reu_incl, reu_excl = self._log_upper_bounds(re_path)
-                re_info = (
-                    parse_cc_jsonl_tail(
-                        re_path,
-                        5,
-                        min_offset=self._log_min_offset(re_path),
-                        max_offset=reu_off,
-                        max_ts_incl=reu_incl,
-                        max_ts_excl=reu_excl,
-                    )
-                    if (re_path and re_path.exists())
-                    else jsonl_info
-                )
+                re_info = self._parse_log_tail(re_path, harness="claude") or jsonl_info
                 re_msg = re_info.get("last_assistant_message") if re_info else last_msg
-                re_msg_ep = parse_iso_epoch(re_msg.get("timestamp")) if re_msg else 0.0
-                if not re_busy and re_info.get("last_stop_reason") != "tool_use" and re_msg and re_msg_ep >= self.effective_since:
-                    self.terminal = {
-                        "reason": "COMPLETED",
-                        "exit_code": 0,
-                        "proc_exit_code": 0,
-                        "sid": self.sid,
-                        "log_path": re_path,
-                        "last_msg": re_msg,
-                        "diagnostic": None,
-                    }
-                    return self.terminal
+                if not re_busy and re_info.get("last_stop_reason") != "tool_use" and re_msg and parse_iso_epoch(re_msg.get("timestamp")) >= self.effective_since:
+                    return self._finish("COMPLETED", 0, re_path, proc_exit_code=0, last_msg=re_msg)
 
-            if self.tracked_pid and not pid_alive and (
-                self.ever_saw_pid_alive or (self.job_meta and self.job_meta.get("stdout_jsonl") and not self.job_meta.get("attach_bg_id"))
-            ):
-                if is_supervised_job:
-                    ex = self._wait_for_exit_file(min(max(self.settle_sec, 1.5), 2.5))
-                    if ex is not None:
-                        return self._terminal_from_exit_file(ex, log_path, already_settled=True)
-                    if wrapper_pid_cur > 0 and is_pid_alive(wrapper_pid_cur):
-                        return None
-                    self.terminal = {
-                        "reason": "PROCESS_EXITED_FAILED",
-                        "exit_code": 1,
-                        "proc_exit_code": None,
-                        "sid": self.sid,
-                        "log_path": log_path,
-                        "last_msg": None,
-                        "diagnostic": {
-                            "reason": "supervised_wrapper_missing_exit_file",
-                            "pid": self.tracked_pid,
-                            "stdout_tail": _read_job_stdout_tail(self.job_meta),
-                        },
-                    }
-                    return self.terminal
+            if self._dead_tracked_pid(pid_alive):
+                if is_supervised:
+                    _, term = self._resolve_supervised_exit(
+                        log_path, max_wait=min(max(self.settle_sec, 1.5), 2.5), is_supervised=True, wrapper_pid=wrapper_pid,
+                    )
+                    return term
                 flush_wait = self._clamped_wait(min(max(self.settle_sec, 0.5), 2.0))
                 if flush_wait > 0:
                     time.sleep(flush_wait)
@@ -17278,102 +13464,49 @@ class _WatchTarget:
                 if f_sid:
                     self.sid = f_sid
                 flush_path = flush_path or log_path
-                fcu_off, fcu_incl, fcu_excl = self._log_upper_bounds(flush_path)
-                flush_info = (
-                    parse_cc_jsonl_tail(
-                        flush_path,
-                        5,
-                        min_offset=self._log_min_offset(flush_path),
-                        max_offset=fcu_off,
-                        max_ts_incl=fcu_incl,
-                        max_ts_excl=fcu_excl,
-                    )
-                    if (flush_path and flush_path.exists())
-                    else None
-                )
+                flush_info = self._parse_log_tail(flush_path, harness="claude")
                 f_msg = flush_info.get("last_assistant_message") if flush_info else None
-                f_msg_ep = parse_iso_epoch(f_msg.get("timestamp")) if f_msg else 0.0
-                if flush_info and f_msg and f_msg_ep >= self.effective_since and not flush_info.get("has_stop_failure"):
-                    self.terminal = {
-                        "reason": "COMPLETED",
-                        "exit_code": 0,
-                        "proc_exit_code": 0,
-                        "sid": self.sid,
-                        "log_path": flush_path,
-                        "last_msg": f_msg,
-                        "diagnostic": None,
-                    }
-                    return self.terminal
-                self.terminal = {
-                    "reason": "PROCESS_EXITED_FAILED",
-                    "exit_code": 1,
-                    "proc_exit_code": None,
-                    "sid": self.sid,
-                    "log_path": flush_path,
-                    "last_msg": None,
-                    "diagnostic": {"pid": self.tracked_pid, "jsonl": flush_info, "stdout_tail": _read_job_stdout_tail(self.job_meta)},
-                }
-                return self.terminal
-
+                if flush_info and f_msg and parse_iso_epoch(f_msg.get("timestamp")) >= self.effective_since and not flush_info.get("has_stop_failure"):
+                    return self._finish("COMPLETED", 0, flush_path, proc_exit_code=0, last_msg=f_msg)
+                return self._finish(
+                    "PROCESS_EXITED_FAILED", 1, flush_path,
+                    diagnostic={"pid": self.tracked_pid, "jsonl": flush_info, "stdout_tail": _read_job_stdout_tail(self.job_meta)},
+                )
         else:  # agy or generic script
             if log_path and log_path.exists():
                 try:
                     st = log_path.stat()
-                    cur_size = int(st.st_size)
-                    cur_event_ts = str(st.st_mtime)
+                    cur_size, cur_event_ts = int(st.st_size), str(st.st_mtime)
                 except OSError:
                     pass
-            if self.tracked_pid and not pid_alive and (
-                self.ever_saw_pid_alive or (self.job_meta and self.job_meta.get("stdout_jsonl") and not self.job_meta.get("attach_bg_id"))
-            ):
+            if self._dead_tracked_pid(pid_alive):
                 if self.job_meta and self.job_meta.get("exit_file"):
                     ex = self._wait_for_exit_file(min(max(self.settle_sec, 1.5), 2.5))
                     if ex is not None:
                         return self._terminal_from_exit_file(ex, log_path, already_settled=True)
-                self.terminal = {
-                    "reason": "PROCESS_EXITED_FAILED",
-                    "exit_code": 1,
-                    "proc_exit_code": None,
-                    "sid": self.sid,
-                    "log_path": log_path,
-                    "last_msg": None,
-                    "diagnostic": {"pid": self.tracked_pid, "stdout_tail": _read_job_stdout_tail(self.job_meta)},
-                }
-                return self.terminal
+                return self._finish("PROCESS_EXITED_FAILED", 1, log_path, diagnostic={"pid": self.tracked_pid, "stdout_tail": _read_job_stdout_tail(self.job_meta)})
 
         # Activity trackers
         activity_detected = False
         if cur_size != self.last_size or cur_event_ts != self.last_event_ts:
-            self.last_size = cur_size
-            self.last_event_ts = cur_event_ts
-            activity_detected = True
+            self.last_size, self.last_event_ts, activity_detected = cur_size, cur_event_ts, True
         if now_mono - self.last_git_check_mono >= 1.0:
             self.last_git_check_mono = now_mono
             cur_git_sig = (git_head_short(self.workdir), tuple(git_status_short(self.workdir)))
             if cur_git_sig != self.last_git_sig:
-                self.last_git_sig = cur_git_sig
-                activity_detected = True
+                self.last_git_sig, activity_detected = cur_git_sig, True
         if self.tracked_pid and pid_alive and _has_active_child_process(self.tracked_pid):
             activity_detected = True
         if activity_detected:
             self.last_activity_mono = now_mono
-
         if self.stall_timeout > 0 and (now_mono - self.last_activity_mono) >= int(self.stall_timeout):
-            self.terminal = {
-                "reason": "STALLED",
-                "exit_code": 2,
-                "proc_exit_code": None,
-                "sid": self.sid,
-                "log_path": log_path,
-                "last_msg": None,
-                "diagnostic": {
-                    "idle_sec": round(now_mono - self.last_activity_mono, 1),
-                    "pid": self.tracked_pid,
-                    "pid_alive": pid_alive,
-                    "last_event_ts": self.last_event_ts,
+            return self._finish(
+                "STALLED", 2, log_path,
+                diagnostic={
+                    "idle_sec": round(now_mono - self.last_activity_mono, 1), "pid": self.tracked_pid,
+                    "pid_alive": pid_alive, "last_event_ts": self.last_event_ts,
                 },
-            }
-            return self.terminal
+            )
         return None
 
 
@@ -17538,46 +13671,19 @@ def _attempt_watch_failover(
         )
     )
 
-    if same_provider_downgrade:
-        fo_res = _execute_failover(
-            repo=repo,
-            run_dir=run_dir,
-            manifest=cur_manifest,
-            old_job=job,
-            harness=harness,
-            workdir=tracker.workdir,
-            session_id=res.get("sid") or tracker.sid,
-            to_provider_spec=cur_prov_id,
-            reason=f"Tier-1 resume 不兼容，同上游降级为断点交接 ({res['reason']})",
-            recovery_mode="checkpoint",
-            resume_probe_seconds=0.0,
-            max_failovers=max_fo,
-            use_tmux=use_tmux,
-            tmux_sess=tmux_sess,
-            same_provider_downgrade=True,
-            cli_fallback=cli_fb,
-            extra_diagnostic_tail=diag_txt,
-        )
-    else:
-        fo_res = _execute_failover(
-            repo=repo,
-            run_dir=run_dir,
-            manifest=cur_manifest,
-            old_job=job,
-            harness=harness,
-            workdir=tracker.workdir,
-            session_id=res.get("sid") or tracker.sid,
-            to_provider_spec="",
-            reason=f"watch 自动故障转移 ({res['reason']})",
-            recovery_mode=rec_mode,
-            resume_probe_seconds=probe_sec,
-            max_failovers=max_fo,
-            use_tmux=use_tmux,
-            tmux_sess=tmux_sess,
-            same_provider_downgrade=False,
-            cli_fallback=cli_fb,
-            extra_diagnostic_tail=diag_txt,
-        )
+    fo_res = _execute_failover(
+        repo=repo, run_dir=run_dir, manifest=cur_manifest, old_job=job, harness=harness,
+        workdir=tracker.workdir, session_id=res.get("sid") or tracker.sid,
+        to_provider_spec=cur_prov_id if same_provider_downgrade else "",
+        reason=(
+            f"Tier-1 resume 不兼容，同上游降级为断点交接 ({res['reason']})"
+            if same_provider_downgrade else f"watch 自动故障转移 ({res['reason']})"
+        ),
+        recovery_mode="checkpoint" if same_provider_downgrade else rec_mode,
+        resume_probe_seconds=0.0 if same_provider_downgrade else probe_sec,
+        max_failovers=max_fo, use_tmux=use_tmux, tmux_sess=tmux_sess,
+        same_provider_downgrade=same_provider_downgrade, cli_fallback=cli_fb, extra_diagnostic_tail=diag_txt,
+    )
 
     if not fo_res.get("ok"):
         failover_history.append(
@@ -17740,11 +13846,43 @@ def cmd_watch(args: argparse.Namespace) -> int:
     base = manifest.get("base_commit") or "" if manifest else ""
 
     def _repo_commits(target_dir: Path) -> list[str]:
-        if base and base != "NO_GIT":
-            rc, out_c, _ = run_git(target_dir, ["log", f"{base}..HEAD", "--oneline"])
-            if rc == 0 and out_c:
-                return out_c.splitlines()
-        return []
+        return _commits_since_base(target_dir, repo, base)
+
+    def _keep_runtime_for(res_obj: dict[str, Any]) -> bool:
+        diag = res_obj.get("diagnostic") or {}
+        return bool(
+            res_obj["reason"] == "BLOCKED_OR_FAILED"
+            and (diag.get("agent_entry", {}).get("state") == "blocked" or diag.get("reason") == "unverified_claude_bg_launch_identity")
+        )
+
+    def _sync_terminal_delivery(
+        tr: _WatchTarget, res_obj: dict[str, Any], commits_list: list[str], *, model_val: str
+    ) -> tuple[dict[str, Any], bool]:
+        is_consult = bool(((tr.job_meta or {}).get("mode") == "consult") or str(tr.job_id or "").startswith("consult-"))
+        if not (args.sync_ledger and not is_consult and res_obj["reason"] == "COMPLETED" and run_dir is not None):
+            return res_obj, False
+        synced_ok = _sync_watch_delivery(
+            repo, run_dir, tr.harness, sid=res_obj["sid"], model=model_val, log_path=res_obj["log_path"],
+            last_msg=res_obj["last_msg"], commits_since_base=commits_list, workdir=tr.workdir, job_id=tr.job_id,
+        )
+        if not synced_ok and tr.job_id:
+            cur_j = _find_job_in_manifest(load_manifest(run_dir), tr.job_id)
+            st_after = str((cur_j or {}).get("status") or "").upper()
+            if st_after and st_after != "COMPLETED":
+                res_obj = _apply_authoritative_watch_terminal(res_obj, {"finalized": True, "effective_reason": st_after})
+        return res_obj, synced_ok
+
+    def _sync_exit_policy(reason_val: str, *, harness_name: str, job_id_val: str, diagnostic: Any, last_msg: Any) -> dict[str, Any]:
+        return v2_cli.sync_watch_exit_policy(
+            repo, run_dir, reason=reason_val, harness=harness_name, job_id=job_id_val,
+            diagnostic=diagnostic, last_msg=last_msg,
+            auto_escalate=bool(getattr(args, "auto_escalate", False)),
+            notify=bool(getattr(args, "notify", False)),
+            helpers={
+                "manifest_lock": _manifest_lock, "load_manifest": load_manifest,
+                "save_manifest": save_manifest, "append_event": append_event, "git_head_full": git_head_full,
+            },
+        )
 
     if is_wave_mode:
         if not manifest:
@@ -17752,16 +13890,9 @@ def cmd_watch(args: argparse.Namespace) -> int:
         wave_jobs = _select_wave_jobs(manifest, args, repo=repo)
         if not wave_jobs:
             out = {
-                "ok": True,
-                "reason": "NO_ACTIVE_JOBS",
-                "wave": wave_arg or "-",
-                "total": 0,
-                "completed_count": 0,
-                "failed_count": 0,
-                "stalled_count": 0,
-                "timeout_count": 0,
-                "jobs": [],
-                "dialogue_md": str(run_dir / DIALOGUE_FILE) if run_dir else "",
+                "ok": True, "reason": "NO_ACTIVE_JOBS", "wave": wave_arg or "-", "total": 0,
+                "completed_count": 0, "failed_count": 0, "stalled_count": 0, "timeout_count": 0,
+                "jobs": [], "dialogue_md": str(run_dir / DIALOGUE_FILE) if run_dir else "",
             }
             print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else "[watch:NO_ACTIVE_JOBS]")
             return 0
@@ -17786,41 +13917,20 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 commits_j = _repo_commits(tr.workdir)
                 if res["reason"] != "COMPLETED" and getattr(args, "auto_failover", False):
                     next_tr, is_exh = _attempt_watch_failover(
-                        repo=repo,
-                        run_dir=run_dir,
-                        tracker=tr,
-                        res=res,
-                        commits_since_base=commits_j,
-                        args=args,
-                        failover_history=wave_failover_history,
+                        repo=repo, run_dir=run_dir, tracker=tr, res=res,
+                        commits_since_base=commits_j, args=args, failover_history=wave_failover_history,
                     )
                     if next_tr is not None:
-                        trackers[idx_t] = next_tr
-                        all_done = False
+                        trackers[idx_t], all_done = next_tr, False
                         continue
                     if is_exh:
                         wave_failover_exhausted = True
 
                 upd_wave = _update_job_terminal_state(
-                    repo,
-                    run_dir,
-                    tr.job_id,
-                    reason=res["reason"],
-                    sid=res["sid"],
-                    log_path=res["log_path"],
-                    exit_code=res.get("proc_exit_code"),
-                    last_msg=res.get("last_msg"),
-                    keep_runtime=bool(
-                        res["reason"] == "BLOCKED_OR_FAILED"
-                        and (
-                            (res.get("diagnostic") or {}).get("agent_entry", {}).get("state") == "blocked"
-                            or (res.get("diagnostic") or {}).get("reason") == "unverified_claude_bg_launch_identity"
-                        )
-                    ),
+                    repo, run_dir, tr.job_id, reason=res["reason"], sid=res["sid"], log_path=res["log_path"],
+                    exit_code=res.get("proc_exit_code"), last_msg=res.get("last_msg"), keep_runtime=_keep_runtime_for(res),
                 )
                 if res["reason"] == "COMPLETED" and not upd_wave.get("finalized", True):
-                    # Invariant (#3): cmux job could not yet confirm idle/claim release; retry while time remains
-                    # or leave for TIMEOUT handling (NEVER falsely emit COMPLETED while writer lock is still held!).
                     tr.terminal = None
                     if time.monotonic() < overall_deadline:
                         all_done = False
@@ -17828,53 +13938,20 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 res = _apply_authoritative_watch_terminal(
                     res, upd_wave, repo=repo, manifest=(load_manifest(run_dir) if run_dir else manifest)
                 )
-                synced_j = False
-                is_consult_j = bool(
-                    ((tr.job_meta or {}).get("mode") == "consult") or str(tr.job_id or "").startswith("consult-")
-                )
-                if args.sync_ledger and not is_consult_j and res["reason"] == "COMPLETED" and run_dir is not None:
-                    synced_j = _sync_watch_delivery(
-                        repo,
-                        run_dir,
-                        tr.harness,
-                        sid=res["sid"],
-                        model=tr.model,
-                        log_path=res["log_path"],
-                        last_msg=res["last_msg"],
-                        commits_since_base=commits_j,
-                        workdir=tr.workdir,
-                        job_id=tr.job_id,
-                    )
-                    if not synced_j and tr.job_id:
-                        cur_jw_after = _find_job_in_manifest(load_manifest(run_dir), tr.job_id)
-                        if cur_jw_after is not None:
-                            st_w_after = str(cur_jw_after.get("status") or "").upper()
-                            if st_w_after and st_w_after != "COMPLETED":
-                                res = _apply_authoritative_watch_terminal(res, {"finalized": True, "effective_reason": st_w_after})
+                res, synced_j = _sync_terminal_delivery(tr, res, commits_j, model_val=tr.model)
                 results_by_id[tr.job_id] = {
-                    "job_id": tr.job_id,
-                    "harness": tr.harness,
-                    "workdir": str(tr.workdir),
-                    "reason": res["reason"],
-                    "exit_code": res["exit_code"],
-                    "session_id": res["sid"],
-                    "elapsed_sec": elapsed_j,
-                    "synced_to_ledger": synced_j,
-                    "commits_since_base": commits_j,
+                    "job_id": tr.job_id, "harness": tr.harness, "workdir": str(tr.workdir),
+                    "reason": res["reason"], "exit_code": res["exit_code"], "session_id": res["sid"],
+                    "elapsed_sec": elapsed_j, "synced_to_ledger": synced_j, "commits_since_base": commits_j,
                     "last_assistant_message": pf.redact_secrets_in_obj(res["last_msg"]),
                     "diagnostic": pf.redact_secrets_in_obj(res["diagnostic"]),
                 }
-                print(
-                    f"[wave-watch] {tr.job_id} ({tr.harness}) -> {res['reason']} ({elapsed_j}s)",
-                    file=sys.stderr,
-                )
+                print(f"[wave-watch] {tr.job_id} ({tr.harness}) -> {res['reason']} ({elapsed_j}s)", file=sys.stderr)
                 if getattr(args, "fail_fast", False) and res["reason"] != "COMPLETED":
                     all_done = True
                     break
 
-            if all_done or len(results_by_id) >= len(trackers):
-                break
-            if time.monotonic() >= overall_deadline:
+            if all_done or len(results_by_id) >= len(trackers) or time.monotonic() >= overall_deadline:
                 break
             time.sleep(poll_interval)
 
@@ -17882,27 +13959,15 @@ def cmd_watch(args: argparse.Namespace) -> int:
             if tr.job_id not in results_by_id:
                 status_left = "TIMEOUT" if time.monotonic() >= overall_deadline else "STILL_RUNNING"
                 res_left: dict[str, Any] = {
-                    "job_id": tr.job_id,
-                    "harness": tr.harness,
-                    "workdir": str(tr.workdir),
-                    "reason": status_left,
-                    "exit_code": 124 if status_left == "TIMEOUT" else 1,
-                    "session_id": tr.sid,
-                    "elapsed_sec": round(time.monotonic() - tr.start_mono, 2),
-                    "synced_to_ledger": False,
-                    "commits_since_base": _repo_commits(tr.workdir),
-                    "last_assistant_message": None,
-                    "diagnostic": {"pid": tr.tracked_pid},
+                    "job_id": tr.job_id, "harness": tr.harness, "workdir": str(tr.workdir),
+                    "reason": status_left, "exit_code": 124 if status_left == "TIMEOUT" else 1,
+                    "session_id": tr.sid, "elapsed_sec": round(time.monotonic() - tr.start_mono, 2),
+                    "synced_to_ledger": False, "commits_since_base": _repo_commits(tr.workdir),
+                    "last_assistant_message": None, "diagnostic": {"pid": tr.tracked_pid},
                 }
                 if status_left == "TIMEOUT" and tr.job_id:
                     upd_to_w = _update_job_terminal_state(
-                        repo,
-                        run_dir,
-                        tr.job_id,
-                        reason="TIMEOUT",
-                        sid=tr.sid,
-                        log_path=None,
-                        keep_runtime=True,
+                        repo, run_dir, tr.job_id, reason="TIMEOUT", sid=tr.sid, log_path=None, keep_runtime=True,
                     )
                     res_left = _apply_authoritative_watch_terminal(
                         res_left, upd_to_w, repo=repo, manifest=(load_manifest(run_dir) if run_dir else manifest)
@@ -17915,8 +13980,6 @@ def cmd_watch(args: argparse.Namespace) -> int:
         completed_cnt = sum(1 for r in ordered if r["reason"] == "COMPLETED")
         stalled_cnt = sum(1 for r in ordered if r["reason"] == "STALLED")
         timeout_cnt = sum(1 for r in ordered if r["reason"] == "TIMEOUT")
-        # Invariant (#4): EVERY non-COMPLETED/STALLED/TIMEOUT outcome (STOPPED, CANCELLED, STOP_FAILED,
-        # FAILOVER_SWITCHED, BLOCKED_OR_FAILED, PROCESS_EXITED_FAILED, STILL_RUNNING) is a wave failure!
         failed_cnt = sum(1 for r in ordered if r["reason"] not in ("COMPLETED", "STALLED", "TIMEOUT"))
 
         if completed_cnt == len(ordered):
@@ -17931,48 +13994,26 @@ def cmd_watch(args: argparse.Namespace) -> int:
         refreshed = load_manifest(run_dir) if run_dir else manifest
         sess = default_tmux_session_name(refreshed, repo)
         sock = (os.environ.get(TMUX_SOCKET_ENV) or "").strip()
-        sock_flag = f"-L {sock} " if sock else ""
-        summary_out = {
-            "ok": overall_reason == "WAVE_COMPLETED",
-            "reason": overall_reason,
-            "wave": wave_arg or "-",
-            "total": len(ordered),
-            "completed_count": completed_cnt,
-            "failed_count": failed_cnt,
-            "stalled_count": stalled_cnt,
-            "timeout_count": timeout_cnt,
-            "elapsed_sec": round(time.monotonic() - wave_start, 2),
-            "jobs": ordered,
-            "tmux_session": sess,
-            "tmux_attach_cmd": f"tmux {sock_flag}attach -t {sess}",
+        summary_out: dict[str, Any] = {
+            "ok": overall_reason == "WAVE_COMPLETED", "reason": overall_reason, "wave": wave_arg or "-",
+            "total": len(ordered), "completed_count": completed_cnt, "failed_count": failed_cnt,
+            "stalled_count": stalled_cnt, "timeout_count": timeout_cnt,
+            "elapsed_sec": round(time.monotonic() - wave_start, 2), "jobs": ordered,
+            "tmux_session": sess, "tmux_attach_cmd": f"tmux {f'-L {sock} ' if sock else ''}attach -t {sess}",
             "dialogue_md": str(run_dir / DIALOGUE_FILE) if run_dir else "",
         }
         if wave_failover_history:
             summary_out["failover_history"] = wave_failover_history
         if wave_failover_exhausted:
             summary_out["failover_exhausted"] = True
-        wave_ep_sync = v2_cli.sync_watch_exit_policy(
-            repo,
-            run_dir,
-            reason=overall_reason,
-            harness="wave",
-            job_id=wave_arg or "wave",
-            diagnostic={"failed": failed_cnt, "stalled": stalled_cnt, "timeout": timeout_cnt},
-            last_msg=None,
-            auto_escalate=bool(getattr(args, "auto_escalate", False)),
-            notify=bool(getattr(args, "notify", False)),
-            helpers={
-                "manifest_lock": _manifest_lock,
-                "load_manifest": load_manifest,
-                "save_manifest": save_manifest,
-                "append_event": append_event,
-                "git_head_full": git_head_full,
-            },
+        wave_ep_sync = _sync_exit_policy(
+            overall_reason, harness_name="wave", job_id_val=wave_arg or "wave",
+            diagnostic={"failed": failed_cnt, "stalled": stalled_cnt, "timeout": timeout_cnt}, last_msg=None,
         )
         if wave_ep_sync and wave_ep_sync.get("exit_decision"):
             summary_out["exit_decision"] = wave_ep_sync["exit_decision"]
         if args.json:
-            print(json.dumps(summary_out, ensure_ascii=False, indent=2))
+            _emit_json(summary_out)
         else:
             print(f"[watch:{overall_reason}] total={len(ordered)} ok={completed_cnt} failed={failed_cnt} stalled={stalled_cnt} timeout={timeout_cnt}")
         return exit_code
@@ -17986,8 +14027,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
         if not latest_job:
             raise ValueError(f"Job not found: {job_id_arg}")
         tracker = _build_tracker_from_job(repo, manifest, latest_job, args, overall_deadline=overall_deadline, run_dir=run_dir)
-        harness = tracker.harness
-        workdir = tracker.workdir
+        harness, workdir = tracker.harness, tracker.workdir
     else:
         harness = (args.harness or "").strip()
         if not harness:
@@ -17999,18 +14039,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
             if explicit_watch_sid:
                 latest_job = _find_matching_manifest_job(manifest, harness=harness, sid=explicit_watch_sid)
             else:
-                matching_jobs = [
-                    j for j in (manifest.get("jobs") or []) if isinstance(j, dict) and j.get("harness") == harness
-                ]
+                matching_jobs = [j for j in (manifest.get("jobs") or []) if isinstance(j, dict) and j.get("harness") == harness]
                 latest_job = matching_jobs[-1] if matching_jobs else None
-        # Invariant (#5): when watch matches a specific job (e.g. a worktree job via --session-id),
-        # ALWAYS bind tracker/failover workdir to that job's workdir and reject conflicting explicit --workdir!
         if latest_job is not None and str(latest_job.get("workdir") or "").strip():
             matched_job_wd = Path(str(latest_job["workdir"])).resolve()
             if explicit_wd_raw and not _same_physical_dir(workdir, matched_job_wd):
-                raise ValueError(
-                    f"Conflicting matched job ({latest_job.get('job_id')}: workdir={matched_job_wd}) and --workdir ({workdir})"
-                )
+                raise ValueError(f"Conflicting matched job ({latest_job.get('job_id')}: workdir={matched_job_wd}) and --workdir ({workdir})")
             workdir = matched_job_wd
         if args.since_epoch > 0:
             effective_since = float(args.since_epoch)
@@ -18021,31 +14055,18 @@ def cmd_watch(args: argparse.Namespace) -> int:
         if explicit_watch_sid:
             sid = explicit_watch_sid
         elif latest_job is not None:
-            # Invariant (#5): when tracking a specific job entry, NEVER inherit another session (e.g. consult)
-            # from the global manifest.sessions[harness] slot!
             sid = str(latest_job.get("session_id") or "").strip()
-        elif args.since_epoch > 0:
+        elif args.since_epoch > 0 or not manifest:
             sid = ""
-        elif manifest:
-            sid = str(manifest.get("sessions", {}).get(harness, {}).get("session_id") or "")
         else:
-            sid = ""
-        bg_id = str(latest_job.get("bg_id") or "") if latest_job else ""
-        tracked_pid = int(args.pid or (latest_job.get("pid") if latest_job and latest_job.get("pid") else 0))
+            sid = str(manifest.get("sessions", {}).get(harness, {}).get("session_id") or "")
         tracker = _WatchTarget(
-            repo=repo,
-            workdir=workdir,
-            harness=harness,
-            sid=sid,
-            bg_id=bg_id,
-            tracked_pid=tracked_pid,
-            effective_since=effective_since,
-            job_meta=latest_job,
-            settle_sec=settle_sec,
-            stall_timeout=int(args.stall_timeout),
-            overall_deadline=overall_deadline,
-            manifest=manifest,
-            run_dir=run_dir,
+            repo=repo, workdir=workdir, harness=harness, sid=sid,
+            bg_id=str(latest_job.get("bg_id") or "") if latest_job else "",
+            tracked_pid=int(args.pid or (latest_job.get("pid") if latest_job and latest_job.get("pid") else 0)),
+            effective_since=effective_since, job_meta=latest_job, settle_sec=settle_sec,
+            stall_timeout=int(args.stall_timeout), overall_deadline=overall_deadline,
+            manifest=manifest, run_dir=run_dir,
         )
 
     failover_history: list[dict[str, Any]] = []
@@ -18058,142 +14079,67 @@ def cmd_watch(args: argparse.Namespace) -> int:
             commits_since_base = _repo_commits(workdir)
             if res["reason"] != "COMPLETED" and getattr(args, "auto_failover", False):
                 next_tracker, is_exh = _attempt_watch_failover(
-                    repo=repo,
-                    run_dir=run_dir,
-                    tracker=tracker,
-                    res=res,
-                    commits_since_base=commits_since_base,
-                    args=args,
-                    failover_history=failover_history,
+                    repo=repo, run_dir=run_dir, tracker=tracker, res=res,
+                    commits_since_base=commits_since_base, args=args, failover_history=failover_history,
                 )
                 if next_tracker is not None:
-                    tracker = next_tracker
-                    latest_job = tracker.job_meta
-                    workdir = tracker.workdir
+                    tracker, latest_job, workdir = next_tracker, next_tracker.job_meta, next_tracker.workdir
                     continue
                 if is_exh:
                     failover_exhausted = True
 
             if latest_job and latest_job.get("job_id"):
                 upd_single = _update_job_terminal_state(
-                    repo,
-                    run_dir,
-                    str(latest_job["job_id"]),
-                    reason=res["reason"],
-                    sid=res["sid"],
-                    log_path=res["log_path"],
-                    exit_code=res.get("proc_exit_code"),
-                    last_msg=res.get("last_msg"),
-                    keep_runtime=bool(
-                        res["reason"] == "BLOCKED_OR_FAILED"
-                        and (
-                            (res.get("diagnostic") or {}).get("agent_entry", {}).get("state") == "blocked"
-                            or (res.get("diagnostic") or {}).get("reason") == "unverified_claude_bg_launch_identity"
-                        )
-                    ),
+                    repo, run_dir, str(latest_job["job_id"]), reason=res["reason"], sid=res["sid"],
+                    log_path=res["log_path"], exit_code=res.get("proc_exit_code"), last_msg=res.get("last_msg"),
+                    keep_runtime=_keep_runtime_for(res),
                 )
                 if res["reason"] == "COMPLETED" and not upd_single.get("finalized", True):
-                    # Invariant (#3): cmux job could not yet confirm idle/claim release; retry while time remains
-                    # or exit TIMEOUT with job in `COMPLETING` (NEVER return COMPLETED while holding writer lock!).
                     if time.monotonic() < overall_deadline:
                         tracker.terminal = None
                         time.sleep(min(poll_interval, max(0.05, overall_deadline - time.monotonic())))
                         continue
-                    res = dict(res)
-                    res["reason"] = "TIMEOUT"
-                    res["exit_code"] = 124
-                    res["diagnostic"] = {
-                        "detail": (
-                            "cmux completion could not confirm session idle/claim release "
-                            f"(worker_liveness={upd_single.get('worker_liveness')})"
-                        )
+                    res = {
+                        **res, "reason": "TIMEOUT", "exit_code": 124,
+                        "diagnostic": {
+                            "detail": f"cmux completion could not confirm session idle/claim release (worker_liveness={upd_single.get('worker_liveness')})"
+                        },
                     }
                 else:
                     res = _apply_authoritative_watch_terminal(
                         res, upd_single, repo=repo, manifest=(load_manifest(run_dir) if run_dir else manifest)
                     )
             model = (
-                str(latest_job.get("model") or "")
-                if latest_job
-                else ""
+                str(latest_job.get("model") or "") if latest_job else ""
             ) or (
-                str(manifest.get("sessions", {}).get(harness, {}).get("model") or "")
-                or str((manifest.get("roster") or {}).get("executor", {}).get("model") or "")
+                (str(manifest.get("sessions", {}).get(harness, {}).get("model") or "")
+                 or str((manifest.get("roster") or {}).get("executor", {}).get("model") or ""))
                 if manifest else ""
             )
-            synced = False
-            is_consult_single = bool(
-                ((latest_job or {}).get("mode") == "consult") or str(tracker.job_id or "").startswith("consult-")
+            res, synced = _sync_terminal_delivery(tracker, res, commits_since_base, model_val=model)
+            cp_file = str((latest_job or {}).get("checkpoint_file") or "") or (
+                str(failover_history[-1].get("checkpoint_md") or "") if failover_history else ""
             )
-            if args.sync_ledger and not is_consult_single and res["reason"] == "COMPLETED" and run_dir is not None:
-                synced = _sync_watch_delivery(
-                    repo,
-                    run_dir,
-                    harness,
-                    sid=res["sid"],
-                    model=model,
-                    log_path=res["log_path"],
-                    last_msg=res["last_msg"],
-                    commits_since_base=commits_since_base,
-                    workdir=workdir,
-                    job_id=tracker.job_id,
-                )
-                if not synced and tracker.job_id:
-                    cur_j_after = _find_job_in_manifest(load_manifest(run_dir), tracker.job_id)
-                    if cur_j_after is not None:
-                        st_after = str(cur_j_after.get("status") or "").upper()
-                        if st_after and st_after != "COMPLETED":
-                            res = _apply_authoritative_watch_terminal(res, {"finalized": True, "effective_reason": st_after})
-            cp_file = str((latest_job or {}).get("checkpoint_file") or "")
-            if not cp_file and failover_history:
-                cp_file = str(failover_history[-1].get("checkpoint_md") or "")
-            single_ep_sync = v2_cli.sync_watch_exit_policy(
-                repo,
-                run_dir,
-                reason=res["reason"],
-                harness=harness,
-                job_id=tracker.job_id,
-                diagnostic=res["diagnostic"],
-                last_msg=res["last_msg"],
-                auto_escalate=bool(getattr(args, "auto_escalate", False)),
-                notify=bool(getattr(args, "notify", False)),
-                helpers={
-                    "manifest_lock": _manifest_lock,
-                    "load_manifest": load_manifest,
-                    "save_manifest": save_manifest,
-                    "append_event": append_event,
-                    "git_head_full": git_head_full,
-                },
+            single_ep_sync = _sync_exit_policy(
+                res["reason"], harness_name=harness, job_id_val=tracker.job_id,
+                diagnostic=res["diagnostic"], last_msg=res["last_msg"],
             )
             single_diag = dict(res["diagnostic"]) if isinstance(res["diagnostic"], dict) else ({"detail": res["diagnostic"]} if res["diagnostic"] else {})
             if single_ep_sync and single_ep_sync.get("exit_decision"):
                 single_diag["exit_decision"] = single_ep_sync["exit_decision"]
             return _emit_watch_result(
-                reason=res["reason"],
-                exit_code=res["exit_code"],
-                harness=harness,
-                repo=repo,
-                run_dir=run_dir,
-                manifest=manifest,
-                sid=res["sid"],
-                elapsed_sec=time.monotonic() - single_start_mono,
-                synced=synced,
-                commits_since_base=commits_since_base,
-                last_msg=res["last_msg"],
-                diagnostic=single_diag or res["diagnostic"],
-                as_json=bool(args.json),
-                workdir=workdir,
-                job_id=tracker.job_id,
-                failover_history=failover_history,
-                failover_exhausted=failover_exhausted,
-                checkpoint_file=cp_file,
+                reason=res["reason"], exit_code=res["exit_code"], harness=harness, repo=repo, run_dir=run_dir,
+                manifest=manifest, sid=res["sid"], elapsed_sec=time.monotonic() - single_start_mono, synced=synced,
+                commits_since_base=commits_since_base, last_msg=res["last_msg"],
+                diagnostic=single_diag or res["diagnostic"], as_json=bool(args.json), workdir=workdir,
+                job_id=tracker.job_id, failover_history=failover_history,
+                failover_exhausted=failover_exhausted, checkpoint_file=cp_file,
             )
 
         if time.monotonic() >= overall_deadline:
             commits_since_base = _repo_commits(workdir)
             to_res: dict[str, Any] = {
-                "reason": "TIMEOUT",
-                "exit_code": 124,
+                "reason": "TIMEOUT", "exit_code": 124,
                 "diagnostic": {
                     "pid": tracker.tracked_pid,
                     "pid_alive": is_pid_alive(tracker.tracked_pid) if tracker.tracked_pid else False,
@@ -18202,52 +14148,22 @@ def cmd_watch(args: argparse.Namespace) -> int:
             }
             if latest_job and latest_job.get("job_id"):
                 upd_to_s = _update_job_terminal_state(
-                    repo,
-                    run_dir,
-                    str(latest_job["job_id"]),
-                    reason="TIMEOUT",
-                    sid=tracker.sid,
-                    log_path=None,
-                    keep_runtime=True,
+                    repo, run_dir, str(latest_job["job_id"]), reason="TIMEOUT", sid=tracker.sid,
+                    log_path=None, keep_runtime=True,
                 )
                 to_res = _apply_authoritative_watch_terminal(to_res, upd_to_s)
-            to_ep_sync = v2_cli.sync_watch_exit_policy(
-                repo,
-                run_dir,
-                reason=to_res["reason"],
-                harness=harness,
-                job_id=tracker.job_id,
-                diagnostic=to_res.get("diagnostic"),
-                last_msg=None,
-                auto_escalate=bool(getattr(args, "auto_escalate", False)),
-                notify=bool(getattr(args, "notify", False)),
-                helpers={
-                    "manifest_lock": _manifest_lock,
-                    "load_manifest": load_manifest,
-                    "save_manifest": save_manifest,
-                    "append_event": append_event,
-                    "git_head_full": git_head_full,
-                },
+            to_ep_sync = _sync_exit_policy(
+                to_res["reason"], harness_name=harness, job_id_val=tracker.job_id,
+                diagnostic=to_res.get("diagnostic"), last_msg=None,
             )
             to_diag = dict(to_res.get("diagnostic") or {})
             if to_ep_sync and to_ep_sync.get("exit_decision"):
                 to_diag["exit_decision"] = to_ep_sync["exit_decision"]
             return _emit_watch_result(
-                reason=to_res["reason"],
-                exit_code=to_res["exit_code"],
-                harness=harness,
-                repo=repo,
-                run_dir=run_dir,
-                manifest=manifest,
-                sid=tracker.sid,
-                elapsed_sec=time.monotonic() - tracker.start_mono,
-                synced=False,
-                commits_since_base=commits_since_base,
-                last_msg=None,
-                diagnostic=to_diag,
-                as_json=bool(args.json),
-                workdir=workdir,
-                job_id=tracker.job_id,
+                reason=to_res["reason"], exit_code=to_res["exit_code"], harness=harness, repo=repo, run_dir=run_dir,
+                manifest=manifest, sid=tracker.sid, elapsed_sec=time.monotonic() - tracker.start_mono, synced=False,
+                commits_since_base=commits_since_base, last_msg=None, diagnostic=to_diag,
+                as_json=bool(args.json), workdir=workdir, job_id=tracker.job_id,
             )
         time.sleep(poll_interval)
 
@@ -18579,94 +14495,93 @@ def _is_cm_blank_line(raw_no_eol: str) -> bool:
     return raw_no_eol.strip(" \t") == ""
 
 
-def _compute_top_level_markdown_mask(lines: list[str]) -> list[bool]:
-    """Return per-line boolean mask: True ONLY for top-level Markdown lines outside ALL containers/code/HTML/comments.
+_MD_LIST_MARKER_RE = re.compile(r"^([-*+]|\d{1,9}[.)])([ \t]+|$)", re.ASCII)
+_MD_OPEN_FENCE_RE = re.compile(r"^(`{3,}|~{3,})(.*)$", re.ASCII)
+_MD_HTML_T1_RE = re.compile(r"^<(pre|script|style|textarea)(?:[ \t>]|$)", re.IGNORECASE | re.ASCII)
+_MD_HTML_T3_RE = re.compile(r"^<\?", re.ASCII)
+_MD_HTML_T4_RE = re.compile(r"^<![A-Za-z]", re.ASCII)
+_MD_HTML_T5_RE = re.compile(r"^<!\[CDATA\[", re.ASCII)
+_MD_HTML_T6_RE = re.compile(
+    r"^</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|"
+    r"dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|"
+    r"h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|"
+    r"ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|"
+    r"title|tr|track|ul)(?:[ \t/>]|$)",
+    re.IGNORECASE | re.ASCII,
+)
+_MD_HTML_T7_RE = re.compile(
+    r"^(?:<[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*"
+    r"(?:[ \t]*=[ \t]*(?:[^ \t\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*[ \t]*/?>"
+    r"|</[A-Za-z][A-Za-z0-9-]*[ \t]*>)[ \t]*$",
+    re.ASCII,
+)
+_MD_ATX_RE = re.compile(r"^#{1,6}(?:[ \t]|$)", re.ASCII)
+_MD_THEMATIC_RE = re.compile(r"^(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$", re.ASCII)
+_MD_SETEXT_RE = re.compile(r"^(?:=+|-+)[ \t]*$", re.ASCII)
+_MD_INLINE_CODE_RE = re.compile(r"(`+).*?\1")
+_MD_TITLE_CLOSERS = {'"': '"', "'": "'", "(": ")"}
+_MD_RAW_HTML_OPENERS = (
+    (_MD_HTML_T3_RE, 2, "?>", re.compile(r"\?>")),
+    (_MD_HTML_T5_RE, 9, "]]>", re.compile(r"]]>")),
+    (_MD_HTML_T4_RE, 2, ">", re.compile(r">")),
+)
 
-    Invariant (#5/#7/#14): tracks CommonMark list-item continuation indentation columns, blockquotes (`>`),
-    relative-indented fenced code blocks (`` ``` `` / `~~~`), relative-indented 4-column code blocks (with
-    4-column tab stops), CommonMark raw HTML blocks (Type 1 `<pre>`/`<script>`/`<style>`/`<textarea>`,
-    Type 2 `<!-- ... -->`, Type 3 `<? ... ?>`, Type 4 `<![A-Z]...>`, Type 5 `<![CDATA[...]]>`,
-    Type 6 block HTML tags like `<details>`/`<div>`/`<table>`, and Type 7 standalone tags like `<span>` until
-    ASCII blank line) plus §4.7 link reference definitions so archived examples are NEVER mistaken for active directives!
-    """
+
+def _md_indent_cols(s: str, start_col: int = 0) -> tuple[int, int]:
+    col, idx = start_col, 0
+    for ch in s:
+        if ch == " ":
+            col += 1
+        elif ch == "\t":
+            col += 4 - (col % 4)
+        else:
+            break
+        idx += 1
+    return col, idx
+
+
+def _md_strip_cols(s: str, target_cols: int) -> tuple[str, int]:
+    col, idx, n = 0, 0, len(s)
+    while idx < n and col < target_cols:
+        ch = s[idx]
+        if ch == " ":
+            col += 1
+        elif ch == "\t":
+            nxt = col + (4 - (col % 4))
+            if nxt > target_cols:
+                return (" " * (nxt - target_cols)) + s[idx + 1 :], target_cols
+            col = nxt
+        else:
+            break
+        idx += 1
+    return s[idx:], col
+
+
+def _md_advance_html_comment(text_seg: str, cur_in_comment: bool) -> bool:
+    seg = text_seg if cur_in_comment else _MD_INLINE_CODE_RE.sub("", text_seg)
+    pos, cur = 0, cur_in_comment
+    while pos < len(seg):
+        needle = "-->" if cur else "<!--"
+        idx = seg.find(needle, pos)
+        if idx < 0:
+            break
+        cur = not cur
+        pos = idx + len(needle)
+    return cur
+
+
+def _compute_top_level_markdown_mask(lines: list[str]) -> list[bool]:
+    """Return per-line boolean mask: True ONLY for top-level Markdown lines outside ALL containers/code/HTML/comments."""
     mask: list[bool] = [False] * len(lines)
     list_cols: list[int] = []
-    in_fence = ""
-    fence_list_depth = 0
-    in_comment = False
-    comment_list_depth = 0
+    in_fence, fence_depth = "", 0
+    in_comment, comment_depth = False, 0
     in_html_raw_close: re.Pattern[str] | None = None
     html_raw_depth = 0
-    in_html_type6 = False
-    html_type6_depth = 0
-    list_marker_re = re.compile(r"^([-*+]|\d{1,9}[.)])([ \t]+|$)", re.ASCII)
-    open_fence_re = re.compile(r"^(`{3,}|~{3,})(.*)$", re.ASCII)
-    html_type1_re = re.compile(r"^<(pre|script|style|textarea)(?:[ \t>]|$)", re.IGNORECASE | re.ASCII)
-    html_type3_re = re.compile(r"^<\?", re.ASCII)
-    html_type4_re = re.compile(r"^<![A-Za-z]", re.ASCII)
-    html_type5_re = re.compile(r"^<!\[CDATA\[", re.ASCII)
-    html_type6_re = re.compile(
-        r"^</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|"
-        r"dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|"
-        r"h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|"
-        r"ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|"
-        r"title|tr|track|ul)(?:[ \t/>]|$)",
-        re.IGNORECASE | re.ASCII,
-    )
-    # CommonMark §4.6 HTML Block Type 7: complete open tag or closing tag alone on a line (cannot interrupt a paragraph)
-    html_type7_re = re.compile(
-        r"^(?:"
-        r"<[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*(?:[ \t]*=[ \t]*(?:[^ \t\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*[ \t]*/?>"
-        r"|</[A-Za-z][A-Za-z0-9-]*[ \t]*>"
-        r")[ \t]*$",
-        re.ASCII,
-    )
-    atx_heading_re = re.compile(r"^#{1,6}(?:[ \t]|$)", re.ASCII)
-    thematic_break_re = re.compile(r"^(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$", re.ASCII)
-    setext_underline_re = re.compile(r"^(?:=+|-+)[ \t]*$", re.ASCII)
-    prev_was_paragraph = False
+    in_html_t6, html_t6_depth = False, 0
+    prev_was_para = False
 
-    def _indent_cols(s: str, start_col: int = 0) -> tuple[int, int]:
-        col = start_col
-        idx = 0
-        for ch in s:
-            if ch == " ":
-                col += 1
-                idx += 1
-            elif ch == "\t":
-                col += 4 - (col % 4)
-                idx += 1
-            else:
-                break
-        return col, idx
-
-    def _strip_cols(s: str, target_cols: int) -> tuple[str, int]:
-        col = 0
-        idx = 0
-        n = len(s)
-        while idx < n and col < target_cols:
-            ch = s[idx]
-            if ch == " ":
-                col += 1
-                idx += 1
-            elif ch == "\t":
-                nxt = col + (4 - (col % 4))
-                if nxt > target_cols:
-                    rem_spaces = nxt - target_cols
-                    return (" " * rem_spaces) + s[idx + 1 :], target_cols
-                col = nxt
-                idx += 1
-            else:
-                break
-        return s[idx:], col
-
-    def _match_commonmark_link_ref_def(start_idx: int, container_col_cur: int, first_rest: str) -> int:
-        """Exact CommonMark 0.31.2 §4.7 link reference definition parser starting at `start_idx`.
-
-        Handles multiline labels (up to 999 chars), backslash escapes (`\\]`, `\\[`, `\\\\`),
-        pointy/balanced-paren destinations, multiline quoted/parenthesized titles (`"..."`, `'...'`, `(...)`),
-        and exact §4.7 next-line title backtracking. Returns number of lines consumed (>= 1), or 0 if invalid.
-        """
+    def _match_link_ref_def(start_idx: int, container_col_cur: int, first_rest: str) -> int:
         n_lines = len(lines)
 
         def _get_line(idx: int) -> str | None:
@@ -18678,36 +14593,35 @@ def _compute_top_level_markdown_mask(lines: list[str]) -> list[bool]:
             if _is_cm_blank_line(r):
                 return None
             if container_col_cur > 0:
-                c_ind, _ = _indent_cols(r)
-                if c_ind < container_col_cur:
+                if _md_indent_cols(r)[0] < container_col_cur:
                     return None
-                r, _ = _strip_cols(r, container_col_cur)
+                r, _ = _md_strip_cols(r, container_col_cur)
             return r
+
+        def _skip_ws(s: str, pos: int) -> int:
+            while pos < len(s) and s[pos] in (" ", "\t"):
+                pos += 1
+            return pos
 
         s0 = _get_line(start_idx)
         if s0 is None:
             return 0
-        rcol0, p = _indent_cols(s0, start_col=container_col_cur)
+        rcol0, p = _md_indent_cols(s0, start_col=container_col_cur)
         if (rcol0 - container_col_cur) > 3 or p >= len(s0) or s0[p] != "[":
             return 0
         p += 1
 
-        # 1. Link label: 1..999 chars, >=1 non-ws, no unescaped '['/']', no blank line, followed by ':'
-        cur_idx = start_idx
-        cur_line = s0
-        label_chars = 0
-        has_non_ws = False
-        closed_label = False
+        # 1. Link label (1..999 chars, >=1 non-ws, no unescaped '['/']', followed by ':')
+        cur_idx, cur_line = start_idx, s0
+        label_chars, has_non_ws, closed_label = 0, False, False
         while True:
             while p < len(cur_line):
                 ch = cur_line[p]
                 if ch == "\\":
                     has_non_ws = True
-                    p += 1
-                    label_chars += 1
-                    if p < len(cur_line):
-                        p += 1
-                        label_chars += 1
+                    step = 2 if (p + 1) < len(cur_line) else 1
+                    p += step
+                    label_chars += step
                 elif ch == "[":
                     return 0
                 elif ch == "]":
@@ -18725,32 +14639,21 @@ def _compute_top_level_markdown_mask(lines: list[str]) -> list[bool]:
                 break
             cur_idx += 1
             nxt = _get_line(cur_idx)
-            if nxt is None:
+            if nxt is None or (label_chars := label_chars + 1) > 999:
                 return 0
-            cur_line = nxt
-            p = 0
-            label_chars += 1
-            if label_chars > 999:
-                return 0
-
-        if not has_non_ws or label_chars > 999:
+            cur_line, p = nxt, 0
+        if not has_non_ws or p >= len(cur_line) or cur_line[p] != ":":
             return 0
-        if p >= len(cur_line) or cur_line[p] != ":":
-            return 0
-        p += 1
+        p = _skip_ws(cur_line, p + 1)
 
-        # 2. Optional spaces/tabs and up to ONE line ending before destination
-        while p < len(cur_line) and cur_line[p] in (" ", "\t"):
-            p += 1
+        # 2. Up to one line ending before destination
         if p >= len(cur_line):
             cur_idx += 1
             nxt = _get_line(cur_idx)
             if nxt is None:
                 return 0
             cur_line = nxt
-            p = 0
-            while p < len(cur_line) and cur_line[p] in (" ", "\t"):
-                p += 1
+            p = _skip_ws(cur_line, 0)
         if p >= len(cur_line):
             return 0
 
@@ -18761,9 +14664,7 @@ def _compute_top_level_markdown_mask(lines: list[str]) -> list[bool]:
             while p < len(cur_line):
                 ch = cur_line[p]
                 if ch == "\\":
-                    p += 1
-                    if p < len(cur_line):
-                        p += 1
+                    p += 2 if (p + 1) < len(cur_line) else 1
                 elif ch == "<":
                     return 0
                 elif ch == ">":
@@ -18775,17 +14676,14 @@ def _compute_top_level_markdown_mask(lines: list[str]) -> list[bool]:
             if not closed_dest:
                 return 0
         else:
-            dest_start = p
-            paren_depth = 0
+            dest_start, paren_depth = p, 0
             while p < len(cur_line):
                 ch = cur_line[p]
                 oc = ord(ch)
                 if oc <= 0x20 or oc == 0x7F:
                     break
                 if ch == "\\":
-                    p += 1
-                    if p < len(cur_line) and 0x21 <= ord(cur_line[p]) <= 0x7E:
-                        p += 1
+                    p += 2 if ((p + 1) < len(cur_line) and 0x21 <= ord(cur_line[p + 1]) <= 0x7E) else 1
                 elif ch == "(":
                     paren_depth += 1
                     if paren_depth > 32:
@@ -18801,253 +14699,158 @@ def _compute_top_level_markdown_mask(lines: list[str]) -> list[bool]:
             if p == dest_start or paren_depth != 0:
                 return 0
 
-        dest_end_idx = cur_idx
-        dest_end_p = p
-        dest_end_line = cur_line
-        dest_rest_is_ws = dest_end_line[dest_end_p:].strip(" \t") == ""
-
         def _parse_title(t_idx: int, t_line: str, t_p: int) -> int | None:
-            if t_p >= len(t_line):
+            closer = _MD_TITLE_CLOSERS.get(t_line[t_p]) if t_p < len(t_line) else None
+            if not closer:
                 return None
             opener = t_line[t_p]
-            if opener == '"':
-                closer = '"'
-            elif opener == "'":
-                closer = "'"
-            elif opener == "(":
-                closer = ")"
-            else:
-                return None
             t_p += 1
             while True:
                 while t_p < len(t_line):
                     ch = t_line[t_p]
                     if ch == "\\":
-                        t_p += 1
-                        if t_p < len(t_line):
-                            t_p += 1
+                        t_p += 2 if (t_p + 1) < len(t_line) else 1
                     elif opener == "(" and ch == "(":
                         return None
                     elif ch == closer:
-                        t_p += 1
-                        return t_idx if t_line[t_p:].strip(" \t") == "" else None
+                        return t_idx if t_line[t_p + 1 :].strip(" \t") == "" else None
                     else:
                         t_p += 1
                 t_idx += 1
                 nxt_t = _get_line(t_idx)
                 if nxt_t is None:
                     return None
-                t_line = nxt_t
-                t_p = 0
+                t_line, t_p = nxt_t, 0
 
-        # 4. Optional link title with exact CommonMark §4.7 same-line vs next-line backtracking
-        if not dest_rest_is_ws:
-            if dest_end_line[dest_end_p] not in (" ", "\t"):
+        # 4. Optional title (same-line vs next-line §4.7 backtracking)
+        if cur_line[p:].strip(" \t") != "":
+            if cur_line[p] not in (" ", "\t"):
                 return 0
-            tp = dest_end_p
-            while tp < len(dest_end_line) and dest_end_line[tp] in (" ", "\t"):
-                tp += 1
-            t_end = _parse_title(dest_end_idx, dest_end_line, tp)
-            if t_end is None:
-                return 0
-            return (t_end - start_idx) + 1
-
-        nxt_after_dest = _get_line(dest_end_idx + 1)
-        if nxt_after_dest is not None:
-            tp = 0
-            while tp < len(nxt_after_dest) and nxt_after_dest[tp] in (" ", "\t"):
-                tp += 1
-            t_end = _parse_title(dest_end_idx + 1, nxt_after_dest, tp)
+            t_end = _parse_title(cur_idx, cur_line, _skip_ws(cur_line, p))
+            return 0 if t_end is None else (t_end - start_idx) + 1
+        nxt_after = _get_line(cur_idx + 1)
+        if nxt_after is not None:
+            t_end = _parse_title(cur_idx + 1, nxt_after, _skip_ws(nxt_after, 0))
             if t_end is not None:
                 return (t_end - start_idx) + 1
-        return (dest_end_idx - start_idx) + 1
-
-    def _advance_html_comment(text_seg: str, cur_in_comment: bool) -> bool:
-        # Strip inline backtick code spans when outside an HTML comment so prose like `` `<!--` `` cannot open one.
-        seg = text_seg if cur_in_comment else re.sub(r"(`+).*?\1", "", text_seg)
-        pos = 0
-        n = len(seg)
-        cur = cur_in_comment
-        while pos < n:
-            if not cur:
-                idx = seg.find("<!--", pos)
-                if idx < 0:
-                    break
-                cur = True
-                pos = idx + 4
-            else:
-                idx = seg.find("-->", pos)
-                if idx < 0:
-                    break
-                cur = False
-                pos = idx + 3
-        return cur
+        return (cur_idx - start_idx) + 1
 
     i = 0
     while i < len(lines):
-        line = lines[i]
-        raw = line.rstrip("\r\n")
+        raw = lines[i].rstrip("\r\n")
         if _is_cm_blank_line(raw):
-            # CommonMark §2.2: ONLY ASCII space/tab blank line terminates Type 6 & Type 7 HTML blocks (NOT U+00A0 NBSP!)
-            in_html_type6 = False
-            prev_was_paragraph = False
+            in_html_t6 = prev_was_para = False
             i += 1
             continue
 
-        col, _ = _indent_cols(raw)
-        # Pop any list-item container whose required continuation column exceeds this non-blank line's indentation
+        col, _ = _md_indent_cols(raw)
         while list_cols and col < list_cols[-1]:
             list_cols.pop()
-            if in_fence and len(list_cols) < fence_list_depth:
+            depth = len(list_cols)
+            if in_fence and depth < fence_depth:
                 in_fence = ""
-            if in_comment and len(list_cols) < comment_list_depth:
+            if in_comment and depth < comment_depth:
                 in_comment = False
-            if in_html_raw_close is not None and len(list_cols) < html_raw_depth:
+            if in_html_raw_close is not None and depth < html_raw_depth:
                 in_html_raw_close = None
-            if in_html_type6 and len(list_cols) < html_type6_depth:
-                in_html_type6 = False
+            if in_html_t6 and depth < html_t6_depth:
+                in_html_t6 = False
 
         container_col = list_cols[-1] if list_cols else 0
-        rest, _ = _strip_cols(raw, container_col)
-        rel_col, rest_idx = _indent_cols(rest, start_col=container_col)
+        rest, _ = _md_strip_cols(raw, container_col)
+        rel_col, rest_idx = _md_indent_cols(rest, start_col=container_col)
         rel_indent = rel_col - container_col
         rest_trimmed = rest[rest_idx:]
+        in_any_raw = bool(in_fence) or in_comment or (in_html_raw_close is not None) or in_html_t6
 
-        in_any_raw = bool(in_fence) or in_comment or (in_html_raw_close is not None) or in_html_type6
-
-        # Blockquote lines (`>`) are never top-level and cannot leak fences/comments/HTML blocks out to top level
         if not in_any_raw and rel_indent <= 3 and rest_trimmed.startswith(">"):
-            prev_was_paragraph = False
+            prev_was_para = False
             i += 1
             continue
 
-        # Nested or top-level list items: push continuation column and inspect inline remainder on the same line
-        opened_list_on_line = False
+        opened_list = False
         while not in_any_raw and rel_indent <= 3:
-            m_list = list_marker_re.match(rest_trimmed)
+            m_list = _MD_LIST_MARKER_RE.match(rest_trimmed)
             if not m_list:
                 break
-            opened_list_on_line = True
-            prev_was_paragraph = False
-            marker = m_list.group(1)
+            opened_list = True
+            prev_was_para = False
+            after_col = rel_col + len(m_list.group(1))
             ws_after = m_list.group(2)
-            after_marker_col = rel_col + len(marker)
             if not ws_after:
-                content_col = after_marker_col + 1
-                rest = ""
+                content_col, rest = after_col + 1, ""
             else:
-                ws_end_col, _ = _indent_cols(ws_after, start_col=after_marker_col)
-                ws_width = ws_end_col - after_marker_col
-                if ws_width >= 5:
-                    content_col = after_marker_col + 1
-                    rest = (" " * (ws_width - 1)) + rest_trimmed[m_list.end() :]
+                ws_w = _md_indent_cols(ws_after, start_col=after_col)[0] - after_col
+                if ws_w >= 5:
+                    content_col, rest = after_col + 1, (" " * (ws_w - 1)) + rest_trimmed[m_list.end() :]
                 else:
-                    content_col = after_marker_col + ws_width
-                    rest = rest_trimmed[m_list.end() :]
+                    content_col, rest = after_col + ws_w, rest_trimmed[m_list.end() :]
             list_cols.append(content_col)
             container_col = content_col
-            rel_col, rest_idx = _indent_cols(rest, start_col=container_col)
-            rel_indent = rel_col - container_col
-            rest_trimmed = rest[rest_idx:]
+            rel_col, rest_idx = _md_indent_cols(rest, start_col=container_col)
+            rel_indent, rest_trimmed = rel_col - container_col, rest[rest_idx:]
 
-        # CommonMark §4.4: indented code block cannot interrupt a paragraph
-        is_indented_code = (not in_any_raw) and (not prev_was_paragraph) and (rel_indent >= 4)
-
-        # CommonMark §4.7: multi-line link reference definition cannot interrupt a paragraph and is NOT a paragraph itself!
-        if (
-            not in_any_raw
-            and not is_indented_code
-            and not prev_was_paragraph
-            and rel_indent <= 3
-            and rest_trimmed.startswith("[")
-        ):
-            lrd_consumed = _match_commonmark_link_ref_def(i, container_col, rest)
-            if lrd_consumed > 0:
-                prev_was_paragraph = False
-                i += lrd_consumed
+        is_indented_code = (not in_any_raw) and (not prev_was_para) and (rel_indent >= 4)
+        if not in_any_raw and not is_indented_code and not prev_was_para and rel_indent <= 3 and rest_trimmed.startswith("["):
+            lrd_n = _match_link_ref_def(i, container_col, rest)
+            if lrd_n > 0:
+                prev_was_para = False
+                i += lrd_n
                 continue
 
-        # Check whether this line OPENS a CommonMark raw HTML block (Type 1, 3, 4, 5, 6, or 7) before setting mask!
         opened_raw_html = False
         if not in_any_raw and not is_indented_code and rel_indent <= 3 and rest_trimmed:
-            m_t1 = html_type1_re.match(rest_trimmed)
+            m_t1 = _MD_HTML_T1_RE.match(rest_trimmed)
             if m_t1:
                 opened_raw_html = True
                 close_re = re.compile(rf"</{re.escape(m_t1.group(1))}>", re.IGNORECASE)
                 if not close_re.search(rest_trimmed[m_t1.end() :]):
-                    in_html_raw_close = close_re
-                    html_raw_depth = len(list_cols)
-            elif html_type3_re.match(rest_trimmed):
-                opened_raw_html = True
-                if "?>" not in rest_trimmed[2:]:
-                    in_html_raw_close = re.compile(r"\?>")
-                    html_raw_depth = len(list_cols)
-            elif html_type5_re.match(rest_trimmed):
-                opened_raw_html = True
-                if "]]>" not in rest_trimmed[9:]:
-                    in_html_raw_close = re.compile(r"]]>")
-                    html_raw_depth = len(list_cols)
-            elif html_type4_re.match(rest_trimmed):
-                opened_raw_html = True
-                if ">" not in rest_trimmed[2:]:
-                    in_html_raw_close = re.compile(r">")
-                    html_raw_depth = len(list_cols)
-            elif html_type6_re.match(rest_trimmed) or (not prev_was_paragraph and html_type7_re.match(rest_trimmed)):
-                opened_raw_html = True
-                in_html_type6 = True
-                html_type6_depth = len(list_cols)
+                    in_html_raw_close, html_raw_depth = close_re, len(list_cols)
+            else:
+                for pat, skip_n, end_tok, end_re in _MD_RAW_HTML_OPENERS:
+                    if pat.match(rest_trimmed):
+                        opened_raw_html = True
+                        if end_tok not in rest_trimmed[skip_n:]:
+                            in_html_raw_close, html_raw_depth = end_re, len(list_cols)
+                        break
+                if not opened_raw_html and (
+                    _MD_HTML_T6_RE.match(rest_trimmed) or (not prev_was_para and _MD_HTML_T7_RE.match(rest_trimmed))
+                ):
+                    opened_raw_html = in_html_t6 = True
+                    html_t6_depth = len(list_cols)
 
-        if not opened_list_on_line and not list_cols and not in_any_raw and not is_indented_code and not opened_raw_html:
+        if not opened_list and not list_cols and not in_any_raw and not is_indented_code and not opened_raw_html:
             mask[i] = True
 
-        # Advance open raw-block states for subsequent lines
         if in_fence:
-            prev_was_paragraph = False
-            if rel_indent <= 3:
-                m_close = open_fence_re.match(rest_trimmed)
-                if (
-                    m_close
-                    and m_close.group(1)[0] == in_fence[0]
-                    and len(m_close.group(1)) >= len(in_fence)
-                    and _is_cm_blank_line(m_close.group(2))
-                ):
-                    in_fence = ""
+            prev_was_para = False
+            m_cl = _MD_OPEN_FENCE_RE.match(rest_trimmed) if rel_indent <= 3 else None
+            if m_cl and m_cl.group(1)[0] == in_fence[0] and len(m_cl.group(1)) >= len(in_fence) and _is_cm_blank_line(m_cl.group(2)):
+                in_fence = ""
         elif in_comment:
-            prev_was_paragraph = False
-            in_comment = _advance_html_comment(rest_trimmed, True)
+            prev_was_para = False
+            in_comment = _md_advance_html_comment(rest_trimmed, True)
         elif in_html_raw_close is not None and not opened_raw_html:
-            prev_was_paragraph = False
+            prev_was_para = False
             if in_html_raw_close.search(rest_trimmed):
                 in_html_raw_close = None
-        elif in_html_type6 or opened_raw_html:
-            prev_was_paragraph = False
+        elif in_html_t6 or opened_raw_html:
+            prev_was_para = False
         elif not is_indented_code and rest_trimmed:
-            m_open = open_fence_re.match(rest_trimmed)
-            if rel_indent <= 3 and m_open and not (m_open.group(1)[0] == "`" and "`" in m_open.group(2)):
-                in_fence = m_open.group(1)
-                fence_list_depth = len(list_cols)
-                prev_was_paragraph = False
+            m_op = _MD_OPEN_FENCE_RE.match(rest_trimmed)
+            if rel_indent <= 3 and m_op and not (m_op.group(1)[0] == "`" and "`" in m_op.group(2)):
+                in_fence, fence_depth, prev_was_para = m_op.group(1), len(list_cols), False
+            elif _md_advance_html_comment(rest_trimmed, False):
+                in_comment, comment_depth, prev_was_para = True, len(list_cols), False
+            elif prev_was_para and rel_indent <= 3 and _MD_SETEXT_RE.match(rest_trimmed):
+                prev_was_para = False
+            elif rel_indent <= 3 and (_MD_ATX_RE.match(rest_trimmed) or _MD_THEMATIC_RE.match(rest_trimmed) or rest_trimmed.startswith("<!--")):
+                prev_was_para = False
             else:
-                nxt_comment = _advance_html_comment(rest_trimmed, False)
-                if nxt_comment:
-                    in_comment = True
-                    comment_list_depth = len(list_cols)
-                    prev_was_paragraph = False
-                elif prev_was_paragraph and rel_indent <= 3 and setext_underline_re.match(rest_trimmed):
-                    # CommonMark §4.3 Setext heading underline closes the preceding paragraph!
-                    prev_was_paragraph = False
-                elif rel_indent <= 3 and (
-                    atx_heading_re.match(rest_trimmed)
-                    or thematic_break_re.match(rest_trimmed)
-                    or rest_trimmed.startswith("<!--")
-                ):
-                    prev_was_paragraph = False
-                else:
-                    prev_was_paragraph = True
+                prev_was_para = True
         else:
-            prev_was_paragraph = False
+            prev_was_para = False
         i += 1
-
     return mask
 
 
@@ -19351,462 +15154,247 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    def _add_ultracode_args(p: argparse.ArgumentParser) -> None:
-        group = p.add_mutually_exclusive_group()
-        group.add_argument("--ultracode", dest="ultracode", action="store_true", default=None)
-        group.add_argument("--no-ultracode", dest="ultracode", action="store_false")
+    def _add_cmd(
+        parent: argparse._SubParsersAction[Any],
+        name: str,
+        help_text: Any,
+        func: Callable[..., Any],
+        specs: tuple[tuple[Any, ...], ...] = (),
+        *,
+        repo: bool = False,
+        repo_default: Any = ".",
+        run_id: bool = False,
+        json_flag: bool = True,
+        tmux: bool = False,
+        ultracode: bool = False,
+    ) -> argparse.ArgumentParser:
+        p = parent.add_parser(name, help=help_text)
+        if repo:
+            p.add_argument("--repo", default=repo_default)
+        if run_id:
+            p.add_argument("--run-id", default=None)
+        for spec in specs:
+            flags, kw = spec if (len(spec) == 2 and isinstance(spec[1], dict)) else (spec, {})
+            if isinstance(flags, str):
+                flags = (flags,)
+            p.add_argument(*flags, **kw)
+        if ultracode:
+            g = p.add_mutually_exclusive_group()
+            g.add_argument("--ultracode", dest="ultracode", action="store_true", default=None)
+            g.add_argument("--no-ultracode", dest="ultracode", action="store_false")
+        if tmux:
+            tg = p.add_mutually_exclusive_group()
+            tg.add_argument("--tmux", dest="tmux", action="store_true", default=None)
+            tg.add_argument("--no-tmux", dest="tmux", action="store_false")
+            p.add_argument("--tmux-session", default="")
+        if json_flag:
+            p.add_argument("--json", action="store_true")
+        p.set_defaults(func=func)
+        return p
 
-    def _add_tmux_args(p: argparse.ArgumentParser) -> None:
-        tgroup = p.add_mutually_exclusive_group()
-        tgroup.add_argument("--tmux", dest="tmux", action="store_true", default=None)
-        tgroup.add_argument("--no-tmux", dest="tmux", action="store_false")
-        p.add_argument("--tmux-session", default="")
-
-    p_init = sub.add_parser("init", help="Initialize a new traceable loop run")
-    p_init.add_argument("--repo", default=".")
-    p_init.add_argument("--slug", required=True)
-    p_init.add_argument("--title", default="")
-    p_init.add_argument("--complexity", choices=("complex", "simple"), default="complex")
-    p_init.add_argument("--run-id", default="")
-    p_init.add_argument("--agy-id", default="")
-    p_init.add_argument("--base-commit", default="")
-    p_init.add_argument("--docs", default="")
-    p_init.add_argument("--architect", default="agy")
-    p_init.add_argument("--executor", default="claude")
-    p_init.add_argument("--verifier", default="agy")
-    p_init.add_argument("--advisor", default="")
-    p_init.add_argument("--track", action="append", default=None, help="Bind named track (<name>=<harness>[:<model>])")
-    p_init.add_argument("--tmux-session", default="")
-    p_init.add_argument("--max-rounds", type=int, default=DEFAULT_MAX_ROUNDS)
-    p_init.add_argument("--max-wall-seconds", type=int, default=ep_mod.DEFAULT_MAX_WALL_SECONDS)
-    p_init.add_argument("--no-progress-limit", type=int, default=ep_mod.DEFAULT_NO_PROGRESS_THRESHOLD)
-    p_init.add_argument("--same-error-limit", type=int, default=ep_mod.DEFAULT_SAME_ROOT_CAUSE_THRESHOLD)
-    p_init.add_argument("--max-infra-retries", type=int, default=ep_mod.DEFAULT_MAX_INFRA_RETRIES)
-    p_init.add_argument("--dedup-window-sec", type=int, default=ep_mod.DEFAULT_DEDUP_WINDOW_SEC)
-    p_init.add_argument("--require-contract", action="store_true")
-    p_init.add_argument("--json", action="store_true")
-    p_init.set_defaults(func=cmd_init)
-
-    p_roster = sub.add_parser("set-roster", help="Update dynamic role/track/harness/model assignments")
-    p_roster.add_argument("--repo", default=".")
-    p_roster.add_argument("--run-id", default=None)
-    p_roster.add_argument("--role", choices=ROLES_WITH_USER, default="user")
-    p_roster.add_argument("--architect", default="")
-    p_roster.add_argument("--executor", default="")
-    p_roster.add_argument("--verifier", default="")
-    p_roster.add_argument("--advisor", default="")
-    p_roster.add_argument("--track", action="append", default=None, help="Update named track (<name>=<harness>[:<model>])")
-    p_roster.add_argument("--json", action="store_true")
-    p_roster.set_defaults(func=cmd_set_roster)
-
-    p_bind = sub.add_parser("bind-cc", help="Bind a Claude Code session to the current run")
-    p_bind.add_argument("--repo", default=".")
-    p_bind.add_argument("--run-id", default=None)
-    p_bind.add_argument("--session-id", default="")
-    p_bind.add_argument("--bg-id", default="")
-    p_bind.add_argument("--name", default="")
-    p_bind.add_argument("--kind", default="")
-    p_bind.add_argument("--json", action="store_true")
-    p_bind.set_defaults(func=cmd_bind_cc)
-
-    p_bsess = sub.add_parser("bind-session", help="Bind any harness session (agy/claude/codex) to the run")
-    p_bsess.add_argument("--repo", default=".")
-    p_bsess.add_argument("--run-id", default=None)
-    p_bsess.add_argument("--harness", choices=HARNESSES, required=True)
-    p_bsess.add_argument("--session-id", default="")
-    p_bsess.add_argument("--model", default="")
-    p_bsess.add_argument("--bg-id", default="")
-    p_bsess.add_argument("--name", default="")
-    p_bsess.add_argument("--kind", default="")
-    p_bsess.add_argument("--json", action="store_true")
-    p_bsess.set_defaults(func=cmd_bind_session)
-
-    p_rec = sub.add_parser("record", help="Record an event into the shared dialogue ledger")
-    p_rec.add_argument("--repo", default=".")
-    p_rec.add_argument("--run-id", default=None)
-    p_rec.add_argument("--role", choices=ROLES_WITH_USER, required=True)
-    p_rec.add_argument("--event", choices=VALID_EVENTS, required=True)
-    p_rec.add_argument("--phase", default=None)
-    p_rec.add_argument("--verdict", choices=("PENDING", "PASS", "NEEDS_FIX"), default=None)
-    p_rec.add_argument("--summary", required=True)
-    p_rec.add_argument("--body", default="")
-    p_rec.add_argument("--body-file", default="")
-    p_rec.add_argument("--commits", default="")
-    p_rec.add_argument("--skip-ux", action="store_true")
-    p_rec.add_argument("--allow-dirty", action="store_true")
-    p_rec.add_argument("--allow-squashed", action="store_true")
-    p_rec.add_argument("--audit-stage", choices=("auto", "full", "cui", "none"), default="auto")
-    p_rec.add_argument("--no-stop-workers", action="store_true")
-    p_rec.add_argument("--exit-reason-code", choices=ep_mod.EXIT_REASON_CODES, default="")
-    p_rec.add_argument("--error-fingerprint", default="")
-    p_rec.add_argument("--category", default="")
-    p_rec.add_argument("--force", action="store_true")
-    p_rec.add_argument("--json", action="store_true")
-    p_rec.set_defaults(func=cmd_record)
-
-    p_disp = sub.add_parser("dispatch-cc", help="Launch a Claude Code background session cleanly")
-    p_disp.add_argument("--repo", default=".")
-    p_disp.add_argument("--run-id", default=None)
-    p_disp.add_argument("--prompt", default="")
-    p_disp.add_argument("--prompt-file", default="")
-    p_disp.add_argument("--name", default="")
-    _add_ultracode_args(p_disp)
-    p_disp.add_argument("--force", action="store_true")
-    p_disp.add_argument("--dry-run", action="store_true")
-    p_disp.add_argument("--json", action="store_true")
-    p_disp.set_defaults(func=cmd_dispatch_cc)
-
-    p_send = sub.add_parser("send-cc", help="Send rework/follow-up instructions to a Claude Code session")
-    p_send.add_argument("--repo", default=".")
-    p_send.add_argument("--run-id", default=None)
-    p_send.add_argument("--session-id", default="")
-    p_send.add_argument("--prompt", default="")
-    p_send.add_argument("--prompt-file", default="")
-    p_send.add_argument("--event", choices=("rework_to_cc", "handoff_to_cc"), default="rework_to_cc")
-    p_send.add_argument("--summary", default="")
-    p_send.add_argument("--cmux-target", default="")
-    _add_ultracode_args(p_send)
-    p_send.add_argument("--force", action="store_true")
-    p_send.add_argument("--dry-run", action="store_true")
-    p_send.add_argument("--json", action="store_true")
-    p_send.set_defaults(func=cmd_send_cc)
-
-    p_cons = sub.add_parser("consult", help="Cross-harness read-only consultation/review")
-    p_cons.add_argument("--repo", default=".")
-    p_cons.add_argument("--workdir", default="")
-    p_cons.add_argument("--run-id", default=None)
-    p_cons.add_argument("--from", dest="from_role", choices=ROLES_WITH_USER, required=True)
-    p_cons.add_argument("--to", required=True, help="Target harness (agy/claude/codex or any member in harness registry)")
-    p_cons.add_argument("--provider", default="", help="Optional CC Switch provider selector (ID or name)")
-    p_cons.add_argument("--model", default=None)
-    p_cons.add_argument(
-        "--reasoning-effort",
-        "--effort",
-        dest="reasoning_effort",
-        choices=REASONING_EFFORTS,
-        default="",
-        help="Reasoning/thinking effort override (low|medium|high|xhigh|max; falls back to registry member default)",
+    _effort_spec = (
+        ("--reasoning-effort", "--effort"),
+        {"dest": "reasoning_effort", "choices": REASONING_EFFORTS, "default": "", "help": "Reasoning/thinking effort override (low|medium|high|xhigh|max; falls back to registry member default)"},
     )
-    p_cons.add_argument("--session-id", default="")
-    p_cons.add_argument("--label", default="")
-    p_cons.add_argument("--prompt", default="")
-    p_cons.add_argument("--prompt-file", default="")
-    p_cons.add_argument("--raw-prompt", action="store_true", help="Disable automatic full-review/anti-bandaid protocol preamble")
-    p_cons.add_argument("--summary", default="")
-    p_cons.add_argument("--timeout", type=int, default=900)
-    p_cons.add_argument("--attach-diff", action="store_true", help="Auto-attach complete uncommitted diff (incl. untracked files)")
-    p_cons.add_argument("--skip-tamper-check", action="store_true", help="Disable post-consult read-only directory snapshot verification")
-    p_cons.add_argument(
-        "--review-scope",
-        choices=("auto", "business", "tooling"),
-        default="auto",
-        help="Consult review scope: tooling caps at 2 rounds, business caps at 3 rounds (auto detects from git diff)",
+    _inspect_specs = (
+        ("--workdir", {"default": ""}), ("--job-id", {"default": ""}), ("--session-id", {"default": ""}),
+        ("--tail-turns", {"type": int, "default": 5}), ("--sync-ledger", {"action": "store_true"}),
     )
-    p_cons.add_argument(
-        "--max-consult-rounds",
-        type=int,
-        default=None,
-        help="Hard cap on effective consult rounds per branch/workdir (0 disables; defaults to 2 for tooling, 3 for business)",
-    )
-    p_cons.add_argument("--force", action="store_true", help="Override MAX_CONSULT_ROUNDS after explicit user approval")
-    _add_tmux_args(p_cons)
-    p_cons.add_argument("--allow-nested", action="store_true")
-    p_cons.add_argument("--dry-run", action="store_true")
-    p_cons.add_argument("--json", action="store_true")
-    p_cons.set_defaults(func=cmd_consult)
 
-    p_del = sub.add_parser("delegate", help="Cross-harness write/execution delegation")
-    p_del.add_argument("--repo", default=".")
-    p_del.add_argument("--workdir", default="")
-    p_del.add_argument("--run-id", default=None)
-    p_del.add_argument("--from", dest="from_role", choices=ROLES_WITH_USER, required=True)
-    p_del.add_argument("--to", required=False, default="", help="Target harness (agy/claude/codex or registered member)")
-    p_del.add_argument("--with-learnings", action="store_true", help="Auto-inject relevant lessons from .agent-loop/learnings.md")
-    p_del.add_argument("--role-name", default="executor")
-    p_del.add_argument("--track", default="")
-    p_del.add_argument("--wave", default="")
-    p_del.add_argument("--label", default="")
-    p_del.add_argument("--provider", default="", help="Optional CC Switch provider selector (ID or name)")
-    p_del.add_argument("--fallback", default="", help="Comma-separated CC Switch fallback providers (supports @queue)")
-    p_del.add_argument("--recovery-mode", choices=RECOVERY_MODES, default="", help="Session recovery mode on failover")
-    p_del.add_argument("--model", default=None)
-    p_del.add_argument(
-        "--reasoning-effort",
-        "--effort",
-        dest="reasoning_effort",
-        choices=REASONING_EFFORTS,
-        default="",
-        help="Reasoning/thinking effort override (low|medium|high|xhigh|max; falls back to registry member default)",
-    )
-    p_del.add_argument("--session-id", default="")
-    p_del.add_argument("--name", default="")
-    p_del.add_argument("--prompt", default="")
-    p_del.add_argument("--prompt-file", default="")
-    p_del.add_argument("--raw-prompt", action="store_true", help="Disable automatic full-test/anti-bandaid protocol preamble")
-    p_del.add_argument("--summary", default="")
-    _add_ultracode_args(p_del)
-    _add_tmux_args(p_del)
+    _add_cmd(sub, "init", "Initialize a new traceable loop run", cmd_init, (
+        ("--slug", {"required": True}), ("--title", {"default": ""}),
+        ("--complexity", {"choices": ("complex", "simple"), "default": "complex"}),
+        ("--run-id", {"default": ""}), ("--agy-id", {"default": ""}), ("--base-commit", {"default": ""}),
+        ("--docs", {"default": ""}), ("--architect", {"default": "agy"}), ("--executor", {"default": "claude"}),
+        ("--verifier", {"default": "agy"}), ("--advisor", {"default": ""}),
+        ("--track", {"action": "append", "default": None, "help": "Bind named track (<name>=<harness>[:<model>])"}),
+        ("--tmux-session", {"default": ""}), ("--max-rounds", {"type": int, "default": DEFAULT_MAX_ROUNDS}),
+        ("--max-wall-seconds", {"type": int, "default": ep_mod.DEFAULT_MAX_WALL_SECONDS}),
+        ("--no-progress-limit", {"type": int, "default": ep_mod.DEFAULT_NO_PROGRESS_THRESHOLD}),
+        ("--same-error-limit", {"type": int, "default": ep_mod.DEFAULT_SAME_ROOT_CAUSE_THRESHOLD}),
+        ("--max-infra-retries", {"type": int, "default": ep_mod.DEFAULT_MAX_INFRA_RETRIES}),
+        ("--dedup-window-sec", {"type": int, "default": ep_mod.DEFAULT_DEDUP_WINDOW_SEC}),
+        ("--require-contract", {"action": "store_true"}),
+    ), repo=True)
+
+    _add_cmd(sub, "set-roster", "Update dynamic role/track/harness/model assignments", cmd_set_roster, (
+        ("--role", {"choices": ROLES_WITH_USER, "default": "user"}),
+        ("--architect", {"default": ""}), ("--executor", {"default": ""}),
+        ("--verifier", {"default": ""}), ("--advisor", {"default": ""}),
+        ("--track", {"action": "append", "default": None, "help": "Update named track (<name>=<harness>[:<model>])"}),
+    ), repo=True, run_id=True)
+
+    _add_cmd(sub, "bind-cc", "Bind a Claude Code session to the current run", cmd_bind_cc, (
+        ("--session-id", {"default": ""}), ("--bg-id", {"default": ""}),
+        ("--name", {"default": ""}), ("--kind", {"default": ""}),
+    ), repo=True, run_id=True)
+
+    _add_cmd(sub, "bind-session", "Bind any harness session (agy/claude/codex) to the run", cmd_bind_session, (
+        ("--harness", {"choices": HARNESSES, "required": True}), ("--session-id", {"default": ""}),
+        ("--model", {"default": ""}), ("--bg-id", {"default": ""}), ("--name", {"default": ""}), ("--kind", {"default": ""}),
+    ), repo=True, run_id=True)
+
+    _add_cmd(sub, "record", "Record an event into the shared dialogue ledger", cmd_record, (
+        ("--role", {"choices": ROLES_WITH_USER, "required": True}), ("--event", {"choices": VALID_EVENTS, "required": True}),
+        ("--phase", {"default": None}), ("--verdict", {"choices": ("PENDING", "PASS", "NEEDS_FIX"), "default": None}),
+        ("--summary", {"required": True}), ("--body", {"default": ""}), ("--body-file", {"default": ""}),
+        ("--commits", {"default": ""}), ("--skip-ux", {"action": "store_true"}), ("--allow-dirty", {"action": "store_true"}),
+        ("--allow-squashed", {"action": "store_true"}), ("--audit-stage", {"choices": ("auto", "full", "cui", "none"), "default": "auto"}),
+        ("--no-stop-workers", {"action": "store_true"}), ("--exit-reason-code", {"choices": ep_mod.EXIT_REASON_CODES, "default": ""}),
+        ("--error-fingerprint", {"default": ""}), ("--category", {"default": ""}), ("--force", {"action": "store_true"}),
+    ), repo=True, run_id=True)
+
+    _add_cmd(sub, "dispatch-cc", "Launch a Claude Code background session cleanly", cmd_dispatch_cc, (
+        ("--prompt", {"default": ""}), ("--prompt-file", {"default": ""}), ("--name", {"default": ""}),
+        ("--force", {"action": "store_true"}), ("--dry-run", {"action": "store_true"}),
+    ), repo=True, run_id=True, ultracode=True)
+
+    _add_cmd(sub, "send-cc", "Send rework/follow-up instructions to a Claude Code session", cmd_send_cc, (
+        ("--session-id", {"default": ""}), ("--prompt", {"default": ""}), ("--prompt-file", {"default": ""}),
+        ("--event", {"choices": ("rework_to_cc", "handoff_to_cc"), "default": "rework_to_cc"}),
+        ("--summary", {"default": ""}), ("--cmux-target", {"default": ""}),
+        ("--force", {"action": "store_true"}), ("--dry-run", {"action": "store_true"}),
+    ), repo=True, run_id=True, ultracode=True)
+
+    _add_cmd(sub, "consult", "Cross-harness read-only consultation/review", cmd_consult, (
+        ("--workdir", {"default": ""}), ("--from", {"dest": "from_role", "choices": ROLES_WITH_USER, "required": True}),
+        ("--to", {"required": True, "help": "Target harness (agy/claude/codex or any member in harness registry)"}),
+        ("--provider", {"default": "", "help": "Optional CC Switch provider selector (ID or name)"}),
+        ("--model", {"default": None}), _effort_spec, ("--session-id", {"default": ""}), ("--label", {"default": ""}),
+        ("--prompt", {"default": ""}), ("--prompt-file", {"default": ""}),
+        ("--raw-prompt", {"action": "store_true", "help": "Disable automatic full-review/anti-bandaid protocol preamble"}),
+        ("--summary", {"default": ""}), ("--timeout", {"type": int, "default": 900}),
+        ("--attach-diff", {"action": "store_true", "help": "Auto-attach complete uncommitted diff (incl. untracked files)"}),
+        ("--skip-tamper-check", {"action": "store_true", "help": "Disable post-consult read-only directory snapshot verification"}),
+        ("--review-scope", {"choices": ("auto", "business", "tooling"), "default": "auto", "help": "Consult review scope: tooling caps at 2 rounds, business caps at 3 rounds (auto detects from git diff)"}),
+        ("--max-consult-rounds", {"type": int, "default": None, "help": "Hard cap on effective consult rounds per branch/workdir (0 disables; defaults to 2 for tooling, 3 for business)"}),
+        ("--force", {"action": "store_true", "help": "Override MAX_CONSULT_ROUNDS after explicit user approval"}),
+        ("--allow-nested", {"action": "store_true"}), ("--dry-run", {"action": "store_true"}),
+    ), repo=True, run_id=True, tmux=True)
+
+    p_del = _add_cmd(sub, "delegate", "Cross-harness write/execution delegation", cmd_delegate, (
+        ("--workdir", {"default": ""}), ("--from", {"dest": "from_role", "choices": ROLES_WITH_USER, "required": True}),
+        ("--to", {"required": False, "default": "", "help": "Target harness (agy/claude/codex or registered member)"}),
+        ("--with-learnings", {"action": "store_true", "help": "Auto-inject relevant lessons from .agent-loop/learnings.md"}),
+        ("--role-name", {"default": "executor"}), ("--track", {"default": ""}), ("--wave", {"default": ""}), ("--label", {"default": ""}),
+        ("--provider", {"default": "", "help": "Optional CC Switch provider selector (ID or name)"}),
+        ("--fallback", {"default": "", "help": "Comma-separated CC Switch fallback providers (supports @queue)"}),
+        ("--recovery-mode", {"choices": RECOVERY_MODES, "default": "", "help": "Session recovery mode on failover"}),
+        ("--model", {"default": None}), _effort_spec, ("--session-id", {"default": ""}), ("--name", {"default": ""}),
+        ("--prompt", {"default": ""}), ("--prompt-file", {"default": ""}),
+        ("--raw-prompt", {"action": "store_true", "help": "Disable automatic full-test/anti-bandaid protocol preamble"}),
+        ("--summary", {"default": ""}),
+        ("--sandbox", {"choices": ("workspace-write", "danger-full-access"), "default": "workspace-write"}),
+        ("--timeout", {"type": int, "default": 1200}), ("--rework", {"action": "store_true"}),
+        ("--force", {"action": "store_true"}), ("--allow-nested", {"action": "store_true"}), ("--dry-run", {"action": "store_true"}),
+    ), repo=True, run_id=True, tmux=True, ultracode=True)
     mode_grp = p_del.add_mutually_exclusive_group()
     mode_grp.add_argument("--background", dest="sync", action="store_false", default=False)
     mode_grp.add_argument("--sync", dest="sync", action="store_true")
-    p_del.add_argument("--sandbox", choices=("workspace-write", "danger-full-access"), default="workspace-write")
-    p_del.add_argument("--timeout", type=int, default=1200)
-    p_del.add_argument("--rework", action="store_true")
-    p_del.add_argument("--force", action="store_true")
-    p_del.add_argument("--allow-nested", action="store_true")
-    p_del.add_argument("--dry-run", action="store_true")
-    p_del.add_argument("--json", action="store_true")
-    p_del.set_defaults(func=cmd_delegate)
 
-    p_icc = sub.add_parser("inspect-cc", help="Inspect Claude Code session progress (read-only by default)")
-    p_icc.add_argument("--repo", default=".")
-    p_icc.add_argument("--workdir", default="")
-    p_icc.add_argument("--job-id", default="")
-    p_icc.add_argument("--run-id", default=None)
-    p_icc.add_argument("--session-id", default="")
-    p_icc.add_argument("--tail-turns", type=int, default=5)
-    p_icc.add_argument("--sync-ledger", action="store_true")
-    p_icc.add_argument("--json", action="store_true")
-    p_icc.set_defaults(func=cmd_inspect_cc)
+    _add_cmd(sub, "inspect-cc", "Inspect Claude Code session progress (read-only by default)", cmd_inspect_cc, _inspect_specs, repo=True, run_id=True)
+    _add_cmd(sub, "inspect-codex", "Inspect Codex session/rollout progress (read-only by default)", cmd_inspect_codex, _inspect_specs, repo=True, run_id=True)
+    _add_cmd(sub, "inspect-agy", "Inspect Antigravity conversation transcript (read-only)", cmd_inspect_agy, (
+        ("--agy-id", {"default": ""}), ("--last", {"type": int, "default": 6}),
+    ), repo=True, repo_default=None, run_id=True)
+    _add_cmd(sub, "inspect", "Unified inspect router for agy, claude, or codex", cmd_inspect, (
+        ("--harness", {"choices": HARNESSES, "required": True}), *_inspect_specs,
+        ("--agy-id", {"default": ""}), ("--last", {"type": int, "default": None}),
+    ), repo=True, run_id=True)
+    _add_cmd(sub, "view", "Print readable Claude/Codex/AGY conversations and terminal commands", cmd_view, (
+        ("--agy-id", {"default": ""}), ("--claude-id", {"default": ""}), ("--codex-id", {"default": ""}),
+        ("--job-id", {"default": ""}), ("--target", {"choices": ("all", "dialogue", "claude", "codex", "agy"), "default": "all"}),
+        ("--last", {"type": int, "default": 10}), ("--full", {"action": "store_true"}),
+    ), repo=True, repo_default=None, run_id=True, json_flag=False)
 
-    p_icodex = sub.add_parser("inspect-codex", help="Inspect Codex session/rollout progress (read-only by default)")
-    p_icodex.add_argument("--repo", default=".")
-    p_icodex.add_argument("--workdir", default="")
-    p_icodex.add_argument("--job-id", default="")
-    p_icodex.add_argument("--run-id", default=None)
-    p_icodex.add_argument("--session-id", default="")
-    p_icodex.add_argument("--tail-turns", type=int, default=5)
-    p_icodex.add_argument("--sync-ledger", action="store_true")
-    p_icodex.add_argument("--json", action="store_true")
-    p_icodex.set_defaults(func=cmd_inspect_codex)
-
-    p_iagy = sub.add_parser("inspect-agy", help="Inspect Antigravity conversation transcript (read-only)")
-    p_iagy.add_argument("--repo", default=None)
-    p_iagy.add_argument("--run-id", default=None)
-    p_iagy.add_argument("--agy-id", default="")
-    p_iagy.add_argument("--last", type=int, default=6)
-    p_iagy.add_argument("--json", action="store_true")
-    p_iagy.set_defaults(func=cmd_inspect_agy)
-
-    p_insp = sub.add_parser("inspect", help="Unified inspect router for agy, claude, or codex")
-    p_insp.add_argument("--harness", choices=HARNESSES, required=True)
-    p_insp.add_argument("--repo", default=".")
-    p_insp.add_argument("--workdir", default="")
-    p_insp.add_argument("--job-id", default="")
-    p_insp.add_argument("--run-id", default=None)
-    p_insp.add_argument("--session-id", default="")
-    p_insp.add_argument("--agy-id", default="")
-    p_insp.add_argument("--tail-turns", type=int, default=5)
-    p_insp.add_argument("--last", type=int, default=None)
-    p_insp.add_argument("--sync-ledger", action="store_true")
-    p_insp.add_argument("--json", action="store_true")
-    p_insp.set_defaults(func=cmd_inspect)
-
-    p_view = sub.add_parser("view", help="Print readable Claude/Codex/AGY conversations and terminal commands")
-    p_view.add_argument("--repo", default=None)
-    p_view.add_argument("--run-id", default=None)
-    p_view.add_argument("--agy-id", default="")
-    p_view.add_argument("--claude-id", default="")
-    p_view.add_argument("--codex-id", default="")
-    p_view.add_argument("--job-id", default="")
-    p_view.add_argument("--target", choices=("all", "dialogue", "claude", "codex", "agy"), default="all")
-    p_view.add_argument("--last", type=int, default=10)
-    p_view.add_argument("--full", action="store_true")
-    p_view.set_defaults(func=cmd_view)
-
-    p_watch = sub.add_parser("watch", help="Zero-token local monitor waiting for single job or parallel wave completion")
-    p_watch.add_argument("--repo", default=".")
-    p_watch.add_argument("--workdir", default="")
-    p_watch.add_argument("--run-id", default=None)
-    p_watch.add_argument("--harness", choices=HARNESSES, required=False, default="")
-    p_watch.add_argument("--job-id", default="")
-    p_watch.add_argument("--jobs", default="")
-    p_watch.add_argument("--wave", default="")
-    p_watch.add_argument("--all-active", action="store_true")
-    p_watch.add_argument("--fail-fast", action="store_true")
-    p_watch.add_argument("--session-id", default="")
-    p_watch.add_argument("--pid", type=int, default=0)
-    p_watch.add_argument("--since-epoch", type=float, default=0.0)
-    p_watch.add_argument("--interval", type=float, default=2.0)
-    p_watch.add_argument("--settle-seconds", type=float, default=1.5)
-    p_watch.add_argument("--stall-timeout", type=int, default=600)
-    p_watch.add_argument("--timeout", type=int, default=7200)
+    p_watch = _add_cmd(sub, "watch", "Zero-token local monitor waiting for single job or parallel wave completion", cmd_watch, (
+        ("--workdir", {"default": ""}), ("--harness", {"choices": HARNESSES, "required": False, "default": ""}),
+        ("--job-id", {"default": ""}), ("--jobs", {"default": ""}), ("--wave", {"default": ""}),
+        ("--all-active", {"action": "store_true"}), ("--fail-fast", {"action": "store_true"}),
+        ("--session-id", {"default": ""}), ("--pid", {"type": int, "default": 0}),
+        ("--since-epoch", {"type": float, "default": 0.0}), ("--interval", {"type": float, "default": 2.0}),
+        ("--settle-seconds", {"type": float, "default": 1.5}), ("--stall-timeout", {"type": int, "default": 600}),
+        ("--timeout", {"type": int, "default": 7200}),
+        ("--auto-failover", {"action": "store_true", "help": "Automatically fail over on stall/failure using fallback queue"}),
+        ("--fallback", {"default": "", "help": "Override fallback provider chain for auto-failover"}),
+        ("--recovery-mode", {"choices": RECOVERY_MODES, "default": "", "help": "Session recovery mode (auto|resume|checkpoint)"}),
+        ("--max-failovers", {"type": int, "default": 0, "help": "Max provider failovers (default from manifest or 2)"}),
+        ("--resume-probe-seconds", {"type": float, "default": 4.0, "help": "Seconds to probe Tier-1 native resume before auto-downgrade"}),
+        ("--auto-escalate", {"action": "store_true", "help": "Auto-record ESCALATED event when exit-policy decides ESCALATE"}),
+        ("--notify", {"action": "store_true", "help": "Send macOS / Webhook notification on watch completion or failure"}),
+    ), repo=True, run_id=True)
     sync_grp = p_watch.add_mutually_exclusive_group()
     sync_grp.add_argument("--sync-ledger", dest="sync_ledger", action="store_true", default=True)
     sync_grp.add_argument("--no-sync-ledger", dest="sync_ledger", action="store_false")
-    p_watch.add_argument("--auto-failover", action="store_true", help="Automatically fail over on stall/failure using fallback queue")
-    p_watch.add_argument("--fallback", default="", help="Override fallback provider chain for auto-failover")
-    p_watch.add_argument("--recovery-mode", choices=RECOVERY_MODES, default="", help="Session recovery mode (auto|resume|checkpoint)")
-    p_watch.add_argument("--max-failovers", type=int, default=0, help="Max provider failovers (default from manifest or 2)")
-    p_watch.add_argument("--resume-probe-seconds", type=float, default=4.0, help="Seconds to probe Tier-1 native resume before auto-downgrade")
-    p_watch.add_argument("--auto-escalate", action="store_true", help="Auto-record ESCALATED event when exit-policy decides ESCALATE")
-    p_watch.add_argument("--notify", action="store_true", help="Send macOS / Webhook notification on watch completion or failure")
-    p_watch.add_argument("--json", action="store_true")
-    p_watch.set_defaults(func=cmd_watch)
 
-    p_prov = sub.add_parser("providers", help="Inspect CC Switch providers, manage fallback queue, or cleanup runtimes")
-    prov_sub = p_prov.add_subparsers(dest="providers_cmd", required=True)
+    prov_sub = sub.add_parser("providers", help="Inspect CC Switch providers, manage fallback queue, or cleanup runtimes").add_subparsers(dest="providers_cmd", required=True)
+    _add_cmd(prov_sub, "list", "List CC Switch providers (read-only, zero secrets)", cmd_providers, (
+        ("--harness", {"choices": HARNESSES, "default": ""}), ("--queue-only", {"action": "store_true"}),
+    ))
+    _add_cmd(prov_sub, "show", "Show run failover policy and available CC Switch providers", cmd_providers, repo=True, run_id=True)
+    _add_cmd(prov_sub, "set-fallback", "Configure ordered fallback providers in manifest.json", cmd_providers, (
+        ("--harness", {"choices": HARNESSES, "required": True}),
+        ("--primary", {"default": "", "help": "Optional primary provider ID or name"}),
+        ("--providers", {"required": True, "help": "Comma-separated CC Switch providers (supports @queue)"}),
+        ("--recovery-mode", {"choices": RECOVERY_MODES, "default": "auto"}),
+        ("--max-failovers", {"type": int, "default": DEFAULT_MAX_FAILOVERS}),
+    ), repo=True, run_id=True)
+    _add_cmd(prov_sub, "cleanup", "Securely remove isolated runtime config directories", cmd_providers, (
+        ("--all", {"action": "store_true"}),
+    ), repo=True, run_id=True)
 
-    p_plist = prov_sub.add_parser("list", help="List CC Switch providers (read-only, zero secrets)")
-    p_plist.add_argument("--harness", choices=HARNESSES, default="")
-    p_plist.add_argument("--queue-only", action="store_true")
-    p_plist.add_argument("--json", action="store_true")
-    p_plist.set_defaults(func=cmd_providers)
+    _add_cmd(sub, "failover", "Switch a job to another CC Switch provider with checkpoint recovery", cmd_failover, (
+        ("--workdir", {"default": ""}), ("--job-id", {"default": ""}), ("--harness", {"choices": HARNESSES, "default": ""}),
+        ("--session-id", {"default": ""}),
+        ("--to-provider", {"default": "", "help": "Target CC Switch provider ID or name (defaults to next fallback)"}),
+        ("--fallback", {"default": "", "help": "Optional fallback chain if --to-provider omitted"}),
+        ("--reason", {"default": "", "help": "Reason recorded in checkpoint and dialogue ledger"}),
+        ("--recovery-mode", {"choices": RECOVERY_MODES, "default": ""}),
+        ("--resume-probe-seconds", {"type": float, "default": 4.0}), ("--max-failovers", {"type": int, "default": 0}),
+        ("--force", {"action": "store_true"}), ("--dry-run", {"action": "store_true"}),
+    ), repo=True, run_id=True, tmux=True)
 
-    p_pshow = prov_sub.add_parser("show", help="Show run failover policy and available CC Switch providers")
-    p_pshow.add_argument("--repo", default=".")
-    p_pshow.add_argument("--run-id", default=None)
-    p_pshow.add_argument("--json", action="store_true")
-    p_pshow.set_defaults(func=cmd_providers)
+    tmux_sub = sub.add_parser("tmux", help="Inspect, attach, tail, or stop tmux dashboard and worker windows").add_subparsers(dest="tmux_cmd", required=True)
+    _add_cmd(tmux_sub, "status", "Show live tmux window and job status table", cmd_tmux_status, repo=True, run_id=True)
+    _add_cmd(tmux_sub, "dashboard", "Auto-refreshing live overview dashboard for tmux Window 0", cmd_tmux_dashboard, (("--interval", {"type": float, "default": 3.0}),), repo=True, run_id=True, json_flag=False)
+    _add_cmd(tmux_sub, "attach", "Attach or switch into the run's tmux session", cmd_tmux_attach, (("--job-id", {"default": ""}), ("--print-only", {"action": "store_true"})), repo=True, run_id=True)
+    _add_cmd(tmux_sub, "tail", "Capture recent output lines from a tmux worker pane without attaching", cmd_tmux_tail, (("--job-id", {"default": ""}), ("--lines", {"type": int, "default": 40})), repo=True, run_id=True)
+    _add_cmd(tmux_sub, "stop", "Stop one job window or the whole run tmux session", cmd_tmux_stop, (("--job-id", {"default": ""}), ("--all", {"action": "store_true"})), repo=True, run_id=True)
 
-    p_pset = prov_sub.add_parser("set-fallback", help="Configure ordered fallback providers in manifest.json")
-    p_pset.add_argument("--repo", default=".")
-    p_pset.add_argument("--run-id", default=None)
-    p_pset.add_argument("--harness", choices=HARNESSES, required=True)
-    p_pset.add_argument("--primary", default="", help="Optional primary provider ID or name")
-    p_pset.add_argument("--providers", required=True, help="Comma-separated CC Switch providers (supports @queue)")
-    p_pset.add_argument("--recovery-mode", choices=RECOVERY_MODES, default="auto")
-    p_pset.add_argument("--max-failovers", type=int, default=DEFAULT_MAX_FAILOVERS)
-    p_pset.add_argument("--json", action="store_true")
-    p_pset.set_defaults(func=cmd_providers)
+    _add_cmd(sub, "_run-job", argparse.SUPPRESS, cmd__run_job, (("--spec", {"required": True}),), json_flag=False)
+    _add_cmd(sub, "status", "Show current loop run status and traceable links", cmd_status, repo=True, run_id=True)
+    _add_cmd(sub, "snippet", "Print or append the 3-line AGENTS.md role snippet", cmd_snippet, (
+        ("--append", {"default": ""}), ("--update", {"action": "store_true", "help": "Upgrade existing harness-loop role section in place"}),
+    ))
 
-    p_pclean = prov_sub.add_parser("cleanup", help="Securely remove isolated runtime config directories")
-    p_pclean.add_argument("--repo", default=".")
-    p_pclean.add_argument("--run-id", default=None)
-    p_pclean.add_argument("--all", action="store_true")
-    p_pclean.add_argument("--json", action="store_true")
-    p_pclean.set_defaults(func=cmd_providers)
+    c_sub = sub.add_parser("contract", help="Arm or verify SHA-256 hash-locked machine acceptance contracts").add_subparsers(dest="contract_cmd", required=True)
+    _add_cmd(c_sub, "arm", "Freeze acceptance check commands with a SHA-256 hash lock", cmd_contract_arm, (
+        ("--role", {"choices": ROLES_WITH_USER, "default": "agy"}),
+        ("--check", {"action": "append", "required": True, "help": "Check specification: id=command (repeatable)"}),
+        ("--timeout", {"type": int, "default": 120}),
+    ), repo=True, run_id=True)
+    _add_cmd(c_sub, "verify", "Run frozen contract checks and write machine-signed verification_results.json", cmd_contract_verify, (
+        ("--role", {"choices": ROLES_WITH_USER, "default": "agy"}), ("--timeout", {"type": int, "default": 0}),
+    ), repo=True, run_id=True)
 
-    p_fo = sub.add_parser("failover", help="Switch a job to another CC Switch provider with checkpoint recovery")
-    p_fo.add_argument("--repo", default=".")
-    p_fo.add_argument("--workdir", default="")
-    p_fo.add_argument("--run-id", default=None)
-    p_fo.add_argument("--job-id", default="")
-    p_fo.add_argument("--harness", choices=HARNESSES, default="")
-    p_fo.add_argument("--session-id", default="")
-    p_fo.add_argument("--to-provider", default="", help="Target CC Switch provider ID or name (defaults to next fallback)")
-    p_fo.add_argument("--fallback", default="", help="Optional fallback chain if --to-provider omitted")
-    p_fo.add_argument("--reason", default="", help="Reason recorded in checkpoint and dialogue ledger")
-    p_fo.add_argument("--recovery-mode", choices=RECOVERY_MODES, default="")
-    p_fo.add_argument("--resume-probe-seconds", type=float, default=4.0)
-    p_fo.add_argument("--max-failovers", type=int, default=0)
-    _add_tmux_args(p_fo)
-    p_fo.add_argument("--force", action="store_true")
-    p_fo.add_argument("--dry-run", action="store_true")
-    p_fo.add_argument("--json", action="store_true")
-    p_fo.set_defaults(func=cmd_failover)
-
-    p_tmux = sub.add_parser("tmux", help="Inspect, attach, tail, or stop tmux dashboard and worker windows")
-    tmux_sub = p_tmux.add_subparsers(dest="tmux_cmd", required=True)
-
-    p_ts = tmux_sub.add_parser("status", help="Show live tmux window and job status table")
-    p_ts.add_argument("--repo", default=".")
-    p_ts.add_argument("--run-id", default=None)
-    p_ts.add_argument("--json", action="store_true")
-    p_ts.set_defaults(func=cmd_tmux_status)
-
-    p_td = tmux_sub.add_parser("dashboard", help="Auto-refreshing live overview dashboard for tmux Window 0")
-    p_td.add_argument("--repo", default=".")
-    p_td.add_argument("--run-id", default=None)
-    p_td.add_argument("--interval", type=float, default=3.0)
-    p_td.set_defaults(func=cmd_tmux_dashboard)
-
-    p_ta = tmux_sub.add_parser("attach", help="Attach or switch into the run's tmux session")
-    p_ta.add_argument("--repo", default=".")
-    p_ta.add_argument("--run-id", default=None)
-    p_ta.add_argument("--job-id", default="")
-    p_ta.add_argument("--print-only", action="store_true")
-    p_ta.add_argument("--json", action="store_true")
-    p_ta.set_defaults(func=cmd_tmux_attach)
-
-    p_tt = tmux_sub.add_parser("tail", help="Capture recent output lines from a tmux worker pane without attaching")
-    p_tt.add_argument("--repo", default=".")
-    p_tt.add_argument("--run-id", default=None)
-    p_tt.add_argument("--job-id", default="")
-    p_tt.add_argument("--lines", type=int, default=40)
-    p_tt.add_argument("--json", action="store_true")
-    p_tt.set_defaults(func=cmd_tmux_tail)
-
-    p_tk = tmux_sub.add_parser("stop", help="Stop one job window or the whole run tmux session")
-    p_tk.add_argument("--repo", default=".")
-    p_tk.add_argument("--run-id", default=None)
-    p_tk.add_argument("--job-id", default="")
-    p_tk.add_argument("--all", action="store_true")
-    p_tk.add_argument("--json", action="store_true")
-    p_tk.set_defaults(func=cmd_tmux_stop)
-
-    p_rjob = sub.add_parser("_run-job", help=argparse.SUPPRESS)
-    p_rjob.add_argument("--spec", required=True)
-    p_rjob.set_defaults(func=cmd__run_job)
-
-    p_stat = sub.add_parser("status", help="Show current loop run status and traceable links")
-    p_stat.add_argument("--repo", default=".")
-    p_stat.add_argument("--run-id", default=None)
-    p_stat.add_argument("--json", action="store_true")
-    p_stat.set_defaults(func=cmd_status)
-
-    p_snip = sub.add_parser("snippet", help="Print or append the 3-line AGENTS.md role snippet")
-    p_snip.add_argument("--append", default="")
-    p_snip.add_argument("--update", action="store_true", help="Upgrade existing harness-loop role section in place")
-    p_snip.add_argument("--json", action="store_true")
-    p_snip.set_defaults(func=cmd_snippet)
-
-    p_contract = sub.add_parser("contract", help="Arm or verify SHA-256 hash-locked machine acceptance contracts")
-    contract_sub = p_contract.add_subparsers(dest="contract_cmd", required=True)
-
-    p_carm = contract_sub.add_parser("arm", help="Freeze acceptance check commands with a SHA-256 hash lock")
-    p_carm.add_argument("--repo", default=".")
-    p_carm.add_argument("--run-id", default=None)
-    p_carm.add_argument("--role", choices=ROLES_WITH_USER, default="agy")
-    p_carm.add_argument("--check", action="append", required=True, help="Check specification: id=command (repeatable)")
-    p_carm.add_argument("--timeout", type=int, default=120)
-    p_carm.add_argument("--json", action="store_true")
-    p_carm.set_defaults(func=cmd_contract_arm)
-
-    p_cver = contract_sub.add_parser("verify", help="Run frozen contract checks and write machine-signed verification_results.json")
-    p_cver.add_argument("--repo", default=".")
-    p_cver.add_argument("--run-id", default=None)
-    p_cver.add_argument("--role", choices=ROLES_WITH_USER, default="agy")
-    p_cver.add_argument("--timeout", type=int, default=0)
-    p_cver.add_argument("--json", action="store_true")
-    p_cver.set_defaults(func=cmd_contract_verify)
-
-    p_react = sub.add_parser("react", help="Record fingerprinted failure/review/infra/boundary reactions or superseding recoveries")
-    p_react.add_argument("--repo", default=".")
-    p_react.add_argument("--run-id", default=None)
-    p_react.add_argument("--role", choices=ROLES_WITH_USER, default="agy")
-    p_react.add_argument("--category", choices=ep_mod.REACTION_CATEGORIES, default="")
-    p_react.add_argument("--summary", default="")
-    p_react.add_argument("--error", default="")
-    p_react.add_argument("--scope", default="")
-    p_react.add_argument("--fingerprint", default="")
-    p_react.add_argument("--supersede", choices=ep_mod.SUPERSEDING_EVENT_NAMES, default="")
-    p_react.add_argument("--auto-escalate", action="store_true")
-    p_react.add_argument("--json", action="store_true")
-    p_react.set_defaults(func=cmd_react)
-
-    p_eval = sub.add_parser("evaluate-exit", help="Evaluate 6-rule exit policy, three-state circuit breaker, and escalation tier")
-    p_eval.add_argument("--repo", default=".")
-    p_eval.add_argument("--run-id", default=None)
-    p_eval.add_argument("--role", choices=ROLES_WITH_USER, default="agy")
-    p_eval.add_argument("--sample-progress", action="store_true", help="Sample HEAD + git diff hash into circuit breaker before evaluating")
-    p_eval.add_argument("--record-escalate", action="store_true", help="Persist ESCALATED event automatically when decision is ESCALATE")
-    p_eval.add_argument("--json", action="store_true")
-    p_eval.set_defaults(func=cmd_evaluate_exit)
-
-    p_doc = sub.add_parser("doctor", help="Check CLI binaries, tmux, skill symlinks, and AGY brain paths")
-    p_doc.add_argument("--json", action="store_true")
-    p_doc.set_defaults(func=cmd_doctor)
+    _add_cmd(sub, "react", "Record fingerprinted failure/review/infra/boundary reactions or superseding recoveries", cmd_react, (
+        ("--role", {"choices": ROLES_WITH_USER, "default": "agy"}),
+        ("--category", {"choices": ep_mod.REACTION_CATEGORIES, "default": ""}),
+        ("--summary", {"default": ""}), ("--error", {"default": ""}), ("--scope", {"default": ""}),
+        ("--fingerprint", {"default": ""}), ("--supersede", {"choices": ep_mod.SUPERSEDING_EVENT_NAMES, "default": ""}),
+        ("--auto-escalate", {"action": "store_true"}),
+    ), repo=True, run_id=True)
+    _add_cmd(sub, "evaluate-exit", "Evaluate 6-rule exit policy, three-state circuit breaker, and escalation tier", cmd_evaluate_exit, (
+        ("--role", {"choices": ROLES_WITH_USER, "default": "agy"}),
+        ("--sample-progress", {"action": "store_true", "help": "Sample HEAD + git diff hash into circuit breaker before evaluating"}),
+        ("--record-escalate", {"action": "store_true", "help": "Persist ESCALATED event automatically when decision is ESCALATE"}),
+    ), repo=True, run_id=True)
+    _add_cmd(sub, "doctor", "Check CLI binaries, tmux, skill symlinks, and AGY brain paths", cmd_doctor)
 
     v2_cli.register_v2_subcommands(
         sub,
-        helpers={
-            "resolve_run_dir": resolve_run_dir,
-            "load_manifest": load_manifest,
-            "read_prompt_or_body": read_prompt_or_body,
-        },
+        helpers={"resolve_run_dir": resolve_run_dir, "load_manifest": load_manifest, "read_prompt_or_body": read_prompt_or_body},
     )
-
     return parser
 
 
