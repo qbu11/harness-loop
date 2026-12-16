@@ -12361,32 +12361,148 @@ class Phase1InvariantHardeningTests(unittest.TestCase):
                     self.assertFalse(ok_unc_b1r, "Uncertain launch MUST fail closed on corrupt pid_file field!")
                     self.assertTrue(err_unc_b1r)
 
-                    # 4) Signoff gate rejects COMPLETED job with corrupt pid_file field
-                    m_so_b1r = {
-                        "phase": "POST_VERIFIER", "delivery_generation": 1, "verdict": "PASS",
-                        "verdict_generation": 1, "verdict_head": "abc1234", "verdict_head_full": "abc1234" * 5 + "abcde",
-                        "verdict_event": "verifier_audit",
-                        "jobs": [{**b1r_job, "status": "COMPLETED", "delivery_synced": True, "delivery_commit_full": "abc1234" * 5 + "abcde"}],
-                    }
+                    # 4) Signoff gate: positive control PASSES with clean pid_file, BLOCKS specifically on corrupt pid_file (N1)
+                    sha_b1r = "abc1234" * 5 + "abcde"
                     ev_so_b1r = [{
                         "event": "verifier_audit", "verdict": "PASS", "delivery_generation": 1,
-                        "git_head_full": "abc1234" * 5 + "abcde",
+                        "git_head_full": sha_b1r,
                     }]
-                    with mock.patch.object(loopctl, "git_head_full", return_value="abc1234" * 5 + "abcde"), \
-                         mock.patch.object(loopctl, "git_status_short", return_value=[]):
+                    m_so_clean = {
+                        "phase": "POST_VERIFIER", "delivery_generation": 1, "verdict": "PASS",
+                        "verdict_generation": 1, "verdict_head": sha_b1r[:7], "verdict_head_full": sha_b1r,
+                        "verdict_event": "verifier_audit",
+                        "jobs": [{**b1r_job, "status": "COMPLETED", "pid_file": str(root / "clean_absent.pid.json"), "delivery_synced": True, "delivery_commit_full": sha_b1r}],
+                    }
+                    m_so_b1r = {
+                        **m_so_clean,
+                        "jobs": [{**b1r_job, "status": "COMPLETED", "delivery_synced": True, "delivery_commit_full": sha_b1r}],
+                    }
+                    with mock.patch.object(loopctl, "git_head_full", return_value=sha_b1r), \
+                         mock.patch.object(loopctl, "git_status_short_checked", return_value=(True, [], "")):
+                        ok_so_clean, blk_clean, _ = loopctl._evaluate_signoff_gate(m_so_clean, ev_so_b1r, repo=repo, skip_ux=True)
+                        self.assertTrue(ok_so_clean, f"Positive signoff control MUST pass! blockers={blk_clean}")
                         ok_so_b1r, blk_b1r, _ = loopctl._evaluate_signoff_gate(m_so_b1r, ev_so_b1r, repo=repo, skip_ux=True)
                     self.assertFalse(ok_so_b1r, "Signoff gate MUST block COMPLETED job with corrupt pid_file!")
-                    self.assertTrue(blk_b1r)
+                    self.assertTrue(any("job-b1r" in b and "UNKNOWN" in b for b in blk_b1r), f"Unexpected blockers: {blk_b1r}")
 
-                    # 5) Runtime lease cleanup guard fails closed on corrupt pid_file
+                # 5) Runtime lease cleanup guards (global + default pf.cleanup_runtime_dir) with ALL processes STOPPED (N2 + B2)
+                with mock.patch.object(loopctl, "_pid_exists_syscall", return_value=False), \
+                     mock.patch.object(loopctl, "_pgid_exists_syscall", return_value=False):
+                    self.assertFalse(
+                        loopctl._is_runtime_lease_active_global(
+                            root / "rt_b1r",
+                            {"state": "RELEASED", "worker_pid": 0, "worker_pgid": 0, "wrapper_pid": 0, "pid_file": str(root / "absent.pid.json")},
+                            claude_all_checked=(True, [], ""),
+                        ),
+                        "Positive control: RELEASED lease with absent pid_file and stopped procs MUST be cleanable!",
+                    )
                     self.assertTrue(
                         loopctl._is_runtime_lease_active_global(
                             root / "rt_b1r",
                             {"state": "RELEASED", "worker_pid": 0, "worker_pgid": 0, "wrapper_pid": 0, "pid_file": str(pf_bad_type)},
                             claude_all_checked=(True, [], ""),
                         ),
-                        "Corrupt pid_file MUST prevent runtime dir cleanup!",
+                        "Corrupt pid_file MUST block global runtime cleanup even when all OS probes report STOPPED!",
                     )
+
+                # B1: Corrupt pid_file mixing bad child_pgid + different wrapper_pid sharing same-second lstart MUST send 0 signals!
+                pf_mix = root / "mix_same_sec.pid.json"
+                pf_mix.write_text(
+                    json.dumps({"child_pgid": [44000], "wrapper_pid": 44002}),
+                    encoding="utf-8",
+                )
+                rd_mix = root / "run_mix"
+                rd_mix.mkdir()
+                mix_job = {
+                    "job_id": "job-mix", "harness": "codex", "backend": "wrapper", "mode": "write",
+                    "workdir": str(repo), "status": "RUNNING", "pid": 0, "child_pgid": 0,
+                    "wrapper_pid": 44000, "wrapper_lstart": "Mon Jan  1 00:00:00 2026",
+                    "pid_file": str(pf_mix), "spawn_token": "tok-mix",
+                }
+                (rd_mix / loopctl.MANIFEST_FILE).write_text(
+                    json.dumps({"run_id": "r-mix", "phase": "CODEX_EXECUTING", "delivery_generation": 1, "jobs": [mix_job]}),
+                    encoding="utf-8",
+                )
+                with mock.patch.object(loopctl, "_pid_exists_syscall", side_effect=lambda p: p == 44002), \
+                     mock.patch.object(loopctl, "_pgid_exists_syscall", return_value=False), \
+                     mock.patch.object(loopctl, "_read_pid_lstart", return_value=(True, "Mon Jan  1 00:00:00 2026")), \
+                     mock.patch.object(loopctl, "_read_pid_command", return_value=(True, "unrelated-daemon")), \
+                     mock.patch.object(loopctl, "_pid_has_job_env_marker", return_value=False), \
+                     mock.patch.object(loopctl, "_terminate_os_target") as mock_term_mix:
+                    ok_mix, err_mix = loopctl._request_cancel_and_stop_job(repo, rd_mix, "job-mix")
+                    self.assertFalse(ok_mix, "Mixed corrupt pid_file cancel MUST fail closed!")
+                    self.assertIn("unreadable pid_file", err_mix)
+                    self.assertEqual(mock_term_mix.call_count, 0, "Corrupt pid_file MUST NEVER target unrelated PID 44002!")
+                    # Even with valid pid_file overriding wrapper_pid=44002 (no wrapper_lstart), NEVER bind 44000's lstart to 44002!
+                    pf_diff_wp = root / "diff_wp.pid.json"
+                    pf_diff_wp.write_text(json.dumps({"wrapper_pid": 44002}), encoding="utf-8")
+                    ent_diff = loopctl._verify_job_entities_identity(
+                        {**mix_job, "pid_file": str(pf_diff_wp)}, pid=0, pgid=0, wrapper_pid=44002,
+                    )
+                    self.assertEqual(ent_diff["wrapper"][0], "UNKNOWN", "Old wrapper_lstart MUST NOT bind to different wrapper_pid!")
+
+                # B2 + N3: provider_failover default cleanup protects live wrapper when pid_file has -1 / overflow / list
+                pf_neg = root / "neg_wp.pid.json"
+                pf_neg.write_text(json.dumps({"wrapper_pid": -1}), encoding="utf-8")
+                pf_over = root / "over_pid.pid.json"
+                pf_over.write_text(json.dumps({"child_pid": 2**100, "child_pgid": [1]}), encoding="utf-8")
+                self.assertEqual(_common.read_pid_file_checked(pf_neg)[0], "UNREADABLE")
+                self.assertEqual(_common.read_pid_file_checked(pf_over)[0], "UNREADABLE")
+                rt_root_b2 = root / "rt_b2_root"
+                rt_dir_b2 = rt_root_b2 / "run-b2" / "job-b2"
+                rt_dir_b2.mkdir(parents=True)
+                loopctl.pf.write_runtime_lease(
+                    rt_dir_b2, job_id="job-b2", harness="codex", backend="wrapper",
+                    state="RELEASED", pid_file=str(pf_neg),
+                )
+                loopctl.pf.update_runtime_lease(
+                    rt_dir_b2, expected_job_id="job-b2", wrapper_pid=44001,
+                )
+                with mock.patch.object(loopctl.pf, "_pid_exists_fast", side_effect=lambda p: p == 44001), \
+                     mock.patch.object(loopctl.pf, "_pgid_exists_fast", return_value=False):
+                    cleaned_b2 = loopctl.pf.cleanup_runtime_dir(rt_dir_b2, runtime_root=rt_root_b2)
+                self.assertFalse(cleaned_b2, "cleanup_runtime_dir MUST refuse deletion when pid_file has negative wrapper_pid=-1!")
+                self.assertTrue(rt_dir_b2.exists(), "Protected runtime dir MUST remain intact!")
+                # Positive control: clean absent pid_file + all procs stopped -> cleanup_runtime_dir succeeds
+                rt_dir_b2_ok = rt_root_b2 / "run-b2" / "job-b2-clean"
+                rt_dir_b2_ok.mkdir(parents=True)
+                loopctl.pf.write_runtime_lease(
+                    rt_dir_b2_ok, job_id="job-b2-clean", harness="codex", backend="wrapper",
+                    state="RELEASED", pid_file=str(root / "absent_b2.pid.json"),
+                )
+                with mock.patch.object(loopctl.pf, "_pid_exists_fast", return_value=False), \
+                     mock.patch.object(loopctl.pf, "_pgid_exists_fast", return_value=False):
+                    self.assertTrue(loopctl.pf.cleanup_runtime_dir(rt_dir_b2_ok, runtime_root=rt_root_b2))
+                self.assertFalse(rt_dir_b2_ok.exists())
+
+                # B3: Corrupt UTF-8 board.json blocks signoff & refuses overwrite; corrupt heavy_slots.json refuses slot grant/overwrite
+                import coordinator_ops as cop_mod
+                import workflow_board as wb_mod
+
+                rd_b3 = root / "run_b3"
+                rd_b3.mkdir()
+                bad_board = rd_b3 / wb_mod.BOARD_FILENAME
+                bad_board_bytes = b'{"tasks": [{"id": "T-1", "title": "bad-\xff"}], "findings": [{"id": "F-1", "severity": "BLOCKING", "status": "open"}]}\n'
+                bad_board.write_bytes(bad_board_bytes)
+                with self.assertRaises(wb_mod.BoardError):
+                    wb_mod.add_task(rd_b3, "new task")
+                self.assertEqual(bad_board.read_bytes(), bad_board_bytes, "Corrupt board.json MUST NOT be overwritten!")
+                with mock.patch.object(loopctl, "git_head_full", return_value=sha_b1r), \
+                     mock.patch.object(loopctl, "git_status_short_checked", return_value=(True, [], "")):
+                    ok_so_b3, blk_b3, _ = loopctl._evaluate_signoff_gate(
+                        {**m_so_clean, "jobs": []}, ev_so_b1r, repo=repo, run_dir=rd_b3, skip_ux=True,
+                    )
+                self.assertFalse(ok_so_b3, "Corrupt board.json MUST block signoff!")
+                self.assertTrue(any("任务板文件损坏" in b for b in blk_b3), f"Unexpected blockers: {blk_b3}")
+
+                bad_slots = repo / ".agent-loop" / cop_mod.SLOTS_FILENAME
+                bad_slots.parent.mkdir(parents=True, exist_ok=True)
+                bad_slots_bytes = b'{"capacity": 1, "holders": [{"owner": "live-\xff", "pid": 0}]}\n'
+                bad_slots.write_bytes(bad_slots_bytes)
+                with self.assertRaises(cop_mod.CoordinatorOpsError):
+                    cop_mod.slot_request(repo, "rival-slot-owner")
+                self.assertEqual(bad_slots.read_bytes(), bad_slots_bytes, "Corrupt heavy_slots.json MUST NOT be overwritten!")
+
                 claim_b1r.unlink(missing_ok=True)
 
                 # ── B2a: writer claim with invalid UTF-8 byte still blocks rival and resists non-owner release ──
@@ -12436,6 +12552,29 @@ class Phase1InvariantHardeningTests(unittest.TestCase):
                     )
                 self.assertFalse(term_res["claim_released"], "Unreadable claim MUST report claim_released=False!")
                 self.assertTrue(claim_path.exists(), "Unreadable claim MUST remain on disk after terminal update!")
+
+                # T1: Terminal update MUST pass spawn_token so same job_id with different token is NEVER released
+                claim_path.write_text(
+                    json.dumps({
+                        "run_id": "r-b2", "job_id": "owner-job", "spawn_token": "tok-NEW",
+                        "harness": "codex", "backend": "wrapper", "workdir": str(repo.resolve()), "state": "RUNNING",
+                    }),
+                    encoding="utf-8",
+                )
+                (rd_b2 / loopctl.MANIFEST_FILE).write_text(
+                    json.dumps({
+                        "run_id": "r-b2", "phase": "CODEX_EXECUTING", "delivery_generation": 1,
+                        "jobs": [{"job_id": "owner-job", "spawn_token": "tok-OLD", "harness": "codex", "backend": "wrapper", "mode": "write", "workdir": str(repo), "status": "RUNNING"}],
+                    }),
+                    encoding="utf-8",
+                )
+                with mock.patch.object(loopctl, "_probe_job_liveness", return_value=("STOPPED", "")), \
+                     mock.patch.object(loopctl, "render_dialogue", return_value=None):
+                    term_tok = loopctl._update_job_terminal_state(
+                        repo, rd_b2, "owner-job", reason="COMPLETED", sid="", log_path=None,
+                    )
+                self.assertFalse(term_tok["claim_released"], "Mismatched spawn_token claim MUST NOT be released!")
+                self.assertTrue(claim_path.exists())
 
                 # ── B2c: exit_file with invalid UTF-8 + group_stopped=false (and corrupt exit_file) -> UNKNOWN ──
                 ef_bad = root / "bad_utf8.exit.json"

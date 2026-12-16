@@ -79,6 +79,46 @@ def read_json_dict(path: Path, *, strict_utf8: bool = True) -> dict[str, Any]:
     return data if status == "OK" else {}
 
 
+_MAX_POSIX_PID = 2**31 - 1
+
+
+def parse_nonneg_pid_field(raw: Any) -> tuple[bool, int]:
+    """Strictly parse a non-negative POSIX PID/PGID field (rejects bool/float/list/dict/negative/overflow)."""
+    if raw is None or raw == "":
+        return True, 0
+    if isinstance(raw, bool):
+        return False, 0
+    if isinstance(raw, int):
+        return (True, raw) if 0 <= raw <= _MAX_POSIX_PID else (False, 0)
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return True, 0
+        try:
+            val = int(s)
+            return (True, val) if 0 <= val <= _MAX_POSIX_PID else (False, 0)
+        except ValueError:
+            return False, 0
+    return False, 0
+
+
+def read_pid_file_checked(path: Path) -> tuple[str, dict[str, Any]]:
+    """All-or-nothing tri-state validated pid_file reader: ('ABSENT', {}), ('OK', normalized), or ('UNREADABLE', {})."""
+    st, raw = read_json_dict_checked(path, strict_utf8=False)
+    if st != "OK":
+        return st, {}
+    ok_cp, cp = parse_nonneg_pid_field(raw.get("child_pid"))
+    ok_cg, cg = parse_nonneg_pid_field(raw.get("child_pgid"))
+    ok_wp, wp = parse_nonneg_pid_field(raw.get("wrapper_pid"))
+    ok_strs = all(
+        raw.get(k) is None or isinstance(raw.get(k), str)
+        for k in ("wrapper_lstart", "child_lstart", "spawn_token")
+    )
+    if not (ok_cp and ok_cg and ok_wp and ok_strs):
+        return "UNREADABLE", {}
+    return "OK", {**raw, "child_pid": cp, "child_pgid": cg, "wrapper_pid": wp}
+
+
 def parse_str_list(raw: Any, *, sep_re: str = r",") -> list[str]:
     if isinstance(raw, str):
         return [s.strip() for s in re.split(sep_re, raw) if s.strip()]

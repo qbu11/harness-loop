@@ -13,7 +13,7 @@ import re
 from pathlib import Path
 from typing import Any, Optional
 
-from _common import atomic_write_text, now_iso as _now_iso, parse_str_list, read_json_dict
+from _common import atomic_write_text, now_iso as _now_iso, parse_str_list, read_json_dict_checked
 
 BOARD_FILENAME = "board.json"
 LEARNINGS_JSON = "learnings.json"
@@ -52,9 +52,12 @@ def board_path(run_dir: Path) -> Path:
 
 
 def load_board(run_dir: Path) -> dict[str, Any]:
-    raw = read_json_dict(board_path(run_dir))
+    path = board_path(run_dir)
+    st, raw = read_json_dict_checked(path, strict_utf8=True)
+    if st == "UNREADABLE":
+        raise BoardError(f"Corrupted/unreadable task board file: {path} (refusing to overwrite or ignore)", 1)
     now = _now_iso()
-    if not raw:
+    if st == "ABSENT" or not raw:
         return {
             "schema": "harness-loop.board.v1", "created_at": now, "updated_at": now,
             "workflow": dict(DEFAULT_COLUMN_HANDOFFS), "tasks": [], "findings": [], "decisions": [],

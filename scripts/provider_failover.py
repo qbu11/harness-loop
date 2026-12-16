@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from urllib.parse import urlparse
 
-from _common import atomic_write_text, now_iso, parse_str_list, read_json_dict, run_git
+from _common import atomic_write_text, now_iso, parse_nonneg_pid_field, parse_str_list, read_json_dict, read_pid_file_checked, run_git
 
 try:
     import tomllib  # Python 3.11+
@@ -1084,20 +1084,24 @@ def _is_lease_protected_default(job_dir: Path, lease: dict[str, Any] | None) -> 
     del job_dir
     if not lease:
         return False
-    owner_pid = int(lease.get("owner_pid") or 0)
-    worker_pid = int(lease.get("worker_pid") or 0)
-    worker_pgid = int(lease.get("worker_pgid") or 0)
-    wrapper_pid = int(lease.get("wrapper_pid") or 0)
+    ok_op, owner_pid = parse_nonneg_pid_field(lease.get("owner_pid"))
+    ok_wp0, worker_pid = parse_nonneg_pid_field(lease.get("worker_pid"))
+    ok_wg0, worker_pgid = parse_nonneg_pid_field(lease.get("worker_pgid"))
+    ok_wr0, wrapper_pid = parse_nonneg_pid_field(lease.get("wrapper_pid"))
+    if not (ok_op and ok_wp0 and ok_wg0 and ok_wr0):
+        return True
     pf_str = str(lease.get("pid_file") or "").strip()
-    if pf_str and Path(pf_str).exists():
-        try:
-            pdata = json.loads(Path(pf_str).read_text(encoding="utf-8", errors="replace"))
-            if isinstance(pdata, dict):
-                worker_pid = int(pdata.get("child_pid") or worker_pid)
-                worker_pgid = int(pdata.get("child_pgid") or worker_pgid)
-                wrapper_pid = int(pdata.get("wrapper_pid") or 0) or wrapper_pid
-        except (OSError, json.JSONDecodeError, ValueError):
+    if pf_str:
+        pf_state, pdata = read_pid_file_checked(Path(pf_str))
+        if pf_state == "UNREADABLE":
             return True
+        if pf_state == "OK":
+            if int(pdata.get("child_pid") or 0) > 0:
+                worker_pid = int(pdata["child_pid"])
+            if int(pdata.get("child_pgid") or 0) > 0:
+                worker_pgid = int(pdata["child_pgid"])
+            if int(pdata.get("wrapper_pid") or 0) > 0:
+                wrapper_pid = int(pdata["wrapper_pid"])
     if (wrapper_pid > 0 and _pid_exists_fast(wrapper_pid)) or (worker_pgid > 1 and _pgid_exists_fast(worker_pgid)) or (worker_pid > 0 and _pid_exists_fast(worker_pid)):
         return True
     if str(lease.get("state") or "").upper() == "RELEASED":

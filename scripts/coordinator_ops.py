@@ -27,7 +27,7 @@ try:
 except ImportError:  # Windows
     fcntl = None  # type: ignore[assignment]
 
-from _common import atomic_write_text, now_iso as _now_iso, parse_str_list, read_json_dict
+from _common import atomic_write_text, now_iso as _now_iso, parse_str_list, read_json_dict_checked
 import workflow_board as wb_mod
 import workspace_ops as wops_mod
 
@@ -252,8 +252,11 @@ def _slots_path(repo: Path) -> Path:
 
 
 def _load_slots_unlocked(repo: Path) -> dict[str, Any]:
-    raw = read_json_dict(_slots_path(repo))
-    if not raw:
+    path = _slots_path(repo)
+    st, raw = read_json_dict_checked(path, strict_utf8=True)
+    if st == "UNREADABLE":
+        raise CoordinatorOpsError(f"Corrupted/unreadable slots file: {path} (refusing to overwrite or grant slot)", 1)
+    if st == "ABSENT" or not raw:
         return {"schema": "harness-loop.slots.v1", "capacity": 1, "holders": [], "queue": [], "updated_at": _now_iso()}
     raw.setdefault("capacity", 1)
     raw.setdefault("holders", [])

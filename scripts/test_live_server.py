@@ -232,6 +232,17 @@ class TestLiveServer(unittest.TestCase):
                 finally:
                     srv_adopt2.stop()
 
+                # B3: HookStateStore refuses to overwrite corrupt UTF-8 live_hooks.json on disk
+                bad_hooks_dir = repo / ".agent-loop" / "runs" / "r-bad-hooks"
+                bad_hooks_dir.mkdir(parents=True)
+                bad_hooks_path = bad_hooks_dir / ls_mod.LIVE_HOOKS_FILE
+                bad_hooks_bytes = b'{"version": 1, "sessions": {"s1": {"message": "bad-\xff"}}, "recent_events": []}\n'
+                bad_hooks_path.write_bytes(bad_hooks_bytes)
+                hs_bad = ls_mod.HookStateStore(bad_hooks_dir, debounce_sec=0.0)
+                hs_bad.ingest({"harness": "claude", "session_id": "s2", "event_type": "PreToolUse"})
+                hs_bad.flush()
+                self.assertEqual(bad_hooks_path.read_bytes(), bad_hooks_bytes, "Corrupt live_hooks.json MUST NOT be overwritten!")
+
                 # N7: Assert json.dumps runs OUTSIDE `_sse_lock` and `_format_sse_frame` NEVER iterates `_sse_subscribers`
                 class CountingSet(set):
                     def __init__(self) -> None:

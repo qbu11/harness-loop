@@ -2484,56 +2484,33 @@ def _probe_claude_bg_state(
 
 
 def _load_pid_file_checked(job: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    """Tri-state reader for `job['pid_file']`: ('ABSENT', {}), ('OK', dict), or ('UNREADABLE', {})."""
+    """All-or-nothing tri-state validated reader for `job['pid_file']`: ('ABSENT', {}), ('OK', dict), or ('UNREADABLE', {})."""
     pf_str = str(job.get("pid_file") or "").strip()
     if not pf_str:
         return "ABSENT", {}
-    return _common.read_json_dict_checked(Path(pf_str), strict_utf8=False)
-
-
-def _parse_nonneg_int_field(raw: Any) -> tuple[bool, int]:
-    """Parse an optional non-negative integer PID/PGID field strictly (rejects bool/list/dict/float/invalid str)."""
-    if raw is None or raw == "":
-        return True, 0
-    if isinstance(raw, bool):
-        return False, 0
-    if isinstance(raw, int):
-        return (True, raw) if raw >= 0 else (False, 0)
-    if isinstance(raw, str):
-        s = raw.strip()
-        if not s:
-            return True, 0
-        try:
-            val = int(s)
-            return (True, val) if val >= 0 else (False, 0)
-        except ValueError:
-            return False, 0
-    return False, 0
+    return _common.read_pid_file_checked(Path(pf_str))
 
 
 def _read_pid_file_snapshot(job: dict[str, Any]) -> tuple[int, int, int, str, dict[str, Any]]:
-    """Single-read `(child_pid, child_pgid, wrapper_pid, pf_state, pdata)` combining job/claim fields and pid_file."""
+    """Single-read `(child_pid, child_pgid, wrapper_pid, pf_state, pdata)` combining job/claim fields and pid_file.
+
+    All-or-nothing invariant: corrupt/unreadable pid_file NEVER overrides job PIDs with partial values.
+    """
     pid = int(job.get("pid") or 0)
     pgid = int(job.get("child_pgid") or job.get("pgid") or 0)
     wpid = int(job.get("wrapper_pid") or 0)
     pf_str = str(job.get("pid_file") or "").strip()
     pf_state, pdata = _load_pid_file_checked(job)
     if pf_state == "OK":
-        ok_cp, cp = _parse_nonneg_int_field(pdata.get("child_pid"))
-        ok_cg, cg = _parse_nonneg_int_field(pdata.get("child_pgid"))
-        ok_wp, wp = _parse_nonneg_int_field(pdata.get("wrapper_pid"))
-        if ok_cp and cp > 0:
+        cp = int(pdata.get("child_pid") or 0)
+        cg = int(pdata.get("child_pgid") or 0)
+        wp = int(pdata.get("wrapper_pid") or 0)
+        if cp > 0:
             pid = cp
-        if ok_cg and cg > 0:
+        if cg > 0:
             pgid = cg
-        if ok_wp and wp > 0:
+        if wp > 0:
             wpid = wp
-        ok_id_strs = all(
-            pdata.get(k) is None or isinstance(pdata.get(k), str)
-            for k in ("wrapper_lstart", "child_lstart", "spawn_token")
-        )
-        if not (ok_cp and ok_cg and ok_wp and ok_id_strs):
-            pf_state = "UNREADABLE"
     # Invariant (#4): baseline 92f44f0 `--no-tmux` jobs launched with `start_new_session=True` recorded ONLY
     # leader `pid` (no `child_pgid`/`pid_file`). If `pid` is a group leader OR already exited (leaving same-group
     # children alive under PGID `pid`), expose `pgid = pid` so both liveness probes and stop paths cover the group!
@@ -2716,14 +2693,20 @@ def _verify_job_entities_identity(
     wd_str = str(job.get("workdir") or "").strip()
     self_pid, self_pgid = os.getpid(), os.getpgrp()
 
-    rec_wlstart = str(job.get("wrapper_lstart") or "").strip()
-    rec_clstart = str(job.get("child_lstart") or "").strip()
+    job_wpid = int(job.get("wrapper_pid") or 0)
+    job_cpid = int(job.get("pid") or 0)
+    rec_wlstart = str(job.get("wrapper_lstart") or "").strip() if (job_wpid == 0 or wrapper_pid == job_wpid) else ""
+    rec_clstart = str(job.get("child_lstart") or "").strip() if (job_cpid == 0 or pid == job_cpid) else ""
     spawn_tok = str(job.get("spawn_token") or "").strip()
     pf_state, pdata = pid_file_snap if pid_file_snap is not None else _load_pid_file_checked(job)
     pid_file_unreadable = pf_state == "UNREADABLE"
     if pf_state == "OK":
-        rec_wlstart = rec_wlstart or str(pdata.get("wrapper_lstart") or "").strip()
-        rec_clstart = rec_clstart or str(pdata.get("child_lstart") or "").strip()
+        pf_wp = int(pdata.get("wrapper_pid") or 0)
+        pf_cp = int(pdata.get("child_pid") or 0)
+        if pf_wp == 0 or wrapper_pid == pf_wp:
+            rec_wlstart = rec_wlstart or str(pdata.get("wrapper_lstart") or "").strip()
+        if pf_cp == 0 or pid == pf_cp:
+            rec_clstart = rec_clstart or str(pdata.get("child_lstart") or "").strip()
         spawn_tok = spawn_tok or str(pdata.get("spawn_token") or "").strip()
 
     ex_rec = _is_job_exit_recorded(job)
@@ -4350,15 +4333,12 @@ def _launch_in_tmux(
         while time.monotonic() < deadline:
             if cancel_check is not None and cancel_check():
                 break
-            if pid_file.exists():
-                try:
-                    pdata = json.loads(pid_file.read_text(encoding="utf-8", errors="replace"))
-                    child_pid = int(pdata.get("child_pid") or 0)
-                    child_pgid = int(pdata.get("child_pgid") or 0)
-                    if child_pid > 0:
-                        break
-                except (OSError, json.JSONDecodeError, ValueError):
-                    pass
+            pf_st, pdata = _common.read_pid_file_checked(pid_file)
+            if pf_st == "OK":
+                child_pid = int(pdata.get("child_pid") or 0)
+                child_pgid = int(pdata.get("child_pgid") or 0)
+                if child_pid > 0:
+                    break
             time.sleep(0.05)
 
     return {
@@ -6433,10 +6413,14 @@ def _evaluate_signoff_gate(
         if not ok_contract:
             blockers.extend(contract_blockers)
         if (run_dir / wb_mod.BOARD_FILENAME).exists():
-            open_blocking_findings = wb_mod.count_open_blocking_findings(run_dir)
-            if open_blocking_findings:
-                f_ids = ", ".join(str(f.get("id") or "?") for f in open_blocking_findings[:10])
-                blockers.append(f"任务板仍有 {len(open_blocking_findings)} 条未闭环 [BLOCKING] 审查项（{f_ids}），请先修复并 task finding-resolve 后再结项")
+            try:
+                open_blocking_findings = wb_mod.count_open_blocking_findings(run_dir)
+            except wb_mod.BoardError as exc:
+                blockers.append(f"任务板文件损坏无法读取（{exc}），拒绝放行签核")
+            else:
+                if open_blocking_findings:
+                    f_ids = ", ".join(str(f.get("id") or "?") for f in open_blocking_findings[:10])
+                    blockers.append(f"任务板仍有 {len(open_blocking_findings)} 条未闭环 [BLOCKING] 审查项（{f_ids}），请先修复并 task finding-resolve 后再结项")
 
     return len(blockers) == 0, blockers, {
         "verdict": cur_verdict, "verdict_event": verdict_event, "has_verifier_pass_event": has_verifier_pass_event,
@@ -7441,9 +7425,10 @@ def _launch_wrapper_process(
         t_pgid = int(tmux_info.get("child_pgid") or 0)
         w_pid = int(tmux_info.get("tmux_pane_pid") or 0)
         if read_lstarts:
-            pdata = _common.read_json_dict(pid_file, strict_utf8=False)
-            wrapper_lstart = str(pdata.get("wrapper_lstart") or "").strip()
-            child_lstart = str(pdata.get("child_lstart") or "").strip()
+            pf_st0, pdata = _common.read_pid_file_checked(pid_file)
+            if pf_st0 == "OK":
+                wrapper_lstart = str(pdata.get("wrapper_lstart") or "").strip()
+                child_lstart = str(pdata.get("child_lstart") or "").strip()
             if not wrapper_lstart and w_pid > 0:
                 _, wrapper_lstart = _read_pid_lstart(w_pid)
         return tmux_info, None, t_pid, t_pgid, w_pid, wrapper_lstart, child_lstart
@@ -7464,10 +7449,10 @@ def _launch_wrapper_process(
     while time.monotonic() < deadline:
         if cancel_check is not None and cancel_check():
             break
-        pdata = _common.read_json_dict(pid_file, strict_utf8=False)
-        if pdata:
-            _, cpid = _parse_nonneg_int_field(pdata.get("child_pid"))
-            _, cpgid = _parse_nonneg_int_field(pdata.get("child_pgid"))
+        pf_st_p, pdata = _common.read_pid_file_checked(pid_file)
+        if pf_st_p == "OK":
+            cpid = int(pdata.get("child_pid") or 0)
+            cpgid = int(pdata.get("child_pgid") or 0)
             if read_lstarts:
                 if pdata.get("wrapper_lstart"):
                     wrapper_lstart = str(pdata["wrapper_lstart"]).strip()
@@ -13045,7 +13030,9 @@ def _update_job_terminal_state(
         _publish_redacted_reply_file(raw_reply_to_clean[0], raw_reply_to_clean[1])
     claim_released = False
     if release_wd is not None:
-        claim_released = _release_workdir_writer_claim(repo, release_wd, job_id=job_id)
+        claim_released = _release_workdir_writer_claim(
+            repo, release_wd, job_id=job_id, spawn_token=str((job_snap or {}).get("spawn_token") or ""),
+        )
     if rt_to_clean:
         _cleanup_job_runtime(rt_to_clean, job_id)
         if not Path(rt_to_clean).exists():

@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, NoReturn, Optional, TextIO
 
-from _common import atomic_write_text, read_json_dict
+from _common import atomic_write_text, read_json_dict_checked
 
 try:
     import fcntl
@@ -225,7 +225,10 @@ def save_registry(reg: dict[str, Any]) -> None:
 
 
 def load_runtime_state() -> dict[str, Any]:
-    raw = read_json_dict(state_path())
+    path = state_path()
+    st, raw = read_json_dict_checked(path, strict_utf8=True)
+    if st == "UNREADABLE":
+        raise RegistryError(f"Corrupted/unreadable runtime state file: {path} (refusing to overwrite or ignore)", 1)
     rounds = raw.get("rounds")
     failed = raw.get("failed")
     return {

@@ -303,6 +303,15 @@ class TestHarnessRegistry(unittest.TestCase):
         st = hr.load_runtime_state()
         self.assertEqual(st, {"rounds": {}, "failed": {}})
 
+        # B3: Corrupt UTF-8 runtime_state.json raises RegistryError and refuses overwrite
+        corrupt_rt = b'{"failed": {"codex": {"why": "bad-\xff"}}, "rounds": {}}\n'
+        hr.state_path().write_bytes(corrupt_rt)
+        with self.assertRaises(hr.RegistryError):
+            hr.load_runtime_state()
+        with self.assertRaises(hr.RegistryError):
+            hr.note_member_failure("claude", "err")
+        self.assertEqual(hr.state_path().read_bytes(), corrupt_rt)
+
 
 if __name__ == "__main__":
     unittest.main()

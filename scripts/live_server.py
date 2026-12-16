@@ -247,14 +247,16 @@ class HookStateStore:
         self.debounce_sec = max(0.0, float(debounce_sec))
         self._lock = threading.Lock()
         self._timer: Optional[threading.Timer] = None
+        self._corrupt_on_disk = False
         self._state = self._hydrate()
 
     def _empty_state(self) -> dict[str, Any]:
         return {"version": HOOK_STORE_VERSION, "updated_at": _now_iso(), "sessions": {}, "recent_events": []}
 
     def _hydrate(self) -> dict[str, Any]:
-        raw = read_json_dict(self.store_path)
-        if raw.get("version") != HOOK_STORE_VERSION:
+        st, raw = read_json_dict_checked(self.store_path, strict_utf8=True)
+        self._corrupt_on_disk = st == "UNREADABLE"
+        if st != "OK" or raw.get("version") != HOOK_STORE_VERSION:
             return self._empty_state()
         now_ts = time.time()
         fresh = lambda e: isinstance(e, dict) and (now_ts - float(e.get("received_epoch", 0.0))) <= HYDRATE_MAX_AGE_SECONDS
@@ -318,6 +320,8 @@ class HookStateStore:
         self._timer.start()
 
     def _flush_now_locked(self) -> None:
+        if self._corrupt_on_disk:
+            return
         write_json_atomic(self.store_path, self._state)
 
     def flush(self) -> None:
@@ -631,11 +635,14 @@ def _harness_snapshot(*, auto_scan: bool = False) -> dict[str, Any]:
         reg = hr_mod.load_registry(auto_scan=auto_scan)
     except hr_mod.RegistryError:
         pass
-    cooldowns = {
-        m_name: cd
-        for m_name in (reg.get("members") or {})
-        if (cd := hr_mod.check_member_cooldown(m_name)) is not None
-    }
+    try:
+        cooldowns = {
+            m_name: cd
+            for m_name in (reg.get("members") or {})
+            if (cd := hr_mod.check_member_cooldown(m_name)) is not None
+        }
+    except hr_mod.RegistryError:
+        cooldowns = {}
     return {
         "me": hr_mod.detect_host_member(reg),
         "members": reg.get("members") or {},
@@ -657,11 +664,18 @@ def collect_dashboard_state(
         except (OSError, ValueError):
             has_active_run = False
 
-    board = wb.list_board(run_dir) if has_active_run else {
+    empty_board = {
         "ok": True, "board_path": "", "counts": {col: 0 for col in wb.COLUMN_ORDER},
         "tasks": [], "by_column": {col: [] for col in wb.COLUMN_ORDER},
         "findings_total": 0, "open_blocking_findings": 0, "findings": [], "pending_decisions_count": 0, "decisions": [],
     }
+    if has_active_run:
+        try:
+            board = wb.list_board(run_dir)
+        except wb.BoardError as exc:
+            board = {**empty_board, "ok": False, "error": str(exc)}
+    else:
+        board = empty_board
     try:
         worktrees = wops.list_worktrees(repo)["worktrees"]
     except wops.WorkspaceError:
