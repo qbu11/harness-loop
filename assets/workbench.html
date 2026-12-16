@@ -1573,10 +1573,14 @@ window.__HL_TOKEN__ = __HL_UI_TOKEN__;
     cbPill.className = "pill " + (cb === "CLOSED" ? "ok" : (cb === "HALF_OPEN" ? "warn" : "danger"));
 
     const hMe = ((d.harnesses || {}).me) || "local";
-    const sl = (d.slots && d.slots.state) ? d.slots.state : (d.slots || {});
+    const slotsRaw = d.slots || {};
+    const slotsBad = slotsRaw.ok === false || Boolean(slotsRaw.error);
+    const sl = slotsRaw.state ? slotsRaw.state : slotsRaw;
     const holders = (sl.holders || []).length;
     const cap = sl.capacity || 1;
-    $("host-slot-pill").textContent = `宿主: ${hMe} · Slots: ${holders}/${cap}`;
+    const hsPill = $("host-slot-pill");
+    hsPill.textContent = slotsBad ? `宿主: ${hMe} · Slots: 异常` : `宿主: ${hMe} · Slots: ${holders}/${cap}`;
+    hsPill.className = "pill " + (slotsBad ? "danger" : "");
   }
 
   function combinedThreads() {
@@ -2090,11 +2094,17 @@ window.__HL_TOKEN__ = __HL_UI_TOKEN__;
   }
 
   function renderCoordinator() {
-    const sl = (state.data.slots && state.data.slots.state) ? state.data.slots.state : (state.data.slots || {});
+    const slotsRaw = state.data.slots || {};
+    const listEl = $("slots-list");
+    if (slotsRaw.ok === false || slotsRaw.error) {
+      $("slots-summary-hint").textContent = "槽位状态读取失败";
+      listEl.innerHTML = `<div class="task-card"><span class="pill danger">ERROR</span> ${esc(slotsRaw.error || "槽位文件损坏，拒绝分配或覆盖")}</div>`;
+      return;
+    }
+    const sl = slotsRaw.state ? slotsRaw.state : slotsRaw;
     const holders = toList(sl.holders);
     const queued = toList(sl.queue);
     $("slots-summary-hint").textContent = `Capacity: ${sl.capacity || 1} · Holders: ${holders.length} · Queued: ${queued.length}`;
-    const listEl = $("slots-list");
     const items = [];
     holders.forEach((h) => {
       items.push(`<div class="task-card">
@@ -2120,10 +2130,13 @@ window.__HL_TOKEN__ = __HL_UI_TOKEN__;
     const members = h.members || {};
     const tested = h.tested || {};
     const cooldowns = h.cooldowns || {};
+    const stateErr = String(h.state_error || "");
     const names = Object.keys(members);
     const tbody = $("harnesses-tbody");
     if (!names.length) {
-      tbody.innerHTML = '<tr><td colspan="5" class="muted">未发现已注册成员，点击 Scan 扫描本机</td></tr>';
+      tbody.innerHTML = stateErr
+        ? `<tr><td colspan="5"><span class="pill danger">状态异常</span> ${esc(stateErr)}</td></tr>`
+        : '<tr><td colspan="5" class="muted">未发现已注册成员，点击 Scan 扫描本机</td></tr>';
       return;
     }
     tbody.innerHTML = names.map((name) => {
@@ -2132,7 +2145,9 @@ window.__HL_TOKEN__ = __HL_UI_TOKEN__;
       const tPill = !t ? '<span class="pill">未探测</span>'
         : (t.answers ? `<span class="pill ok">answers${t.writes ? "+writes" : ""}</span>` : `<span class="pill danger">失败</span>`);
       const cd = cooldowns[name];
-      const cdHtml = cd ? `<span class="pill danger">${esc(cd.remaining_sec || cd.why || "cooldown")}s</span>` : '<span class="pill ok">正常</span>';
+      const cdHtml = stateErr
+        ? `<span class="pill danger" title="${esc(stateErr)}">状态文件异常</span>`
+        : (cd ? `<span class="pill danger">${esc(cd.remaining_sec || cd.why || "cooldown")}s</span>` : '<span class="pill ok">正常</span>');
       return `<tr>
         <td><strong><code>${esc(name)}</code></strong><div class="muted" style="font-size:11px;">${esc(m.label || m.short || "")}</div></td>
         <td><code>${esc(m.kind || "")}</code></td>

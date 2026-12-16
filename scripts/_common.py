@@ -107,10 +107,13 @@ def read_pid_file_checked(
     *,
     expected_spawn_token: str = "",
     expected_job_id: str = "",
+    expected_wrapper_pid: int = 0,
+    require_identity: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     """All-or-nothing tri-state validated pid_file reader: ('ABSENT', {}), ('OK', normalized), or ('UNREADABLE', {}).
 
-    Rejects foreign pid_files when expected_spawn_token or expected_job_id conflicts with a non-empty file value.
+    Rejects foreign pid_files when expected_spawn_token, expected_job_id, or expected_wrapper_pid conflicts.
+    When `require_identity=True` (startup polling), requires expected wrapper_pid and spawn_token to be present and match.
     """
     st, raw = read_json_dict_checked(path, strict_utf8=False)
     if st != "OK":
@@ -124,10 +127,18 @@ def read_pid_file_checked(
     )
     if not (ok_cp and ok_cg and ok_wp and ok_strs):
         return "UNREADABLE", {}
+    if expected_wrapper_pid > 0:
+        if require_identity and wp != expected_wrapper_pid:
+            return "UNREADABLE", {}
+        if wp > 0 and wp != expected_wrapper_pid:
+            return "UNREADABLE", {}
     exp_tok = expected_spawn_token.strip()
     pf_tok = str(raw.get("spawn_token") or "").strip()
-    if exp_tok and pf_tok and pf_tok != exp_tok:
-        return "UNREADABLE", {}
+    if exp_tok:
+        if require_identity and pf_tok != exp_tok:
+            return "UNREADABLE", {}
+        if pf_tok and pf_tok != exp_tok:
+            return "UNREADABLE", {}
     exp_jid = expected_job_id.strip()
     pf_jid = str(raw.get("job_id") or "").strip()
     if exp_jid and pf_jid and pf_jid != exp_jid:

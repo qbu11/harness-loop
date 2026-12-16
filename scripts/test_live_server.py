@@ -279,7 +279,43 @@ class TestLiveServer(unittest.TestCase):
                     self.assertIn("s-after", reloaded["sessions"], "Post-recovery hook event MUST persist!")
                     self.assertIn("s-pending", reloaded["sessions"], "Pending in-memory event MUST survive recovery!")
 
-                    # N1 + N2: Corrupt slots.json returns structured HTTP 500 JSON (not unhandled exception) and dashboard ok=False
+                    # B3-R: Same-session newer repaired `idle` beats older pending `running`, even with 200 backlog events!
+                    b3r_dir = repo / ".agent-loop" / "runs" / "r-b3r-cap"
+                    b3r_dir.mkdir(parents=True)
+                    b3r_path = b3r_dir / ls_mod.LIVE_HOOKS_FILE
+                    b3r_path.write_bytes(b'{"version": 2, "bad-\xff": 1}\n')
+                    hs_cap = ls_mod.HookStateStore(b3r_dir, debounce_sec=0.0)
+                    base_ep = time.time() - 500.0
+                    for idx in range(ls_mod.MAX_RECENT_EVENTS):
+                        with mock.patch.object(ls_mod.time, "time", return_value=base_ep + idx):
+                            _, err_i = hs_cap.ingest_with_status({"harness": "claude", "session_id": "s-conflict", "event_type": "PreToolUse", "message": f"old-{idx}"})
+                            self.assertTrue(err_i)
+                    # Restore file with NEWER `idle` state for SAME session `s-conflict`
+                    newer_ep = base_ep + ls_mod.MAX_RECENT_EVENTS + 50.0
+                    repaired_newer = {
+                        "version": ls_mod.HOOK_STORE_VERSION, "updated_at": ts,
+                        "sessions": {"s-conflict": {"harness": "claude", "session_id": "s-conflict", "event_type": "Stop", "status": "idle", "message": "disk-newer-idle", "received_epoch": newer_ep, "received_at": ts}},
+                        "recent_events": [{"harness": "claude", "session_id": "s-conflict", "event_type": "Stop", "status": "idle", "message": "disk-newer-idle", "received_epoch": newer_ep, "received_at": ts}],
+                    }
+                    b3r_path.write_text(json.dumps(repaired_newer), encoding="utf-8")
+                    with mock.patch.object(ls_mod.time, "time", return_value=newer_ep + 1.0):
+                        _, err_rec = hs_cap.ingest_with_status({"harness": "codex", "session_id": "s-other", "event_type": "PreToolUse", "message": "post-repair"})
+                        self.assertEqual(err_rec, "")
+                    hs_cap.flush()
+                    reloaded_cap = ls_mod.HookStateStore(b3r_dir, debounce_sec=0.0).snapshot()
+                    self.assertEqual(reloaded_cap["sessions"]["s-conflict"]["status"], "idle", "Newer repaired disk `idle` MUST NOT regress to older pending `running`!")
+                    self.assertTrue(any(e.get("message") == "disk-newer-idle" for e in reloaded_cap["recent_events"]), "Newer disk event MUST NOT be truncated out by 200 older backlog events!")
+                    self.assertTrue(any(e.get("message") == "post-repair" for e in reloaded_cap["recent_events"]))
+
+                    # N1: Per-request persist_error isolation — healthy call returns "" even if a later call hits corruption
+                    _, err_ok1 = hs_cap.ingest_with_status({"harness": "codex", "session_id": "s-iso", "event_type": "Stop"})
+                    self.assertEqual(err_ok1, "")
+                    b3r_path.write_bytes(b'{"version": 2, "corrupt-\xff": 1}\n')
+                    _, err_bad2 = hs_cap.ingest_with_status({"harness": "codex", "session_id": "s-iso2", "event_type": "Stop"})
+                    self.assertTrue(err_bad2)
+
+                    # N1 + N2: Corrupt slots.json returns structured HTTP 500 JSON (not unhandled exception) and dashboard ok=False;
+                    #          and corrupt state.json surfaces state_error even when HARNESS_LOOP_RETRY_COOLDOWN=0
                     bad_slots_p = repo / ".agent-loop" / "slots.json"
                     bad_slots_p.parent.mkdir(parents=True, exist_ok=True)
                     bad_slots_p.write_bytes(b'{"capacity": 1, "holders": [{"owner": "bad-\xff"}]}\n')
@@ -289,6 +325,11 @@ class TestLiveServer(unittest.TestCase):
                     self.assertFalse(json.loads(ctx_sl.exception.read().decode("utf-8"))["ok"])
                     dash_st = ls_mod.collect_dashboard_state(repo, bad_hooks_dir, srv_hk.store, server=srv_hk)
                     self.assertFalse(dash_st["slots"]["ok"], "Dashboard MUST report slots ok=False when slots.json is corrupt!")
+
+                    # N2: Check workbench.html handles slots.ok===false and harnesses.state_error without fake green
+                    html_txt = ls_mod.DASHBOARD_HTML
+                    self.assertIn("slotsRaw.ok === false", html_txt)
+                    self.assertIn("state_error", html_txt)
                 finally:
                     srv_hk.stop()
 

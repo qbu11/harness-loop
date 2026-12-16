@@ -12479,6 +12479,88 @@ class Phase1InvariantHardeningTests(unittest.TestCase):
                         self.assertFalse(ok_leg, "Legacy conflicting PID override MUST fail closed!")
                         self.assertEqual(mock_term_mix.call_count, 0, "Legacy conflicting PID override MUST send 0 signals!")
 
+                    # N3 mutation-proof: 3 independent SINGLE-field conflict checks (token-only, wrapper_pid-only, child_pid-only)
+                    with mock.patch.object(loopctl, "_pid_exists_syscall", side_effect=lambda p: p in (44000, 44001, 44002, 44003)), \
+                         mock.patch.object(loopctl, "_pgid_exists_syscall", side_effect=lambda g: g in (44000, 44002)), \
+                         mock.patch.object(loopctl, "_verify_pid_pgid_match", return_value=("MATCH", "")):
+                        # 1) Token-only conflict (identical PIDs, ONLY spawn_token differs)
+                        pf_tok_only = root / "tok_only.pid.json"
+                        pf_tok_only.write_text(json.dumps({
+                            "wrapper_pid": 44000, "child_pid": 44001, "child_pgid": 44000,
+                            "wrapper_lstart": "Sun Dec 31 23:00:00 2025", "child_lstart": "Sun Dec 31 23:00:00 2025",
+                            "spawn_token": "foreign",
+                        }), encoding="utf-8")
+                        self.assertEqual(
+                            loopctl._load_pid_file_checked({**for_job, "pid_file": str(pf_tok_only)})[0],
+                            "UNREADABLE",
+                            "Token-only conflict MUST mark pid_file UNREADABLE!",
+                        )
+                        # 2) Wrapper-PID-only conflict (identical spawn_token & child_pid, ONLY wrapper_pid differs)
+                        pf_wp_only = root / "wp_only.pid.json"
+                        pf_wp_only.write_text(json.dumps({
+                            "wrapper_pid": 44002, "child_pid": 44001, "child_pgid": 44000,
+                            "spawn_token": "own",
+                        }), encoding="utf-8")
+                        self.assertEqual(
+                            loopctl._read_pid_file_snapshot({**for_job, "pid_file": str(pf_wp_only)})[3],
+                            "UNREADABLE",
+                            "Wrapper-PID-only conflict MUST mark snapshot UNREADABLE!",
+                        )
+                        # 3) Child-PID-only conflict (identical spawn_token & wrapper_pid, ONLY child_pid differs)
+                        pf_cp_only = root / "cp_only.pid.json"
+                        pf_cp_only.write_text(json.dumps({
+                            "wrapper_pid": 44000, "child_pid": 44003, "child_pgid": 44000,
+                            "spawn_token": "own",
+                        }), encoding="utf-8")
+                        self.assertEqual(
+                            loopctl._read_pid_file_snapshot({**for_job, "pid_file": str(pf_cp_only)})[3],
+                            "UNREADABLE",
+                            "Child-PID-only conflict MUST mark snapshot UNREADABLE!",
+                        )
+
+                        # B1-R end-to-end: startup pollution (stale pid_file lacking spawn_token/wrapper_pid) + late real pid_file + cancel -> 0 signals to 44002!
+                        pf_stale = root / "stale_start.pid.json"
+                        pf_stale.write_text(json.dumps({
+                            "child_pid": 44003, "child_pgid": 44002,
+                            "child_lstart": "Mon Jan  1 00:00:00 2026",
+                        }), encoding="utf-8")
+                        spec_b1r = root / "b1r_start.spec.json"
+                        spec_b1r.write_text(json.dumps({"job_id": "job-b1r-s", "spawn_token": "tok-real-s"}), encoding="utf-8")
+                        fake_wp_s = mock.Mock()
+                        fake_wp_s.pid = 55500
+                        fake_wp_s.poll.return_value = 0
+                        with mock.patch.object(loopctl.subprocess, "Popen", return_value=fake_wp_s):
+                            _, _, sp_pid, sp_pgid, sp_wpid, _, sp_clstart = loopctl._launch_wrapper_process(
+                                spec_b1r, use_tmux=False, tmux_sess="", repo=repo, win_name="w",
+                                workdir=repo, pid_file=pf_stale, exit_file=root / "b1r_s.exit.json",
+                                run_id="r-b1r-s", proc_env=dict(os.environ), poll_sec=0.05, read_lstarts=True,
+                            )
+                        self.assertNotEqual(sp_pid, 44003, "Startup polling MUST NOT adopt stale pid_file lacking wrapper_pid/spawn_token!")
+                        self.assertNotEqual(sp_pgid, 44002)
+                        self.assertEqual(sp_clstart, "")
+
+                        # Even if a manifest was ALREADY polluted with 44003/44002 + real lstart and real pid_file later arrives -> 0 signals to 44002!
+                        pf_real_late = root / "real_late.pid.json"
+                        pf_real_late.write_text(json.dumps({
+                            "wrapper_pid": 55500, "child_pid": 55501, "child_pgid": 55500,
+                            "spawn_token": "tok-real-s",
+                        }), encoding="utf-8")
+                        rd_pol = root / "run_polluted"
+                        rd_pol.mkdir()
+                        pol_job = {
+                            "job_id": "job-pol", "harness": "codex", "backend": "wrapper", "mode": "write",
+                            "workdir": str(repo), "status": "RUNNING", "pid": 44003, "child_pgid": 44002,
+                            "wrapper_pid": 55500, "child_lstart": "Mon Jan  1 00:00:00 2026",
+                            "pid_file": str(pf_real_late), "spawn_token": "tok-real-s",
+                        }
+                        (rd_pol / loopctl.MANIFEST_FILE).write_text(
+                            json.dumps({"run_id": "r-pol", "phase": "CODEX_EXECUTING", "delivery_generation": 1, "jobs": [pol_job]}),
+                            encoding="utf-8",
+                        )
+                        ok_pol, _ = loopctl._request_cancel_and_stop_job(repo, rd_pol, "job-pol")
+                        self.assertFalse(ok_pol, "Conflicted polluted manifest MUST fail closed!")
+                        self.assertEqual(mock_term_mix.call_count, 0, "Conflicted lstart MUST NEVER authorize killing PGID 44002!")
+
                     # Even with valid pid_file overriding wrapper_pid=44002 (no wrapper_lstart), NEVER bind 44000's lstart to 44002!
                     pf_diff_wp = root / "diff_wp.pid.json"
                     pf_diff_wp.write_text(json.dumps({"wrapper_pid": 44002}), encoding="utf-8")

@@ -248,6 +248,7 @@ class HookStateStore:
         self._lock = threading.Lock()
         self._timer: Optional[threading.Timer] = None
         self._persist_error: str = ""
+        self._pending_events: list[dict[str, Any]] = []
         self._state = self._hydrate()
 
     @property
@@ -258,11 +259,33 @@ class HookStateStore:
     def _empty_state(self) -> dict[str, Any]:
         return {"version": HOOK_STORE_VERSION, "updated_at": _now_iso(), "sessions": {}, "recent_events": []}
 
+    @staticmethod
+    def _event_epoch(ev: Any) -> float:
+        if not isinstance(ev, dict):
+            return 0.0
+        try:
+            return float(ev.get("received_epoch") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    @staticmethod
+    def _event_dedup_key(ev: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            HookStateStore._event_epoch(ev),
+            str(ev.get("session_id") or ""),
+            str(ev.get("harness") or ""),
+            str(ev.get("event_type") or ""),
+            str(ev.get("status") or ""),
+            str(ev.get("tool_name") or ""),
+            str(ev.get("message") or ""),
+            str(ev.get("received_at") or ""),
+        )
+
     def _hydrate_from_raw(self, raw: dict[str, Any]) -> dict[str, Any]:
         if raw.get("version") != HOOK_STORE_VERSION:
             return self._empty_state()
         now_ts = time.time()
-        fresh = lambda e: isinstance(e, dict) and (now_ts - float(e.get("received_epoch", 0.0))) <= HYDRATE_MAX_AGE_SECONDS
+        fresh = lambda e: isinstance(e, dict) and (now_ts - self._event_epoch(e)) <= HYDRATE_MAX_AGE_SECONDS
         sessions = {sid: entry for sid, entry in (raw.get("sessions") or {}).items() if fresh(entry)}
         events = [ev for ev in (raw.get("recent_events") or []) if fresh(ev)][-MAX_RECENT_EVENTS:]
         return {
@@ -270,9 +293,39 @@ class HookStateStore:
             "sessions": sessions, "recent_events": events,
         }
 
-    def _merge_states(self, base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
-        merged_sessions = {**(base.get("sessions") or {}), **(overlay.get("sessions") or {})}
-        merged_events = (list(base.get("recent_events") or []) + list(overlay.get("recent_events") or []))[-MAX_RECENT_EVENTS:]
+    def _merge_states(
+        self,
+        disk_state: dict[str, Any],
+        pending_events: list[dict[str, Any]],
+        mem_sessions: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        merged_sessions: dict[str, Any] = dict(disk_state.get("sessions") or {})
+        for sid, entry in (mem_sessions or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            cur = merged_sessions.get(sid)
+            if not isinstance(cur, dict) or self._event_epoch(entry) > self._event_epoch(cur):
+                merged_sessions[sid] = entry
+        for ev in pending_events:
+            if not isinstance(ev, dict):
+                continue
+            sid = str(ev.get("session_id") or "").strip()
+            if sid:
+                cur = merged_sessions.get(sid)
+                if not isinstance(cur, dict) or self._event_epoch(ev) > self._event_epoch(cur):
+                    merged_sessions[sid] = ev
+        indexed: list[tuple[float, int, dict[str, Any]]] = []
+        seen: set[tuple[Any, ...]] = set()
+        for seq_idx, ev in enumerate(list(disk_state.get("recent_events") or []) + list(pending_events)):
+            if not isinstance(ev, dict):
+                continue
+            key = self._event_dedup_key(ev)
+            if key in seen:
+                continue
+            seen.add(key)
+            indexed.append((self._event_epoch(ev), seq_idx, ev))
+        indexed.sort(key=lambda t: (t[0], t[1]))
+        merged_events = [t[2] for t in indexed][-MAX_RECENT_EVENTS:]
         return {
             "version": HOOK_STORE_VERSION, "updated_at": _now_iso(),
             "sessions": merged_sessions, "recent_events": merged_events,
@@ -299,16 +352,12 @@ class HookStateStore:
             self.run_dir = new_run_dir
             self.store_path = new_run_dir / LIVE_HOOKS_FILE
             hydrated = self._hydrate()
-            merged_sessions = {**old_sessions, **(hydrated.get("sessions") or {})}
-            merged_events = (list(hydrated.get("recent_events") or []) + old_events)[-MAX_RECENT_EVENTS:]
-            self._state = {
-                "version": HOOK_STORE_VERSION, "updated_at": _now_iso(),
-                "sessions": merged_sessions, "recent_events": merged_events,
-            }
-            if merged_events or merged_sessions:
+            self._state = self._merge_states(hydrated, old_events, mem_sessions=old_sessions)
+            self._pending_events = list(old_events) if self._persist_error else []
+            if self._state["recent_events"] or self._state["sessions"]:
                 self._flush_now_locked()
 
-    def ingest(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def ingest_with_status(self, payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
         now_epoch, now_iso = time.time(), _now_iso()
         harness = str(payload.get("harness") or "unknown").strip()
         session_id = str(payload.get("session_id") or payload.get("job_id") or f"{harness}:default").strip()
@@ -326,15 +375,21 @@ class HookStateStore:
                 self._persist_error = f"Corrupted/unreadable hooks file: {self.store_path} (refusing to overwrite)"
             else:
                 if disk_st == "OK" and self._persist_error:
-                    self._state = self._merge_states(self._hydrate_from_raw(disk_raw), self._state)
+                    self._state = self._merge_states(self._hydrate_from_raw(disk_raw), self._pending_events)
                 self._persist_error = ""
             prev = self._state["sessions"].get(session_id) or {}
             entry["state_started_at"] = (prev.get("state_started_at") if prev.get("status") == status else now_iso) or now_iso
-            self._state["sessions"][session_id] = entry
+            if not isinstance(prev, dict) or self._event_epoch(entry) >= self._event_epoch(prev):
+                self._state["sessions"][session_id] = entry
             self._state["recent_events"] = (self._state["recent_events"] + [entry])[-MAX_RECENT_EVENTS:]
+            self._pending_events = (self._pending_events + [entry])[-MAX_RECENT_EVENTS:]
             self._state["updated_at"] = now_iso
             if not self._persist_error:
                 self._schedule_flush_locked()
+            return entry, self._persist_error
+
+    def ingest(self, payload: dict[str, Any]) -> dict[str, Any]:
+        entry, _ = self.ingest_with_status(payload)
         return entry
 
     def _schedule_flush_locked(self) -> None:
@@ -351,10 +406,15 @@ class HookStateStore:
         if disk_st == "UNREADABLE":
             self._persist_error = f"Corrupted/unreadable hooks file: {self.store_path} (refusing to overwrite)"
             return False
-        if disk_st == "OK" and self._persist_error:
-            self._state = self._merge_states(self._hydrate_from_raw(disk_raw), self._state)
+        if disk_st == "OK" and (self._persist_error or self._pending_events):
+            self._state = self._merge_states(self._hydrate_from_raw(disk_raw), self._pending_events)
+        try:
+            write_json_atomic(self.store_path, self._state)
+        except OSError as exc:
+            self._persist_error = f"Failed to persist hooks file {self.store_path}: {exc}"
+            return False
         self._persist_error = ""
-        write_json_atomic(self.store_path, self._state)
+        self._pending_events = []
         return True
 
     def flush(self) -> None:
@@ -673,6 +733,7 @@ def _harness_snapshot(*, auto_scan: bool = False) -> dict[str, Any]:
         pass
     state_error = ""
     try:
+        hr_mod.load_runtime_state()
         cooldowns = {
             m_name: cd
             for m_name in (reg.get("members") or {})
@@ -1746,10 +1807,9 @@ class LiveServer:
                 payload = self._read_json_body(max_bytes=262144, allow_empty=False, with_code=False)
                 if payload is None:
                     return
-                entry = parent.store.ingest(payload)
+                entry, persist_err = parent.store.ingest_with_status(payload)
                 snap = parent.store.snapshot()
                 parent._emit_sse("hook_event", {"ts": _now_iso(), "entry": entry, "sessions": snap.get("sessions") or {}})
-                persist_err = parent.store.persist_error
                 if persist_err:
                     self._send_json(500, {"ok": False, "error": persist_err, "code": "hooks_store_corrupt", "entry": entry})
                     return

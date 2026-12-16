@@ -2760,7 +2760,10 @@ def _verify_job_entities_identity(
             ok_l, cur_l = _read_pid_lstart(target_pid)
             if not ok_l or not cur_l:
                 return _absent_or_unknown(target_pid, f"cannot verify {label}={target_pid} lstart (query failed)")
-            return ("MATCH", "") if cur_l == rec_lstart else ("RECYCLED", f"{label}={target_pid} lstart changed ({rec_lstart} -> {cur_l})")
+            if cur_l != rec_lstart:
+                return "RECYCLED", f"{label}={target_pid} lstart changed ({rec_lstart} -> {cur_l})"
+            if not pid_file_unreadable:
+                return "MATCH", ""
         if group_stopped:
             if not is_wrapper and wrapper_state is not None:
                 if wrapper_state[0] in ("MATCH", "UNKNOWN"):
@@ -4349,7 +4352,11 @@ def _launch_in_tmux(
             if cancel_check is not None and cancel_check():
                 break
             pf_st, pdata = _common.read_pid_file_checked(
-                pid_file, expected_spawn_token=spec_tok, expected_job_id=spec_jid,
+                pid_file,
+                expected_spawn_token=spec_tok,
+                expected_job_id=spec_jid,
+                expected_wrapper_pid=pane_pid,
+                require_identity=True,
             )
             if pf_st == "OK":
                 child_pid = int(pdata.get("child_pid") or 0)
@@ -7448,7 +7455,11 @@ def _launch_wrapper_process(
         exp_jid = str(spec_meta.get("job_id") or "").strip()
         if read_lstarts:
             pf_st0, pdata = _common.read_pid_file_checked(
-                pid_file, expected_spawn_token=exp_tok, expected_job_id=exp_jid,
+                pid_file,
+                expected_spawn_token=exp_tok,
+                expected_job_id=exp_jid,
+                expected_wrapper_pid=w_pid,
+                require_identity=True,
             )
             if pf_st0 == "OK":
                 wrapper_lstart = str(pdata.get("wrapper_lstart") or "").strip()
@@ -7477,7 +7488,11 @@ def _launch_wrapper_process(
         if cancel_check is not None and cancel_check():
             break
         pf_st_p, pdata = _common.read_pid_file_checked(
-            pid_file, expected_spawn_token=exp_tok, expected_job_id=exp_jid,
+            pid_file,
+            expected_spawn_token=exp_tok,
+            expected_job_id=exp_jid,
+            expected_wrapper_pid=w_pid,
+            require_identity=True,
         )
         if pf_st_p == "OK":
             cpid = int(pdata.get("child_pid") or 0)
