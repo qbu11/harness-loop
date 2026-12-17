@@ -69,13 +69,13 @@ python3 -B "$HOME/.agents/skills/harness-loop/scripts/loopctl.py" watch \
 
 | Harness | 常见简称 | 真实 CLI slug | 说明 |
 |---|---|---|---|
-| **Codex** | `GPT-6.3-Astra` / `6.3-astra` | `gpt-6.3-astra` | **本机默认主力**：实现、设计与对抗性代码审校（本机默认 `fast` 模式 `high`，`service_tier="fast"`，高危复杂审校可升 `xhigh`） |
+| **Codex** | `GPT-6.3-Astra` / `6.3-astra` | `gpt-6.3-astra` | **本机默认主力**：大项目/高危模块的独立后端、算法、重排障与对抗性代码审校（本机默认 `fast` 模式 `high`，`service_tier="fast"`，高危复杂审校可升 `xhigh`） |
 | **Codex** | `GPT-6.2-Astra` / `6.2-astra` | `gpt-6.2-astra` | 上代 Astra 型号 |
 | **Codex** | `GPT-6.2-Sol` / `6.2-sol` | `gpt-6.2-sol` | 备选后端实现与代码审校 |
 | **Codex** | `GPT-6-Astra` | `gpt-6-astra` | 上代 Astra 型号 |
 | **Codex** | `Codex Auto Review` | `codex-auto-review` | 独立只读审校 |
-| **Antigravity** | `Gemini 4 Neon` / `Gemini 4 Neon XHigh` | `gemini-4-neon`（`--effort xhigh`）/ `gemini-4-neon-xhigh` | **本机默认 `gemini-4-neon` `xhigh`**，架构、文档包、终审 |
-| **Claude Code** | `deepseek-v4.1-flash` / `fable` / `opus` | `deepseek-v4.1-flash`（`--effort max`） | **本机默认 `deepseek-v4.1-flash` `max`**；未配置注册表默认值时不传 `--model` 沿用全局设置 |
+| **Antigravity** | `Gemini 4 Neon` / `Gemini 4 Neon XHigh` | `gemini-4-neon`（`--effort xhigh`）/ `gemini-4-neon-xhigh` | **本机默认 `gemini-4-neon` `xhigh`**，架构规划、视觉/交互/文案把关、文档包与终审（非交互 `agy -p` 撞 429 可降级 `--model gemini-4-neon-medium` 并在交付时说明） |
+| **Claude Code** | `deepseek-v4.1-flash` / `fable` / `opus` | `deepseek-v4.1-flash`（`--effort max`） | **本机默认 `deepseek-v4.1-flash` `max`**，承担大部分前端与通用实现；未配置注册表默认值时不传 `--model` 沿用全局设置 |
 | **Kimi Code** | `k3.1-pro-highspeed` / `k3.1-pro` | `cc-switch-kimi-for-coding/k3.1-pro-highspeed` | **本机默认 `k3.1-pro-highspeed` via ACP**，高速并行实现与独立二审 |
 
 > 显式指定的模型若在目标客户端不可用，CLI 返回非零时 `loopctl.py` 立即报错并拒绝绑定会话，不静默替换模型。  
