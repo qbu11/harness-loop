@@ -7,7 +7,7 @@ metadata:
 
 # 多 Harness 动态闭环与实时控制台（`harness-loop`）
 
-本 Skill 用于协调多个 AI 编程 Harness 协同开发——内置 **Antigravity（`agy`，本机默认 `gemini-4-neon` `xhigh`）**、**Claude Code（`claude`，本机默认 `deepseek-v4.1-flash` `max`）**、**Codex（`codex`，本机默认 `gpt-6.3-astra` `high`）** 与 **Kimi Code（`kimi`，本机默认 `k3.1-pro-highspeed` via ACP）**，角色花名册、共享台账 `.agent-loop/` 与 `tmux` 编排均与具体 Harness 解耦，可平顺扩展更多 CLI/ACP Harness。
+本 Skill 用于协调多个 AI 编程 Harness 协同开发——内置 **Antigravity（`agy`，本机默认 `gemini-4-neon` `xhigh`）**、**Claude Code（`claude`，本机默认 `deepseek-v4.1-flash` `max`）**、**Codex（`codex`，本机默认 `gpt-6.3-astra` `fast` `high`）** 与 **Kimi Code（`kimi`，本机默认 `k3.1-pro-highspeed` via ACP）**，角色花名册、共享台账 `.agent-loop/` 与 `tmux` 编排均与具体 Harness 解耦，可平顺扩展更多 CLI/ACP Harness。
 
 ## 0. 日常高频入口（安装后直接使用 `harness-loop`）
 
@@ -136,12 +136,12 @@ CLI 包装器：`~/.local/bin/harness-loop`（直连 `"$HOME/.agents/skills/harn
 2. **零 Token 守候与严禁定时器轮询**：
    - `delegate`（异步派发）返回 `job_id` 与 `watch_cmd` 后，立即用后台命令（如 AGY `run_command` 设 `WaitMsBeforeAsync: 500`、`IsDaemon: false`）执行 `loopctl.py watch --repo <dir> (--job-id <id> | --wave <w>) --json`，随后**直接结束本轮**等待系统任务退出通知；**严禁**调用 `schedule` 设闹钟/定时器、写 `sleep` 循环或轮询 `tmux status`/`inspect`/`manage_task`。
    - `consult`（同步只读评审）本身阻塞至目标端返回，若被转入后台任务同样直接等待退出通知，**严禁**再设 `schedule` 定时器或轮询。
-3. **默认模型与深度按注册表自动生效**：`~/.config/harness-loop/registry.json` 中的成员默认模型与深度会自动作用于 `delegate` / `consult` / `cast`（未配置时继承目标 CLI 全局默认，且绝不跨端传递认证或 Provider 环境变量）。本机默认：`codex` = `gpt-6.3-astra` `high`、`agy` = `gemini-4-neon` `xhigh`、`claude` = `deepseek-v4.1-flash` `max`、`kimi` = `k3.1-pro-highspeed`。详细模型别名与多赛道用法见 [references/cross-harness-mesh.md](references/cross-harness-mesh.md)。
+3. **默认模型与深度按注册表自动生效**：`~/.config/harness-loop/registry.json` 中的成员默认模型与深度会自动作用于 `delegate` / `consult` / `cast`（未配置时继承目标 CLI 全局默认，且绝不跨端传递认证或 Provider 环境变量）。本机默认：`codex` = `gpt-6.3-astra` `fast` `high`（`~/.codex/config.toml` 中 `service_tier = "fast"`）、`agy` = `gemini-4-neon` `xhigh`、`claude` = `deepseek-v4.1-flash` `max`、`kimi` = `k3.1-pro-highspeed`。详细模型别名与多赛道用法见 [references/cross-harness-mesh.md](references/cross-harness-mesh.md)。
 4. **全量通读、完整跑测、一次性暴露全部问题与拒绝点修**：
    - 每次通过 `delegate` / `consult` / `cast` / `handoff` / Web Workbench 调用其他 Harness 时，`harness-loop` **自动注入 `[harness-loop 协作硬协议]`**（默认单次时间预算 `consult=300s` / `cast review|check|ask=5 min`、同步 `delegate --sync=1200s`，`scenes/review.md` 开启只读 `exec: true`）：
      - **审查端（`consult` / `review`；静态 `check` 仅做深度静态核验）**：必须在单次时间预算内通读完整 Diff、修改文件全文、调用方与测试；可执行审校场景须实跑只读测试验证（沙箱受限须如实写明命令与报错），**在本轮一次性指出范围内所有 `[BLOCKING]` / `[NON-BLOCKING]` / `[TECH-DEBT]` 问题**（严禁只报 1–2 个问题把其余留到下次 loop），按根因归类并列全同模块同类未覆盖入口与缺失不变量，末尾附诚实覆盖与核验清单。
      - **执行端（`delegate` / `work` / `rework` / `handoff`）**：动手前完整通读上下文；**严禁点修**（禁止只在报错行打局部 `if` 补丁），必须走「根因归类 → 确立统一不变量 → 同模块同类入口一次封死 → 并发/空窗/重试/迟到响应/边界等价五类自检与行为回归测试 → 跑完完整相关测试至 0 失败」，一次性清零全部已知问题。
-   - **单次审查时间预算、全任务 2 轮硬上限与主控兜底收口（禁止无限审查循环）**：Codex（默认 `gpt-6.3-astra` `high`，高危复杂审校可升 `xhigh`）与 Kimi Code（`k3.1-pro-highspeed`）做合并前审查时，仅“本次 Diff 直接引入、会导致真实故障且写清触发路径与 `文件:行号` 的高危项”判 `BLOCKING`，历史旧债标 `[TECH-DEBT]`、依赖多重罕见巧合的极端假设标 `[NON-BLOCKING]`，不连坐阻断。
+   - **单次审查时间预算、全任务 2 轮硬上限与主控兜底收口（禁止无限审查循环）**：Codex（默认 `gpt-6.3-astra` `fast` `high`，高危复杂审校可升 `xhigh`）与 Kimi Code（`k3.1-pro-highspeed`）做合并前审查时，仅“本次 Diff 直接引入、会导致真实故障且写清触发路径与 `文件:行号` 的高危项”判 `BLOCKING`，历史旧债标 `[TECH-DEBT]`、依赖多重罕见巧合的极端假设标 `[NON-BLOCKING]`，不连坐阻断。
      - **单次审查时间预算**：`loopctl.py consult` 默认 `--timeout 300`（5 分钟），`scenes/review.md` / `scenes/check.md` 默认 `timeout_minutes: 5`；直接执行 `codex exec` 也须加同等时间预算。单次超时立即终止审查进程（返回 `CONSULT_TIMEOUT` / `next_action=complete_in_current_harness`），由当前主控 Harness 接手。
      - **同一个任务最多 2 轮审核（全场景统一硬上限）**：`loopctl.py consult` 内置 `MAX_CONSULT_ROUNDS` 机械拦截（`tooling` 与 `business` 均默认硬上限 **2 轮**，超限直接返回 `exit 2` 与 `next_action=complete_in_current_harness`，仅用户明确拍板后可传 `--force`）；`scenes/review.md` / `scenes/check.md` 同样锁定 `max_rounds: 2`。
      - **当前主控 Harness 直接收口**：达 2 轮审核上限或单次审核超时后，如果仍有未修完的问题，**由当前主控 Harness 直接完成最终修复、回归测试与对照 Spec 裁决收口**，严禁把剩余修复或第 3+ 轮审核继续抛回 Codex，也不得对门禁加固任务叠加 `/goal` 无限循环。
@@ -178,6 +178,6 @@ CLI 包装器：`~/.local/bin/harness-loop`（直连 `"$HOME/.agents/skills/harn
 
 - **Antigravity（`agy`，本机默认 `gemini-4-neon` `xhigh`）**：默认任 **Architect + Post-Verifier + 体验官**——负责项目审查、撰写 PRD/Tech-Spec/Test-Plan/Handoff 规格包，用 `loopctl.py delegate`（默认跑进 `tmux` 总览看板与分窗）派活并挂 `loopctl.py watch` 后台守候等待退出通知（严禁设定时器或轮询），完工后独立四维终审、实机体验并向用户结项。
 - **Claude Code（`claude`，未指定时沿用全局默认、不传 `--model`；本机默认 `deepseek-v4.1-flash` `max`）**：默认任 **Executor**（复杂需求默认首行 `ultracode`）——完整通读相关代码与调用链，严格按规格包 CUI-First 分阶段施工、跑完完整测试并拒绝点修，遇口径疑问可 `loopctl.py consult` 取经，收口前自跑 `audit_commits.py` 并回写 `.agent-loop/LATEST.md`。
-- **Codex（`codex`，本机默认 `gpt-6.3-astra` `high`）**：按用户指定任 **Executor / 审校顾问**——承担独立模块实现或合并前两级对抗性代码审校（完整读码并实跑验证，一次性把范围内全部问题列清，严禁留待下次 loop；按根因收口至阻断清零，遵循统一不变量+同模块扫全，拒绝点修），保持原生会话可追溯（`codex resume`），进度与交付同步至 `.agent-loop/LATEST.md`。
+- **Codex（`codex`，本机默认 `gpt-6.3-astra` `fast` `high`）**：按用户指定任 **Executor / 审校顾问**——承担独立模块实现或合并前两级对抗性代码审校（完整读码并实跑验证，一次性把范围内全部问题列清，严禁留待下次 loop；按根因收口至阻断清零，遵循统一不变量+同模块扫全，拒绝点修），保持原生会话可追溯（`codex resume`），进度与交付同步至 `.agent-loop/LATEST.md`。
 - **Kimi Code（`kimi`，本机默认 `k3.1-pro-highspeed` via ACP）**：作为高速并发实现与独立二审端，遵守同等全量通读、完整跑测、一次性暴露全部问题与防点修协议。
 ```

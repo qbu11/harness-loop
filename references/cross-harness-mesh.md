@@ -69,7 +69,7 @@ python3 -B "$HOME/.agents/skills/harness-loop/scripts/loopctl.py" watch \
 
 | Harness | 常见简称 | 真实 CLI slug | 说明 |
 |---|---|---|---|
-| **Codex** | `GPT-6.3-Astra` / `6.3-astra` | `gpt-6.3-astra` | **本机默认主力**：实现、设计与对抗性代码审校（本机默认 `high`，高危复杂审校可升 `xhigh`） |
+| **Codex** | `GPT-6.3-Astra` / `6.3-astra` | `gpt-6.3-astra` | **本机默认主力**：实现、设计与对抗性代码审校（本机默认 `fast` 模式 `high`，`service_tier="fast"`，高危复杂审校可升 `xhigh`） |
 | **Codex** | `GPT-6.2-Astra` / `6.2-astra` | `gpt-6.2-astra` | 上代 Astra 型号 |
 | **Codex** | `GPT-6.2-Sol` / `6.2-sol` | `gpt-6.2-sol` | 备选后端实现与代码审校 |
 | **Codex** | `GPT-6-Astra` | `gpt-6-astra` | 上代 Astra 型号 |

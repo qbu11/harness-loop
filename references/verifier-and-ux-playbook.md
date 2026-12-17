@@ -84,11 +84,11 @@ python3 -B ~/.agents/skills/harness-loop/scripts/audit_commits.py \
 - 深/浅双主题与大字版下的文字对比度、卡片对齐、零毛玻璃（`backdrop-filter: none`）；
 - 不同视口下宽屏分栏与窄屏降级是否无横向溢出、破图或乱码。
 
-### 跨端对抗性代码审查规范（本机默认 Codex `gpt-6.3-astra` `high` / Kimi `k3.1-pro-highspeed`）
-重要分支或合并前，建议由独立审查模型（本机默认 Codex `gpt-6.3-astra` `high`，高危复杂改动可升 `xhigh`，亦可调用 Kimi Code `k3.1-pro-highspeed`）加扫一轮只读对抗审校（见 `doc-pack-templates.md §5`）；`loopctl.py consult` 与 `cast review` 会自动注入全量读码、实跑只读测试与一次性报全所有问题的硬协议：
+### 跨端对抗性代码审查规范（本机默认 Codex `gpt-6.3-astra` `fast` `high` / Kimi `k3.1-pro-highspeed`）
+重要分支或合并前，建议由独立审查模型（本机默认 Codex `gpt-6.3-astra` `fast` `high`，`service_tier="fast"`，高危复杂改动可升 `xhigh`，亦可调用 Kimi Code `k3.1-pro-highspeed`）加扫一轮只读对抗审校（见 `doc-pack-templates.md §5`）；`loopctl.py consult` 与 `cast review` 会自动注入全量读码、实跑只读测试与一次性报全所有问题的硬协议：
 - **按风险选择推理深度**：
   ```bash
-  # 本机默认深度对抗审查（Codex 默认 gpt-6.3-astra high）
+  # 本机默认深度对抗审查（Codex 默认 gpt-6.3-astra fast high）
   python3 -B ~/.agents/skills/harness-loop/scripts/loopctl.py consult \
     --repo "<repo>" --from agy --to codex --model gpt-6.3-astra --effort high --prompt-file "<review.md>" --json
 

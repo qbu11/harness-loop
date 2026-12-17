@@ -1,6 +1,6 @@
 # harness-loop
 
-> 多 Harness 动态闭环协作与 `tmux` 并行编排 Skill —— 内置 **Antigravity (`agy`, `gemini-4-neon` `xhigh`) ↔ Claude Code (`claude`, `deepseek-v4.1-flash` `max`) ↔ Codex (`codex`, `gpt-6.3-astra` `high`) ↔ Kimi Code (`kimi`, `k3.1-pro-highspeed`)**，并可平顺扩展更多 CLI/ACP Harness。
+> 多 Harness 动态闭环协作与 `tmux` 并行编排 Skill —— 内置 **Antigravity (`agy`, `gemini-4-neon` `xhigh`) ↔ Claude Code (`claude`, `deepseek-v4.1-flash` `max`) ↔ Codex (`codex`, `gpt-6.3-astra` `fast` `high`) ↔ Kimi Code (`kimi`, `k3.1-pro-highspeed`)**，并可平顺扩展更多 CLI/ACP Harness。
 > 纯 Python 3 标准库实现（零外部依赖）、全会话 `tmux` 实时可视化、零等待 Token 消耗。
 
 ---
