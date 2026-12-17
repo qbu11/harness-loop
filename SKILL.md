@@ -132,7 +132,7 @@ CLI 包装器：`~/.local/bin/harness-loop`（直连 `"$HOME/.agents/skills/harn
 
 ## 4. 通用纪律与防踩坑规则
 
-1. **只读咨询与派活粒度**：拿不准架构/接口时调用 `consult`（强制只读）；大方案做独立盲审时，只向对方传用户原话与必要背景，不传主控草稿；写代码用 `delegate`（同 `workdir` 防双写锁 + `HARNESS_LOOP_DEPTH < 2`），几十行内小改或与页面来回对接口的微调由主控直接改，只将接口定死的独立成块模块外派。
+1. **启用门槛、只读咨询与派活粒度**：文案、配置、文档、样式微调及几十行低风险小改免跨端审查直接 `commit`，不启用本 Skill；仅大项目、多轨道并行或高危大审查才委派 Codex 及其他 Harness。拿不准架构/接口时调用 `consult`（强制只读）；大方案做独立盲审时，只向对方传用户原话与必要背景，不传主控草稿；写代码用 `delegate`（同 `workdir` 防双写锁 + `HARNESS_LOOP_DEPTH < 2`），几十行内小改或与页面来回对接口的微调由主控直接改，只将接口定死的独立成块模块外派；读码与返工按改动风险分级，仅高危或大项目跨端委派时强制全链路通读与五类自检。
 2. **零 Token 守候与严禁定时器轮询**：
    - `delegate`（异步派发）返回 `job_id` 与 `watch_cmd` 后，立即用后台命令（如 AGY `run_command` 设 `WaitMsBeforeAsync: 500`、`IsDaemon: false`）执行 `loopctl.py watch --repo <dir> (--job-id <id> | --wave <w>) --json`，随后**直接结束本轮**等待系统任务退出通知；**严禁**调用 `schedule` 设闹钟/定时器、写 `sleep` 循环或轮询 `tmux status`/`inspect`/`manage_task`。
    - `consult`（同步只读评审）本身阻塞至目标端返回，若被转入后台任务同样直接等待退出通知，**严禁**再设 `schedule` 定时器或轮询。
