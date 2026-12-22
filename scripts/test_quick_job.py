@@ -194,12 +194,87 @@ class QuickJobTest(Base):
         (wt / "fixed").write_text("x")
         qj.ship_job(self.repo, "j", "feat: x")
 
+    def test_check_sees_the_staged_changes(self):
+        wt = Path(self.job(check="! git diff --cached | grep BAD")["worktree"])
+        (wt / "m.yaml").write_text("BAD\n")
+        self.refuse("Check failed")
+        self.assertEqual(git(wt, "diff", "--cached", "--name-only"), "")
+        (wt / "m.yaml").write_text("good\n")
+        qj.ship_job(self.repo, "j", "feat: x")
+
+    def test_check_that_edits_files_is_not_shipped_unseen(self):
+        wt = Path(self.job()["worktree"])
+        job = qj._state_dir(self.repo, "j") / "job.json"
+        job.write_text(json.dumps({**json.loads(job.read_text()), "check": "echo formatted > a.txt"}))
+        self.refuse("The check changed files")
+        qj.ship_job(self.repo, "j", "feat: x")  # settled now
+        self.assertEqual(git(wt, "show", "HEAD:a.txt"), "formatted\n")
+
+    def test_dirty_submodule_is_not_blamed_on_the_check(self):
+        git(self.repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(self.repo), "sub"); git(self.repo, "commit", "-qm", "sub")
+        wt = Path(self.job(check="true")["worktree"])
+        git(wt, "-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init")
+        (wt / "sub" / "junk").write_text("x")
+        qj.ship_job(self.repo, "j", "feat: x", push=False)
+
+    def test_scan_leaves_local_refs_alone(self):
+        git(self.repo, "push", "-q", "origin", "main")
+        other = self.tmp / "other"
+        subprocess.run(["git", "clone", "-q", "-b", "main", str(self.tmp / "origin.git"), str(other)], check=True)
+        git(other, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "newer"); git(other, "push", "-q", "origin", "HEAD")
+        for key in ("fetch.prune", "fetch.pruneTags"):
+            git(self.repo, "config", key, "true")
+        git(self.repo, "config", "--add", "remote.origin.fetch", "+refs/tags/*:refs/tags/*")
+        git(self.repo, "tag", "-a", "v1", "-m", "only here")
+        self.job()
+        qj.ship_job(self.repo, "j", "feat: x")
+        self.assertEqual(git(self.repo, "tag").split(), ["v1"])
+
+    def _published_secret(self):
+        """origin has an old commit with a credential; the job starts from there."""
+        (self.repo / "old.py").write_text("t = '" + "ghp_" + "a1B2" * 9 + "'\n")
+        git(self.repo, "add", "old.py"); git(self.repo, "commit", "-qm", "old")
+
+    def test_scan_asks_the_real_push_destination(self):
+        self._published_secret()
+        real, decoy = self.tmp / "origin.git", self.tmp / "decoy.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(decoy)], check=True)
+        git(self.repo, "push", "-q", str(decoy), "main")
+        git(self.repo, "remote", "set-url", "origin", "short:x")
+        git(self.repo, "config", f"url.{real}.insteadOf", "short:x")
+        git(self.repo, "config", f"url.{decoy}.insteadOf", str(real)[:-4])
+        self.job()
+        self.refuse("commits not yet on origin")
+        git(self.repo, "config", f"url.{decoy}.insteadOf", str(real))  # as long as the identity rule
+        with self.assertRaisesRegex(ValueError, "rewrites the push URL twice|not yet on origin"):
+            qj.ship_job(self.repo, "j", "feat: x")
+
+    def test_each_push_destination_is_scanned_on_its_own(self):
+        self._published_secret()
+        two = self.tmp / "two.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(two)], check=True)
+        for url, extra in ((self.tmp / "origin.git", "one"), (two, "two")):
+            git(self.repo, "switch", "-q", "--detach", "main"); git(self.repo, "commit", "-q", "--allow-empty", "-m", extra)
+            git(self.repo, "push", "-q", str(url), "HEAD:refs/heads/main")
+            git(self.repo, "remote", "set-url", "--add", "--push", "origin", str(url))
+        git(self.repo, "switch", "-q", "main")
+        self.job()
+        qj.ship_job(self.repo, "j", "feat: x")
+        self.assertIn("feat/j", git(two, "branch"))
+        git(two, "update-ref", "-d", "refs/heads/main"); git(two, "update-ref", "-d", "refs/heads/feat/j")
+        with self.assertRaisesRegex(ValueError, "not yet on origin"):
+            qj.ship_job(self.repo, "j", "feat: x")
+
     def test_ship_never_drops_index_only_content(self):
         wt = Path(self.job()["worktree"])
         (wt / "n.txt").write_text("only copy"); git(wt, "add", "n.txt"); (wt / "n.txt").unlink()
         self.refuse("differs from the file on disk: n.txt")
         self.assertEqual(git(wt, "show", ":n.txt"), "only copy")
         git(wt, "reset", "-q")
+        (wt / "a.txt").write_text("fix"); git(wt, "add", "a.txt"); (wt / "a.txt").write_text("other edit")
+        self.refuse("differs from the file on disk: a.txt")
+        self.assertEqual(git(wt, "show", ":a.txt"), "fix")
+        git(wt, "reset", "-q", "--hard")
         git(wt, "rm", "-q", "--cached", "a.txt")
         self.refuse("differs from the file on disk: a.txt")
 
@@ -232,6 +307,8 @@ class QuickJobTest(Base):
         self.refuse("Nested git repository")
         Path(git(wt, "rev-parse", "--absolute-git-dir").strip(), "agy-worker.json").write_text("{}")
         self.refuse("may still be writing")
+        with self.assertRaisesRegex(ValueError, "may still be writing"):
+            self.job(again=True)
 
     def test_hook_verdict_is_visible(self):
         self.job()
@@ -309,9 +386,11 @@ class AgyWorkerTest(Base):
         self.assertFalse((self.wt / "new.txt").exists())
         marker = Path(git(self.wt, "rev-parse", "--absolute-git-dir").strip()) / "agy-worker.json"
         marker.unlink()
-        api.write_text("#!/bin/sh\necho no quota; exit 1\n")  # a clear refusal leaves nothing to wait for
-        self.assertEqual(self.run_worker("ok").returncode, 3)
-        self.assertFalse(marker.exists())
+        api.write_text("#!/bin/sh\necho odd reply; exit 1\n")  # the task may have been accepted before the error
+        r = self.run_worker("ok")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn(f"delete {marker}", r.stderr)
+        self.assertEqual(self.run_worker("ok").returncode, 2)
 
     def test_one_launcher_per_worktree(self):
         import fcntl
@@ -374,10 +453,12 @@ class AgyWorkerTest(Base):
                 self.assertEqual(caught.exception.code, 1)
             (self.wt / ".gitignore").write_text("local.cfg\n"); (self.wt / "local.cfg").write_text("x")
             (self.wt / "link").symlink_to(private); (self.wt / ".env").write_text("x")
-            for name in (private, "../r/a.txt", "link", ".env", "local.cfg"):
+            for name in (private, "../r/a.txt", "link", ".env", ".ENV", "local.cfg", "LOCAL.cfg", ".git", ".GIT", "missing.txt"):
                 with self.assertRaisesRegex(qj.hr.RegistryError, "附件只能是"):
                     ask_via_registry(f"q\n附件：{name}")
             ask_via_registry("q\n附件：a.txt")
+            r = subprocess.run([str(bridge), "--mode", "plan", "-p", "q\n附件：.GIT/config"], cwd=self.repo, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2, r.stdout)
 
 
 if __name__ == "__main__":

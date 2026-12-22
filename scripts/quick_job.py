@@ -24,14 +24,14 @@ import workspace_ops as wops
 REPORT_CHARS = 1500
 CHECK_LINES = 15
 FILES_SHOWN = 20
-SECRET_FILE_RE = re.compile(r"(^|/)(\.env(\..+)?|.*\.(pem|p12|key)|credentials\.json|id_(rsa|ed25519))$")
+SECRET_FILE_RE = re.compile(r"(^|/)(\.env(\..+)?|.*\.(pem|p12|key)|credentials\.json|id_(rsa|ed25519))$", re.I)
 AI_SIGNATURE_RE = re.compile(r"co-authored-by:.*(claude|codex|gemini|anthropic|openai)|generated with \[?claude", re.I)
 PATCH = ("--no-ext-diff", "--no-textconv", "--no-color", "--text", "-U0")  # user git config must not hide lines from the scan
 
 
-def _git(folder: Path, *args: str, timeout: int = 120) -> str:
+def _git(folder: Path, *args: str, timeout: int = 120, env: dict[str, str] | None = None, stdin: str | None = None) -> str:
     try:
-        rc, out, err = wops.run_git(folder, list(args), timeout=timeout)
+        rc, out, err = wops.run_git(folder, list(args), timeout=timeout, env=env, input_text=stdin)
     except subprocess.TimeoutExpired:
         raise ValueError(f"git {args[0]} did not finish within {timeout}s") from None
     if rc != 0:
@@ -75,6 +75,12 @@ def _existing_job(root: Path, name: str) -> tuple[Path, Path, dict[str, Any]]:
     if now in wops.protected_branches(wt):
         raise ValueError(f"Refusing to work on {now}")
     return wt, state, saved
+
+
+def _refuse_running_gemini(wt: Path) -> None:
+    marker = Path(_git(wt, "rev-parse", "--absolute-git-dir").strip()) / "agy-worker.json"
+    if marker.exists():
+        raise ValueError(f"Gemini was cut off here and may still be writing; continue it with `do --again`, or stop it in Antigravity and delete {marker}")
 
 
 @contextlib.contextmanager
@@ -146,6 +152,8 @@ def do_job(
         state.mkdir(parents=True, exist_ok=True)
         saved = {"name": name, "branch": branch, "base_sha": base_sha}
     with _exclusive(state, name):
+        if again and hr.load_registry(auto_scan=False)["members"][member]["kind"] != "agy":
+            _refuse_running_gemini(wt)  # agy-worker checks this itself
         saved.update(member=member, check=check or saved.get("check", ""), check_timeout=check_timeout)
         hr.write_json_atomic(state / "job.json", saved)
         # An explicit --again is a retry: it overrides the cooldown left by the failure it follows.
@@ -187,25 +195,31 @@ def format_job(r: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _unpublished(wt: Path) -> list[str]:
-    """Revision arguments for every commit the push would publish, judged by what the remote has right now."""
-    _git(wt, "fetch", "-q", "--no-tags", "origin", timeout=600)  # so the remote's commits can be excluded locally
-    per_url = []
-    for url in _git(wt, "remote", "get-url", "--push", "--all", "origin").split("\n"):
-        if url:
-            per_url.append({x.split("\t")[0] for x in _git(wt, "ls-remote", "--heads", "--", url, timeout=600).splitlines()})
-    have = [sha for sha in sorted(set.intersection(*per_url)) if wops.run_git(wt, ["cat-file", "-e", f"{sha}^{{commit}}"])[0] == 0]
-    return ["HEAD", *(f"^{sha}" for sha in have)]
+def _unpublished(wt: Path) -> Iterator[list[str]]:
+    """Per push destination: revision arguments for the commits it does not have right now."""
+    for url in dict.fromkeys(_git(wt, "remote", "get-url", "--push", "--all", "origin").splitlines()):
+        # This URL is final; an identity rule keeps url.*.insteadOf from rewriting it a second time.
+        n = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
+        env = {**os.environ, "GIT_CONFIG_COUNT": str(n + 1), f"GIT_CONFIG_KEY_{n}": f"url.{url}.insteadOf", f"GIT_CONFIG_VALUE_{n}": url}
+        if _git(wt, "ls-remote", "--get-url", url, env=env).strip() != url:
+            raise ValueError("Git rewrites the push URL twice (url.*.insteadOf); cannot tell what is already published there")
+        tips = dict(x.split("\t") for x in _git(wt, "ls-remote", "--heads", "--", url, env=env, timeout=600).splitlines())
+
+        def missing() -> set[str]:
+            found = _git(wt, "cat-file", "--batch-check", stdin="".join(f"{sha}\n" for sha in tips)) if tips else ""
+            return {x.split()[0] for x in found.splitlines() if x.endswith(" missing")}
+
+        if gone := missing():  # objects only: no local branch, tag or FETCH_HEAD changes
+            _git(wt, "fetch", "-q", "--no-tags", "--no-prune", "--no-prune-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+                 "--", url, *(tips[sha] for sha in sorted(gone)), env=env, timeout=600)
+        gone = missing()
+        yield ["HEAD", *(f"^{sha}" for sha in tips if sha not in gone)]
 
 
-def _lost_by_staging(wt: Path, status: list[tuple[str, str]]) -> list[str]:
-    """Paths whose staged state exists nowhere else, so `git add -A` would silently drop it."""
+def _lost_by_staging(status: list[tuple[str, str]]) -> list[str]:
+    """Paths whose staged state exists nowhere else, so `git add -A` would silently replace it."""
     untracked = {f for xy, f in status if xy == "??"}
-    return [
-        f for xy, f in status
-        if (xy[0] in "AMT" and xy[1] == "D") or (xy[0] == "D" and f in untracked)
-        or (xy[0] in "MT" and xy[1] in "MT" and wops.run_git(wt, ["diff", "--quiet", "HEAD", "--", f":(top,literal){f}"])[0] == 0)
-    ]
+    return [f for xy, f in status if (xy[0] in "AMT" and xy[1] != " ") or (xy[0] == "D" and f in untracked)]
 
 
 def _refuse_secrets(patch: str, paths: list[str], where: str) -> None:
@@ -225,40 +239,41 @@ def ship_job(repo: Path, name: str, message: str, *, push: bool = True) -> dict[
     if AI_SIGNATURE_RE.search(message):
         raise ValueError("Commit message must not carry an AI signature")
     with _exclusive(state, name):
-        marker = Path(_git(wt, "rev-parse", "--absolute-git-dir").strip()) / "agy-worker.json"
-        if marker.exists():
-            raise ValueError(f"Gemini was cut off here and may still be writing; run `do --again`, or stop it in Antigravity and delete {marker}")
+        _refuse_running_gemini(wt)
         if _git(wt, "ls-files", "-u"):
             raise ValueError("Unresolved merge conflicts; resolve them first")
-        if saved["check"]:  # again, on what is about to ship: the code may have changed since `do`
-            checked = run_check(saved["check"], wt, state / "check.log", saved.get("check_timeout", 600))
-            if checked["exit_code"]:
-                tail = "\n".join(checked["tail"])
-                raise ValueError(f"Check failed (exit {checked['exit_code']}): {saved['check']}\n{tail}\nFull log: {checked['log']}")
         status = _status(wt)
-        lost = _lost_by_staging(wt, status)
+        lost = _lost_by_staging(status)
         if lost:
-            raise ValueError(f"Staged content differs from the file on disk: {', '.join(lost[:5])}; restore one of them first")
+            raise ValueError(f"Staged content differs from the file on disk: {', '.join(lost[:5])}; `git add` the version you want, or unstage it")
         _refuse_secrets("", [f for xy, f in status if "D" not in xy], "the changes")
-        if status:
-            index = _git(wt, "write-tree").strip()
-            try:
+        index = _git(wt, "write-tree").strip()
+        try:
+            if status:
                 _git(wt, "add", "-A", "--", ":/")  # keeps what is staged and any merge in progress
-                nested = [x.split("\t", 1)[1] for x in _git(wt, "diff", "--cached", "--raw", "--no-renames").splitlines() if x.startswith(":000000 160000")]
-                if nested:
-                    raise ValueError(f"Nested git repository would be committed as an empty link: {', '.join(nested)}")
-                _refuse_secrets(_git(wt, "diff", "--cached", *PATCH), [], "the changes")
-            except ValueError:
-                _git(wt, "read-tree", index)  # a refusal leaves the index as it was
-                raise
+            nested = [x.split("\t", 1)[1] for x in _git(wt, "diff", "--cached", "--raw", "--no-renames").splitlines() if x.startswith(":000000 160000")]
+            if nested:
+                raise ValueError(f"Nested git repository would be committed as an empty link: {', '.join(nested)}")
+            _refuse_secrets(_git(wt, "diff", "--cached", *PATCH), [], "the changes")
+            if saved["check"]:  # on exactly what is about to be committed; the code may have changed since `do`
+                before = _git(wt, "write-tree"), _git(wt, "diff")
+                checked = run_check(saved["check"], wt, state / "check.log", saved.get("check_timeout", 600))
+                if checked["exit_code"]:
+                    tail = "\n".join(checked["tail"])
+                    raise ValueError(f"Check failed (exit {checked['exit_code']}): {saved['check']}\n{tail}\nFull log: {checked['log']}")
+                if (_git(wt, "write-tree"), _git(wt, "diff")) != before:
+                    raise ValueError(f"The check changed files; read the diff and ship again: {saved['check']}")
+        except BaseException:
+            _git(wt, "read-tree", index)  # a refusal leaves the index as it was
+            raise
         if status or wops.run_git(wt, ["rev-parse", "-q", "--verify", "MERGE_HEAD"])[0] == 0:
             _git(wt, "commit", "-q", "-m", message, timeout=900)
         if push:
             # The push publishes every commit origin lacks, not just this one.
-            span = _unpublished(wt)
             log = ("-c", "log.showRoot=true", "log", "--cc", "--format=")
-            names = _git(wt, *log, "--name-only", "--diff-filter=d", "-z", *span, timeout=600)
-            _refuse_secrets(_git(wt, *log, *PATCH, *span, timeout=600), [x.strip("\n") for x in names.split("\0") if x.strip()], "commits not yet on origin")
+            for span in _unpublished(wt):
+                names = _git(wt, *log, "--name-only", "--diff-filter=d", "-z", *span, timeout=600)
+                _refuse_secrets(_git(wt, *log, *PATCH, *span, timeout=600), [x.strip("\n") for x in names.split("\0") if x.strip()], "commits not yet on origin")
             # One branch only, whatever push.followTags or push.recurseSubmodules say.
             _git(wt, "push", "-q", "--no-follow-tags", "--recurse-submodules=check", "-u", "origin", f"refs/heads/{branch}:refs/heads/{branch}", timeout=900)
     return {

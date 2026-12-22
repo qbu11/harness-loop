@@ -198,9 +198,8 @@ def main():
             raise ValueError
         cid = a.resume or reply["response"]["newConversation"]["conversationId"]
     except (ValueError, KeyError):
-        if r.returncode > 0:  # it said no; on any other odd reply the task may still have been accepted
-            os.unlink(marker_path(wt))
-        die(f"agentapi failed: {(r.stdout or r.stderr).strip()[-500:]}")
+        # The task may have been accepted before the error, so the marker stays.
+        die(f"agentapi failed: {(r.stdout or r.stderr).strip()[-500:]}\nIf Antigravity shows no running conversation for this worktree, delete {marker_path(wt)} and retry")
     STATE["cid"] = cid
     write_marker(wt, cid, skip)
     print(f"agy-worker: conversation {cid}", file=sys.stderr, flush=True)

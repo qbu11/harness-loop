@@ -5,7 +5,7 @@ Read-only requests go to `agy-ask` (Gemini gets no tools; lines `附件：<path>
 prompt become attached files). Write requests go to `agy-worker` next to this file.
 Takes the flags harness-loop passes to `agy` and prints one JSON object.
 """
-import argparse, json, os, re, subprocess, sys
+import argparse, json, os, re, subprocess, sys, unicodedata
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 AGY_ASK = os.path.expanduser("~/.local/bin/agy-ask")
@@ -13,7 +13,7 @@ AGY_ASK = os.path.expanduser("~/.local/bin/agy-ask")
 PROTOCOL = re.compile(r"<!-- harness-loop:protocol:[^>]+ -->.*?<!-- /harness-loop:protocol -->\s*", re.S)
 
 MODELS = ("gemini-4-carbon-high", "gemini-4-neon-xhigh", "gemini-helium-tiered-xhigh")
-SECRET_FILE = re.compile(r"(^|/)(\.env(\..+)?|.*\.(pem|p12|key)|credentials\.json|id_(rsa|ed25519))$")
+SECRET_FILE = re.compile(r"(^|/)(\.env(\..+)?|.*\.(pem|p12|key)|credentials\.json|id_(rsa|ed25519))$", re.I)
 FILE_REF = re.compile(r"\AThe complete prompt is saved at \S+\.|^Diff file \(.*\): \S+$", re.M)
 MAX_PROMPT = 600_000  # one argv string; macOS allows about 1 MB in total
 
@@ -35,13 +35,22 @@ def check_prompt(prompt):
     return prompt
 
 
+def same(name):
+    return unicodedata.normalize("NFC", name).casefold()
+
+
 def attachments(prompt):
-    """`附件：<path>` lines, limited to files of this project that git does not ignore."""
+    """`附件：<path>` lines, limited to files git lists in this project (not ignored, not under .git)."""
     root, out = os.path.realpath(os.getcwd()), []
-    for name in (m.strip() for m in re.findall(r"^附件[：:](.+)$", prompt, re.M)):
+    names = [m.strip() for m in re.findall(r"^附件[：:](.+)$", prompt, re.M)]
+    ls = subprocess.run(["git", "-C", root, "ls-files", "-coz", "--exclude-standard"], capture_output=True) if names else None
+    for name in names:
         path = os.path.realpath(os.path.join(root, name))
-        ignored = subprocess.run(["git", "-C", root, "check-ignore", "-q", "--", path], capture_output=True).returncode == 0
-        if not path.startswith(root + os.sep) or ignored or SECRET_FILE.search(path) or f"{os.sep}.git{os.sep}" in path:
+        rel = os.path.relpath(path, root)
+        if ls.returncode == 0:  # macOS ignores case: `.GIT/config` opens `.git/config`, so go by git's own spelling
+            listed = (os.fsdecode(f) for f in ls.stdout.split(b"\0") if f)
+            rel = next((f for f in listed if same(f) == same(rel) and os.path.exists(path) and os.path.samefile(os.path.join(root, f), path)), "")
+        if not rel or rel.startswith("..") or not os.path.isfile(path) or SECRET_FILE.search(rel) or ".git" in same(rel).split(os.sep):
             refuse(f"附件只能是项目内、未被 git 忽略、且不是密钥的文件：{name}（项目外的文件请直接用 agy-ask 附上）")
         out.append(path)
     return out
