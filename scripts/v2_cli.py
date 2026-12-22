@@ -26,6 +26,7 @@ import coordinator_ops as cop_mod
 import exit_policy as ep_mod
 import harness_registry as hr_mod
 import live_server as live_mod
+import quick_job as qj_mod
 import scenes_handoff as sh_mod
 import setup_wizard as setup_mod
 import workflow_board as wb_mod
@@ -460,6 +461,28 @@ def register_v2_subcommands(sub: argparse._SubParsersAction[Any], helpers: dict[
         ("--with-learnings", {"action": "store_true", "help": "Auto-inject relevant lessons from .agent-loop/learnings.md"}),
         ("--timeout-min", {"type": float, "default": None, "help": "Per-invocation time budget in minutes (defaults to scene timeout_minutes, e.g. 5 min for review/check)"}), "--force",
     ], _cmd_cast, repo=True)
+
+    # 4b. `do` / `ship`: one short command per step
+    def _cmd_do(a: argparse.Namespace) -> int:
+        res = qj_mod.do_job(
+            Path(a.repo), a.name, read_prompt_or_body(a.task, a.task_file), to=a.to, base=a.base, branch=a.branch,
+            check=a.check, check_timeout=a.check_timeout, again=bool(a.again), timeout_minutes=a.timeout_min,
+        )
+        _print_out(res, bool(a.json), qj_mod.format_job(res))
+        return int(res["exit_code"])
+
+    _add_cmd(sub, "do", "New branch + worktree, one member writes, run the check, print a short summary", [
+        ("--name", _REQ), ("--task", ""), ("--task-file", ""),
+        ("--to", {"default": "", "help": "codex (default), agy, helium or carbon"}),
+        ("--base", "HEAD"), ("--branch", {"default": "", "help": "Default feat/<name>"}),
+        ("--check", {"default": "", "help": "Acceptance command run in the worktree afterwards"}), ("--check-timeout", 600),
+        ("--again", {"action": "store_true", "help": "Send a follow-up to the same member, session and worktree"}),
+        ("--timeout-min", {"type": float, "default": None}),
+    ], _cmd_do, repo=True)
+    _add_cmd(sub, "ship", "Commit one job's changes and push its branch (never main)", [
+        ("--name", _REQ), (("-m", "--message"), _REQ), "--no-push",
+    ], lambda a: qj_mod.ship_job(Path(a.repo), a.name, a.message, push=not a.no_push), repo=True,
+        fmt=lambda r: f"{r['branch']} @ {r['commit']} · {r['files']} 个文件 · {'已推送' if r['pushed'] else '未推送'}")
 
     # 5. `handoff`
     def _cmd_handoff(a: argparse.Namespace) -> tuple[dict[str, Any], str]:

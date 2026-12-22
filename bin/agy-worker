@@ -1,0 +1,173 @@
+#!/usr/bin/python3 -I
+"""agy-worker: hand a coding task to Gemini (Antigravity) inside one git worktree.
+
+  agy-worker [--model neon|helium|carbon|<id>] [--timeout SEC] <worktree> "task"
+  agy-worker --resume <conversation-id> <worktree> "follow-up"   (keeps its model)
+
+neon (default) / helium: normal coding at xhigh. carbon: high, thinks first, then executes.
+Refuses main/master. Antigravity has no sandbox, so the boundary is stated in the
+prompt and checked afterwards: branch, HEAD, the main checkout (warning only), and
+the model that really answered. Needs the Antigravity app running.
+Exit: 0 done, 2 usage, 3 failed or timed out, 4 finished but a boundary check failed.
+"""
+import argparse, hashlib, json, os, subprocess, sys, time
+
+AGY = os.path.expanduser("~/.gemini/antigravity")
+AGENTAPI = os.path.join(AGY, "bin/agentapi")
+MODELS = {"neon": "gemini-4-neon-xhigh", "helium": "gemini-helium-tiered-xhigh", "carbon": "gemini-4-carbon-high"}
+STALL = 900  # no log growth for this long: a hung command, or a command waiting for approval
+APPROVAL_STALL = 180  # same, when the pending step is a file edit or read, which normally takes seconds
+RULES = """Rules for this task:
+- Work only inside {wt} (absolute path). Do not create or edit files outside it.
+- Do not git commit, push, rebase, stash, or change branches. Leave changes uncommitted.
+- Do not install or upgrade dependencies and do not use the network. If something is missing, stop and say exactly what.
+- Keep the agreed interfaces unchanged unless the task says otherwise.
+- Run commands in the foreground and wait for them; finish everything before your final reply.
+- Final reply, short: files changed, how to verify, tests run with real results, anything unfinished or risky."""
+THINK = "First read the relevant code and think the whole change through (approach, edge cases, risks). Then implement it completely.\n\n"
+
+
+def die(msg, code=3):
+    print(f"agy-worker: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def git(d, *args):
+    r = subprocess.run(["git", "-C", d, *args], capture_output=True, text=True)
+    return r.stdout.rstrip() if r.returncode == 0 else ""
+
+
+def hub_env():
+    daemon = os.path.join(AGY, "daemon")
+    hubs = sorted(f for f in os.listdir(daemon) if f.startswith("hub_")) if os.path.isdir(daemon) else []
+    for f in reversed(hubs):
+        try:
+            d = json.load(open(os.path.join(daemon, f)))
+            os.kill(d["pid"], 0)
+        except (OSError, ValueError, KeyError):
+            continue
+        return {**os.environ, "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{d['httpPort']}", "ANTIGRAVITY_CSRF_TOKEN": d["csrfToken"]}
+    die("Antigravity is not running; open the Antigravity app first")
+
+
+def rows_of(cid):
+    path = os.path.join(AGY, "brain", cid, ".system_generated/logs/transcript.jsonl")
+    out = []
+    if os.path.exists(path):
+        for line in open(path, encoding="utf-8", errors="replace"):
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                pass  # last line still being written
+    return out
+
+
+def finished(rows):
+    """The turn is over only on a final reply: text, and no tool call still to run."""
+    t = rows[-1] if rows else {}
+    return bool(t.get("type") == "PLANNER_RESPONSE" and t.get("status") == "DONE" and t.get("content") and not t.get("tool_calls"))
+
+
+def background_pending(rows):
+    """A command was left running and Antigravity has not reported back about it yet."""
+    last = max((i for i, r in enumerate(rows) if r.get("status") == "RUNNING"), default=-1)
+    return last >= 0 and not any(r.get("type") == "SYSTEM_MESSAGE" for r in rows[last + 1:])
+
+
+def stall_limit(rows):
+    calls = (rows[-1].get("tool_calls") or []) if rows else []
+    return APPROVAL_STALL if calls and not any("command" in c.get("name", "") for c in calls) else STALL
+
+
+def wait(cid, skip, timeout):
+    start = changed = time.time()
+    seen = -1
+    while time.time() - start < timeout:
+        time.sleep(2)
+        rows = rows_of(cid)[skip:]
+        if len(rows) != seen:
+            seen, changed = len(rows), time.time()
+            continue
+        quiet = time.time() - changed
+        if finished(rows) and quiet >= (60 if background_pending(rows) else 6):
+            return rows
+        if quiet >= stall_limit(rows):
+            die(f"conversation {cid}: no activity for {int(quiet)}s; it is probably waiting for approval in Antigravity")
+    die(f"timed out after {timeout}s; Gemini may still be writing. Stop conversation {cid} in Antigravity before reusing this worktree")
+
+
+def main_checkout_state(wt):
+    """(path, fingerprint) of the repo's main checkout, to notice writes outside the worktree.
+
+    Only a warning: Claude or the user may be working there. Other worktrees belong to parallel jobs.
+    """
+    p = git(wt, "worktree", "list", "--porcelain").split("\n", 1)[0][len("worktree "):]
+    if os.path.realpath(p) == wt:
+        return "", ""
+    return p, hashlib.sha256((git(p, "status", "--porcelain", "-uall") + git(p, "diff", "HEAD")).encode()).hexdigest()
+
+
+def main():
+    ap = argparse.ArgumentParser(usage=__doc__.split("\n\n")[1].strip())
+    ap.add_argument("--model", default="")
+    ap.add_argument("--timeout", type=int, default=3600)
+    ap.add_argument("--resume", default="")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("worktree")
+    ap.add_argument("task")
+    a = ap.parse_args()
+    wt = os.path.realpath(a.worktree)
+    if not os.path.isdir(wt) or os.path.realpath(git(wt, "rev-parse", "--show-toplevel") or "/") != wt:
+        die(f"not the top of a git worktree: {a.worktree}", 2)
+    branch = git(wt, "symbolic-ref", "--short", "HEAD")
+    if branch in ("main", "master"):
+        die(f"refusing to write on {branch}; create a branch or worktree first", 2)
+    if any(p.startswith(".") for p in wt.split("/")):
+        die(f"Antigravity asks for approval on every edit under a hidden directory; put the worktree elsewhere: {wt}", 2)
+    model = MODELS.get(a.model or "neon", a.model)
+    env, head, before = hub_env(), git(wt, "rev-parse", "HEAD"), main_checkout_state(wt)
+    prompt = (THINK if "carbon" in model else "") + a.task + "\n\n" + RULES.format(wt=wt)
+    skip = 0
+    if a.resume:
+        past = rows_of(a.resume)
+        skip, last = len(past), next((x["model"] for x in reversed(past) if x.get("model")), "")
+        if not last:
+            die(f"unknown conversation: {a.resume}", 2)
+        if a.model and model != last:
+            die(f"conversation {a.resume} runs on {last}; a follow-up cannot switch models", 2)
+        model = last
+        cmd = ["send-message", a.resume, prompt]
+    else:
+        cmd = ["new-conversation", f"--model={model}", f"--title=agy-worker: {os.path.basename(wt)}", prompt]
+    r = subprocess.run([AGENTAPI, *cmd], capture_output=True, text=True, env=env)
+    try:
+        reply = json.loads(r.stdout)
+        if r.returncode or reply.get("error"):
+            raise ValueError
+        cid = a.resume or reply["response"]["newConversation"]["conversationId"]
+    except (ValueError, KeyError):
+        die(f"agentapi failed: {(r.stdout or r.stderr).strip()[-500:]}")
+    print(f"agy-worker: conversation {cid}", file=sys.stderr, flush=True)
+    rows = wait(cid, skip, a.timeout)
+
+    problems = []
+    used = sorted({x["model"] for x in rows if x.get("model")})
+    if used != [model]:
+        problems.append(f"model mismatch: asked {model}, got {', '.join(used) or 'unknown'}")
+    if git(wt, "symbolic-ref", "--short", "HEAD") != branch or git(wt, "rev-parse", "HEAD") != head:
+        problems.append("Gemini changed the branch or made a commit")
+    warnings = []
+    if main_checkout_state(wt) != before:
+        warnings.append(f"the main checkout changed while Gemini ran; check it if that was not you: {before[0]}")
+    text = rows[-1]["content"].strip()
+    if a.json:
+        print(json.dumps({"response": text, "conversation_id": cid, "model": ", ".join(used), "problems": problems, "warnings": warnings, "status": "DONE"}, ensure_ascii=False))
+    else:
+        print(f"conversation: {cid}\nmodel: {', '.join(used)}\n---\n{text}\n---\ngit status:\n{git(wt, '-c', 'color.status=false', 'status', '--short')}")
+    for p in problems + warnings:
+        print(f"WARNING: {p}", file=sys.stderr)
+    sys.exit(4 if problems and not a.json else 0)  # --json callers read `problems`
+
+
+if __name__ == "__main__":
+    main()

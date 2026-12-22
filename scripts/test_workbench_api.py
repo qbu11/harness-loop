@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
+os.environ.setdefault("HARNESS_LOOP_ALLOW_MAIN", "1")  # fixtures live on main
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import coordinator_ops as cop_mod

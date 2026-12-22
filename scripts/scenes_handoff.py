@@ -601,6 +601,8 @@ def run_cast(
                 1,
             )
 
+    if scene["write"]:
+        wops.require_work_branch(target_dir)
     before_snap = wops.snapshot_workspace(target_dir)
     if scene["write"] and before_snap["is_git"] and before_snap["entries"] and not allow_dirty:
         raise SceneHandoffError(

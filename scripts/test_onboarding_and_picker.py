@@ -34,6 +34,7 @@ BIN_WRAPPER = SKILL_ROOT / "bin" / "harness-loop"
 INSTALL_SH = SKILL_ROOT / "install.sh"
 LOOPCTL = SCRIPTS_DIR / "loopctl.py"
 
+os.environ.setdefault("HARNESS_LOOP_ALLOW_MAIN", "1")  # fixtures live on main
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import cli_picker as picker_mod

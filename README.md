@@ -1,6 +1,6 @@
 # harness-loop
 
-> 多 Harness 协作编排 Skill（本机定制分支 `local/geyi-defaults`）：Claude Code 统筹、写前端、验收；Codex 写后端与评审；Gemini 只做只读顾问。
+> 多 Harness 协作编排 Skill（分支 `feat/claude-lead-geyi`）：Claude Code 统筹、写前端、验收；Codex 写后端与评审；Gemini 出独立方案并写普通代码。日常用法见 [SKILL.md](SKILL.md)，完整手册见 [references/full-guide.md](references/full-guide.md)。
 > 纯 Python 3 标准库实现（零外部依赖）、全会话 `tmux` 实时可视化、零等待 Token 消耗。
 
 ---

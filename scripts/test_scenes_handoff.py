@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
+os.environ.setdefault("HARNESS_LOOP_ALLOW_MAIN", "1")  # fixtures live on main
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import exit_policy as ep_mod
@@ -286,7 +287,7 @@ class TestScenesHandoffAndWatchLinkage(unittest.TestCase):
         # 1. Built-in scenes route by role (Gemini plans, Codex writes/reviews, never Claude); scene-accurate protocol & mode-aware dedup
         for sid in ("plan", "check", "work", "review", "ask"):
             sc = sh.load_scene(sid)
-            self.assertEqual(sc["prefer"], {"plan": ["agy"], "ask": ["codex", "agy"]}.get(sid, ["codex"]))
+            self.assertEqual(sc["prefer"], {"plan": ["carbon", "agy"], "ask": ["codex", "carbon", "agy"], "work": ["codex", "agy"]}.get(sid, ["codex"]))
             composed = sh.compose_scene_prompt(sc, self.repo, "verify everything")
             self.assertIn(sh.DISCIPLINE_MARKER, composed)
             # Idempotent re-application keeps exactly 1 protocol envelope

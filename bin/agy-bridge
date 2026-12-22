@@ -1,24 +1,19 @@
 #!/usr/bin/python3 -I
-"""agy-advisor: present `agy-ask` to harness-loop as its Antigravity CLI.
+"""agy-bridge: what harness-loop calls as its Antigravity CLI.
 
-Gemini is a read-only advisor here, so any write request is refused. Accepts the
-flags harness-loop passes to `agy` and answers with one JSON object.
-Lines in the prompt of the form `附件：<path>` are passed to agy-ask as files.
+Read-only requests go to `agy-ask` (Gemini gets no tools; lines `附件：<path>` in the
+prompt become attached files). Write requests go to `agy-worker` next to this file.
+Takes the flags harness-loop passes to `agy` and prints one JSON object.
 """
 import argparse, json, os, re, subprocess, sys
 
+HERE = os.path.dirname(os.path.realpath(__file__))
 AGY_ASK = os.path.expanduser("~/.local/bin/agy-ask")
 # agy-ask gives Gemini no tools, so harness-loop's "read the repo / run tests" preamble cannot apply.
 PROTOCOL = re.compile(r"<!-- harness-loop:protocol:[^>]+ -->.*?<!-- /harness-loop:protocol -->\s*", re.S)
 
-
-def die(msg):
-    print(f"agy-advisor: {msg}", file=sys.stderr)
-    sys.exit(2)
-
-
 ap = argparse.ArgumentParser()
-ap.add_argument("--version", action="version", version="agy-advisor (read-only, via agy-ask)")
+ap.add_argument("--version", action="version", version="agy-bridge (agy-ask / agy-worker)")
 ap.add_argument("--mode", default="plan")
 ap.add_argument("--dangerously-skip-permissions", action="store_true")
 ap.add_argument("--sandbox", action="store_true")
@@ -26,21 +21,22 @@ ap.add_argument("--output-format")
 ap.add_argument("--print-timeout", default="900s")
 ap.add_argument("--model", default="")
 ap.add_argument("--effort")
-ap.add_argument("--conversation")
+ap.add_argument("--conversation", default="")
 ap.add_argument("-p", dest="prompt", required=True)
 a = ap.parse_args()
+timeout = re.sub(r"\D", "", a.print_timeout) or "900"
+model = ["--model", a.model] if a.model else []
 
-if a.mode != "plan" or a.dangerously_skip_permissions:
-    die("Gemini 只做顾问，不派写入任务；后端模块交给 codex，前端由 Claude 自己做")
+if a.mode != "plan":
+    resume = ["--resume", a.conversation] if a.conversation else []
+    r = subprocess.run([os.path.join(HERE, "agy-worker"), "--json", "--timeout", timeout, *model, *resume, "--", os.getcwd(), a.prompt])
+    sys.exit(r.returncode)
+
 if a.conversation:
-    die("agy-ask 不支持续聊；请把上一轮结论写进新问题再问")
-
+    sys.exit("agy-bridge: 只读顾问不支持续聊；请把上一轮结论写进新问题再问")
 prompt = PROTOCOL.sub("", a.prompt)
 files = [m.strip() for m in re.findall(r"^附件[：:](.+)$", prompt, re.M)]
-cmd = [AGY_ASK, "--timeout", re.sub(r"\D", "", a.print_timeout) or "900"]
-if a.model:
-    cmd += ["--model", a.model]
-r = subprocess.run(cmd + ["--", os.getcwd(), prompt, *files], capture_output=True, text=True)
+r = subprocess.run([AGY_ASK, "--timeout", timeout, *model, "--", os.getcwd(), prompt, *files], capture_output=True, text=True)
 sys.stderr.write(r.stderr)
 if r.returncode:
     sys.exit(r.returncode)

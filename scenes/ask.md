@@ -8,7 +8,7 @@ access: read
 exec: true
 effort: xhigh
 timeout_minutes: 20
-prefer: codex agy
+prefer: codex carbon agy
 task: 现象与复现步骤 证据（不给自己的猜测）
 after: 对照真实代码与日志验证后采用
 ---

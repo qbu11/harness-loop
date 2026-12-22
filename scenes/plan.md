@@ -8,7 +8,7 @@ access: read
 exec: false
 timeout_minutes: 15
 effort: high
-prefer: agy
+prefer: carbon agy
 task: 用户原话 必要背景 附件（每行一个“附件：路径”；不给草案或倾向）
 after: 逐条回代码核实依据，与主控方案对照合并，列明一致项、采纳/弃用理由与待拍板分歧
 ---

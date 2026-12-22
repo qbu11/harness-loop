@@ -213,6 +213,8 @@ MODEL_ALIASES: dict[str, dict[str, str]] = {
         "neon medium": "gemini-4-neon-medium",
         "gemini 4 carbon high": "gemini-4-carbon-high",
         "carbon high": "gemini-4-carbon-high",
+        "helium": "gemini-helium-tiered-xhigh",
+        "helium xhigh": "gemini-helium-tiered-xhigh",
         "orchestrator neon": "gemini-pro-orchestrator-neon",
         "orchestrator carbon": "gemini-pro-orchestrator",
         "claude opus 5 5 high": "claude-opus-5-5-high",
@@ -270,8 +272,8 @@ def claude_bin() -> str | None:
 
 
 def agy_bin() -> str | None:
-    """Gemini is a read-only advisor here: always go through `agy-ask` via the bundled adapter."""
-    return str(Path(__file__).resolve().parent.parent / "bin" / "agy-advisor")
+    """Gemini goes through the bundled bridge (`agy-ask` to advise, `agy-worker` to write)."""
+    return str(Path(__file__).resolve().parent.parent / "bin" / "agy-bridge")
 
 
 def codex_bin() -> str | None:
@@ -9373,6 +9375,7 @@ def cmd_delegate(args: argparse.Namespace) -> int:
     workdir = Path(args.workdir).resolve() if getattr(args, "workdir", "") else repo
     if not workdir.exists():
         raise FileNotFoundError(f"Workdir not found: {workdir}")
+    wops_mod.require_work_branch(workdir)
     branch = resolve_worktree_branch(workdir)
 
     raw_user_prompt = read_prompt_or_body(args.prompt, args.prompt_file)
@@ -14546,9 +14549,9 @@ AGENTS_SNIPPET_END = "<!-- harness-loop:roles:end -->"
 AGENTS_SNIPPET = f"""{AGENTS_SNIPPET_START}
 ## 多 Harness 协作角色（默认口径，均调用 `{SKILL_NAME}`）
 
-- **Claude Code（`claude`）**：**统筹**——理解需求、拆分、派活、验收、汇报；视觉、动效、布局、前端代码与文案初稿自己写；读 diff、跑测试、装依赖、提交与合并都由它做，不外派；派活后用 `loopctl.py watch` 在后台等，严禁设定时器或轮询。
-- **Codex（`codex`）**：**后端执行 / 评审 / 排查**——接口已定、边界清楚的独立模块用 `gpt-6.2-astra` `xhigh`，只写分配到的 worktree，不联网、不装依赖、不提交；合并前评审与方案审查用 `gpt-6.2-sol` `high`（涉及钱、登录权限、对外消息自动升 `xhigh`），最多两轮，仍有 BLOCKING 就停下交用户决定。
-- **Antigravity（`agy`，Gemini）**：**只读顾问**——大方案先独立出一份、界面文案与交互提建议；只给用户原话与必要背景，不给草案；经 `agy-ask` 调用，不派写入任务，结论须对照代码核实。
+- **Claude Code（`claude`）**：**统筹**——理解需求、拆分、派活、验收、汇报；视觉、动效、布局、前端代码与文案初稿自己写；读 diff、跑测试、装依赖、提交与推送都由它做。派活用 `harness-loop do`、提交推送用 `harness-loop ship`，不在 `main` 上改，不手工拼命令；后台运行等退出通知，严禁设定时器或轮询。
+- **Codex（`codex`）**：**后端执行 / 评审 / 排查**——接口已定、边界清楚的独立模块用 `gpt-6.3-astra` `high`，只写分配到的 worktree，不联网、不装依赖、不提交；合并前评审与方案审查用 `gpt-6.2-sol` `high`（涉及钱、登录权限、对外消息自动升 `xhigh`），最多两轮，仍有 BLOCKING 就停下交用户决定。
+- **Antigravity（Gemini）**：**顾问 + 写代码**——大方案先用 `gemini-4-carbon-high` 独立出一份，只给用户原话与必要背景，不给草案；普通代码用 `agy`（`gemini-4-neon-xhigh`）或 `helium`（`gemini-helium-tiered-xhigh`），需要先想透再动手的用 `carbon`。同样只写分配到的 worktree、不提交；结论与改动须对照代码核实。
 {AGENTS_SNIPPET_END}
 """
 

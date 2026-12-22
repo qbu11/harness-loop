@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Guards for this machine's role split: Claude coordinates, Codex writes/reviews, Gemini only advises."""
-import subprocess, sys, tempfile, unittest
+"""Guards for the role split: Claude coordinates, Codex writes/reviews, Gemini plans and writes ordinary code."""
+import os, subprocess, sys, tempfile, unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import loopctl
 import scenes_handoff as sh
+import workspace_ops as wops
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -15,18 +17,24 @@ class LocalDefaultsTest(unittest.TestCase):
         a = loopctl.build_parser().parse_args(["init", "--slug", "x"])
         self.assertEqual((a.architect, a.executor, a.verifier, a.advisor), ("claude", "codex", "claude", "agy"))
 
-    def test_gemini_adapter_refuses_writes_and_resume(self):
+    def test_gemini_goes_through_bridge(self):
         argv = loopctl.build_delegate_argv("agy", ROOT, "改代码")
-        self.assertTrue(argv[0].endswith("bin/agy-advisor"))
-        r = subprocess.run(argv, capture_output=True, text=True)
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("只做顾问", r.stderr)
+        self.assertTrue(argv[0].endswith("bin/agy-bridge"))
         r = subprocess.run(loopctl.build_consult_argv("agy", ROOT, "问题", session_id="abc"), capture_output=True, text=True)
-        self.assertEqual(r.returncode, 2)
+        self.assertNotEqual(r.returncode, 0)
 
-    def test_only_codex_gets_write_work(self):
-        self.assertEqual(sh.load_scene("work")["prefer"], ["codex"])
-        self.assertEqual(sh.load_scene("plan")["prefer"], ["agy"])
+    def test_scene_routing(self):
+        self.assertEqual(sh.load_scene("work")["prefer"], ["codex", "agy"])
+        self.assertEqual(sh.load_scene("plan")["prefer"], ["carbon", "agy"])
+        self.assertEqual(sh.load_scene("review")["prefer"], ["codex"])
+
+    def test_no_write_dispatch_on_main(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"HARNESS_LOOP_ALLOW_MAIN": ""}):
+            subprocess.run(["git", "init", "-q", "-b", "main", d], check=True)
+            with self.assertRaises(wops.WorkspaceError):
+                wops.require_work_branch(Path(d))
+            subprocess.run(["git", "-C", d, "switch", "-q", "-c", "feat/x"], check=True)
+            wops.require_work_branch(Path(d))
 
     def test_sensitive_paths_raise_review_effort(self):
         with tempfile.TemporaryDirectory() as d:
@@ -39,7 +47,7 @@ class LocalDefaultsTest(unittest.TestCase):
 
     def test_docs_and_snippet_agree(self):
         body = loopctl.AGENTS_SNIPPET.split("\n\n", 1)[1].split("<!--")[0].strip()
-        self.assertIn(body, (ROOT / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertIn(body, (ROOT / "references" / "full-guide.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
+os.environ.setdefault("HARNESS_LOOP_ALLOW_MAIN", "1")  # fixtures live on main
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import harness_registry as hr

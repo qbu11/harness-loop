@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import os
+os.environ.setdefault("HARNESS_LOOP_ALLOW_MAIN", "1")  # fixtures live on main
 SCRIPTS_DIR = Path(__file__).resolve().parent
 LOOPCTL = SCRIPTS_DIR / "loopctl.py"
 if str(SCRIPTS_DIR) not in sys.path:

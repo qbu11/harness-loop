@@ -17,6 +17,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
+os.environ.setdefault("HARNESS_LOOP_ALLOW_MAIN", "1")  # fixtures live on main
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -1252,7 +1253,7 @@ class ExitCriteriaAndGatesTests(unittest.TestCase):
             self.assertIn("--wave \"wave1\"", out["watch_wave_cmd"])
             self.assertIn("do NOT set schedule timers", out["wait_protocol"])
             self.assertIn("严禁设定时器或轮询", loopctl.AGENTS_SNIPPET)
-            self.assertIn("不派写入任务", loopctl.AGENTS_SNIPPET)
+            self.assertIn("需要先想透再动手的用 `carbon`", loopctl.AGENTS_SNIPPET)
 
     def test_watch_fast_path_honors_nonzero_exit_file_and_safe_runtime_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as td:

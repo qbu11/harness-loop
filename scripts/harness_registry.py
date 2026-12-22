@@ -807,7 +807,9 @@ def call_agy(
     resp = str(data.get("response") or "").strip()
     if not resp:
         raise RegistryError(f"Antigravity empty response ({data.get('status')}): {err[:400] or log_tail}", 2)
-    return _result_dict(resp, str(data.get("conversation_id") or resume or ""), env_warnings)
+    problems = [str(p) for p in data.get("problems") or []]
+    warnings = env_warnings + [str(w) for w in data.get("warnings") or []]
+    return _result_dict(resp, str(data.get("conversation_id") or resume or ""), warnings, problems)
 
 
 def call_zcode(

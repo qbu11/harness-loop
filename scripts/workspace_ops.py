@@ -245,6 +245,18 @@ def collect_complete_diff(
 # ---------- 3. Managed Git Worktrees & Multi-Solution Arena Compare ----------
 
 
+PROTECTED_BRANCHES = ("main", "master")
+
+
+def require_work_branch(folder: Path) -> None:
+    """Workers never write on main; Claude creates a branch or worktree first."""
+    if os.environ.get("HARNESS_LOOP_ALLOW_MAIN") == "1":
+        return
+    rc, out, _ = run_git(folder, ["symbolic-ref", "--short", "HEAD"])
+    if rc == 0 and out.strip() in PROTECTED_BRANCHES:
+        raise WorkspaceError(f"Refusing to dispatch write work on {out.strip()} in {folder}; create a branch or worktree first")
+
+
 def create_worktree(
     repo: Path, name: str, *, base_ref: str = "HEAD",
     target_dir: Optional[Path] = None, branch: Optional[str] = None, slug: str = "loop",

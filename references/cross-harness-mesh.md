@@ -69,12 +69,14 @@ python3 -B "$HOME/.agents/skills/harness-loop/scripts/loopctl.py" watch \
 
 | Harness | 常见简称 | 真实 CLI slug | 说明 |
 |---|---|---|---|
-| **Codex** | `GPT-6.3-Astra` / `6.3-astra` | `gpt-6.3-astra` | 备选，本机默认不用 |
-| **Codex** | `GPT-6.2-Astra` / `6.2-astra` | `gpt-6.2-astra` | **本机默认**：派活与排查，`xhigh` |
+| **Codex** | `GPT-6.3-Astra` / `6.3-astra` | `gpt-6.3-astra` | **本机默认**：派活与排查，`high` |
+| **Codex** | `GPT-6.2-Astra` / `6.2-astra` | `gpt-6.2-astra` | 上一版 Astra |
 | **Codex** | `GPT-6.2-Sol` / `6.2-sol` | `gpt-6.2-sol` | **本机默认**：评审与方案审查，`high`，敏感改动 `xhigh` |
 | **Codex** | `GPT-6-Astra` | `gpt-6-astra` | 上代 Astra 型号 |
 | **Codex** | `Codex Auto Review` | `codex-auto-review` | 独立只读审校 |
-| **Antigravity** | `pro` / `flash` | `pro` | **只读顾问**，经 `bin/agy-advisor` → `agy-ask`；拒绝写入任务，不支持续聊 |
+| **Antigravity** | `carbon`（成员 `carbon`） | `gemini-4-carbon-high` | **本机默认**：独立出方案（只读，经 `agy-ask`）；也可先想后写 |
+| **Antigravity** | `neon`（成员 `agy`） | `gemini-4-neon-xhigh` | **本机默认**：写普通代码，经 `bin/agy-worker`，可续聊 |
+| **Antigravity** | `helium`（成员 `helium`） | `gemini-helium-tiered-xhigh` | 写普通代码的另一选择 |
 | **Claude Code** | — | — | **统筹方**：前端、验收、提交由它自己做，不作为派活对象 |
 
 > 显式指定的模型若在目标客户端不可用，CLI 返回非零时 `loopctl.py` 立即报错并拒绝绑定会话，不静默替换模型。  
