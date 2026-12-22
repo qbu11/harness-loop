@@ -336,6 +336,14 @@ class QuickJobTest(Base):
         self.assertEqual((r["exit_code"], r["check"]["exit_code"]), (5, 124))
 
 
+class WindowsImportTest(unittest.TestCase):
+    def test_cli_loads_without_fcntl(self):
+        code = ("import sys; sys.modules['fcntl'] = None; import v2_cli, quick_job as q\n"
+                "try: q.ship_job('.', 'x', 'm')\nexcept ValueError as e: print(e)")
+        r = subprocess.run([sys.executable, "-B", "-c", code], cwd=Path(__file__).parent, capture_output=True, text=True)
+        self.assertIn("need macOS or Linux", r.stdout, r.stderr)
+
+
 class AgyWorkerTest(Base):
     def setUp(self):
         super().setUp()

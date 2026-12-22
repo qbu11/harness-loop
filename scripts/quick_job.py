@@ -7,7 +7,6 @@ ship: secret scan -> commit exactly that worktree's changes -> push its branch (
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import os
 import re
 import signal
@@ -16,6 +15,12 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from _common import read_json_dict
+
+try:
+    import fcntl
+except ImportError:  # Windows: the rest of the CLI must still load
+    fcntl = None  # type: ignore[assignment]
+
 import coordinator_ops as cop
 import harness_registry as hr
 import scenes_handoff as sh
@@ -38,6 +43,11 @@ def _git(folder: Path, *args: str, timeout: int = 120, env: dict[str, str] | Non
         text = f"{out.strip()}\n{err.strip()}".strip()
         raise ValueError(f"git {args[0]} failed: {'…' if len(text) > 1200 else ''}{text[-1200:]}")  # hooks print the verdict last
     return out
+
+
+def _require_posix() -> None:
+    if fcntl is None:
+        raise ValueError("`do` and `ship` need macOS or Linux")
 
 
 def _checkouts(repo: Path) -> list[Path]:
@@ -134,6 +144,7 @@ def do_job(
 ) -> dict[str, Any]:
     if not task.strip():
         raise ValueError("Empty task")
+    _require_posix()
     root = _main_checkout(repo)
     if again:
         wt, state, saved = _existing_job(root, name)
@@ -233,6 +244,7 @@ def _refuse_secrets(patch: str, paths: list[str], where: str) -> None:
 
 
 def ship_job(repo: Path, name: str, message: str, *, push: bool = True) -> dict[str, Any]:
+    _require_posix()
     root = _main_checkout(repo)
     wt, state, saved = _existing_job(root, name)
     branch = saved["branch"]
