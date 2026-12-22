@@ -13,6 +13,8 @@ AGY_ASK = os.path.expanduser("~/.local/bin/agy-ask")
 PROTOCOL = re.compile(r"<!-- harness-loop:protocol:[^>]+ -->.*?<!-- /harness-loop:protocol -->\s*", re.S)
 
 MODELS = ("gemini-4-carbon-high", "gemini-4-neon-xhigh", "gemini-helium-tiered-xhigh")
+SECRET_FILE = re.compile(r"(^|/)(\.env(\..+)?|.*\.(pem|p12|key)|credentials\.json|id_(rsa|ed25519))$")
+FILE_REF = re.compile(r"\AThe complete prompt is saved at \S+\.|^Diff file \(.*\): \S+$", re.M)
 MAX_PROMPT = 600_000  # one argv string; macOS allows about 1 MB in total
 
 
@@ -26,16 +28,23 @@ def refuse(msg):
     reply(2, error=msg, usage=True)
 
 
-def inline(prompt):
-    """harness-loop swaps long prompts and diffs for a temp-file path; Gemini may not open those, so paste them back."""
-    m = re.fullmatch(r"The complete prompt is saved at (\S+)\. Read that file first.*", prompt, re.S)
-    if m:
-        prompt = open(m[1], encoding="utf-8").read()
-    prompt = re.sub(r"^(Diff) file (\(.*\)): (\S+hl-diff-\S+)$",
-                    lambda d: f"{d[1]} {d[2]}:\n```diff\n{open(d[3], encoding='utf-8').read()}```", prompt, flags=re.M)
-    if len(prompt.encode()) > MAX_PROMPT:
-        refuse(f"prompt is over {MAX_PROMPT // 1000} KB; narrow the task or the diff")
+def check_prompt(prompt):
+    """Paths in prompt text are never opened here: the caller inlines its own diff, or it was too big to."""
+    if FILE_REF.search(prompt) or len(prompt.encode()) > MAX_PROMPT:
+        refuse(f"prompt or diff is over {MAX_PROMPT // 1000} KB, or only names a file; narrow the task or the diff")
     return prompt
+
+
+def attachments(prompt):
+    """`附件：<path>` lines, limited to files of this project that git does not ignore."""
+    root, out = os.path.realpath(os.getcwd()), []
+    for name in (m.strip() for m in re.findall(r"^附件[：:](.+)$", prompt, re.M)):
+        path = os.path.realpath(os.path.join(root, name))
+        ignored = subprocess.run(["git", "-C", root, "check-ignore", "-q", "--", path], capture_output=True).returncode == 0
+        if not path.startswith(root + os.sep) or ignored or SECRET_FILE.search(path) or f"{os.sep}.git{os.sep}" in path:
+            refuse(f"附件只能是项目内、未被 git 忽略、且不是密钥的文件：{name}（项目外的文件请直接用 agy-ask 附上）")
+        out.append(path)
+    return out
 
 
 if sys.argv[1:] == ["models"]:
@@ -54,7 +63,7 @@ ap.add_argument("--conversation", default="")
 ap.add_argument("-p", dest="prompt", required=True)
 a = ap.parse_args()
 timeout = re.sub(r"\D", "", a.print_timeout) or ("900" if a.mode == "plan" else "3600")
-prompt = inline(a.prompt)
+prompt = check_prompt(a.prompt)
 model = ["--model", a.model] if a.model else []
 
 if a.mode != "plan":
@@ -70,7 +79,7 @@ if a.conversation:
 if not os.path.exists(AGY_ASK):
     refuse(f"缺少 {AGY_ASK}（只读咨询靠它）；安装方法见 references/full-guide.md 的「新机器设置」")
 prompt = PROTOCOL.sub("", prompt)
-files = [m.strip() for m in re.findall(r"^附件[：:](.+)$", prompt, re.M)]
+files = attachments(prompt)
 r = subprocess.run([AGY_ASK, "--timeout", timeout, *model, "--", os.getcwd(), prompt, *files], capture_output=True, text=True)
 sys.stderr.write(r.stderr)
 if r.returncode:

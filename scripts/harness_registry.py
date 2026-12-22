@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, NoReturn, Optional, TextIO
 
 from _common import atomic_write_text, read_json_dict_checked
-from workspace_ops import require_work_branch
+from workspace_ops import inline_own_diffs, require_work_branch
 
 try:
     import fcntl
@@ -788,7 +788,11 @@ def call_agy(
     cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
     del exec_allowed
-    with _cli_prompt_arg(prompt, member["cmd"]) as cli_prompt:
+    bridged = Path(member["cmd"][-1]).name == "agy-bridge"  # gives Gemini no file access, so everything goes inline
+    if bridged:
+        prompt = inline_own_diffs(prompt or "")
+        _require(len(prompt.encode("utf-8")) <= 600_000, "Prompt or diff is over 600 KB; narrow the task or the diff")
+    with contextlib.nullcontext(prompt) if bridged else _cli_prompt_arg(prompt, member["cmd"]) as cli_prompt:
         remaining_sec = max(60, int(deadline - time.time()))
         args = list(member["cmd"]) + [
             "--output-format", "json", "--mode", "accept-edits" if write else "plan",

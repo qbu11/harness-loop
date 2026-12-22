@@ -168,6 +168,41 @@ class QuickJobTest(Base):
         git(wt, "add", "-A"); git(wt, "commit", "-qm", "oops"); git(wt, "rm", "-q", "c.py"); git(wt, "commit", "-qm", "hide")
         self.refuse("commits not yet on origin")
 
+    def test_first_push_scans_the_whole_history(self):
+        (self.repo / "old.py").write_text("t = '" + "ghp_" + "a1B2" * 9 + "'\n")
+        git(self.repo, "add", "old.py"); git(self.repo, "commit", "-q", "--amend", "--no-edit")  # in the root commit
+        git(self.repo, "config", "log.showRoot", "false")
+        self.job()
+        self.refuse("commits not yet on origin")
+        # A stale tracking ref does not prove that origin has the commit; once it really does, it is not news.
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "main")
+        self.refuse("commits not yet on origin")
+        git(self.repo, "push", "-q", "origin", "main")
+        qj.ship_job(self.repo, "j", "feat: x")
+
+    def test_ship_pushes_one_branch_and_no_tags(self):
+        git(self.repo, "config", "push.followTags", "true")
+        git(self.repo, "tag", "-a", "v1", "-m", "v1")
+        self.job()
+        qj.ship_job(self.repo, "j", "feat: x")
+        self.assertEqual(git(self.tmp / "origin.git", "for-each-ref", "--format=%(refname)").split(), ["refs/heads/feat/j"])
+
+    def test_ship_reruns_the_check(self):
+        wt = Path(self.job(check="echo WHY; test -e fixed")["worktree"])
+        self.refuse("(?s)Check failed.*WHY")
+        self.assertEqual(git(wt, "log", "--format=%s").split(), ["init"])
+        (wt / "fixed").write_text("x")
+        qj.ship_job(self.repo, "j", "feat: x")
+
+    def test_ship_never_drops_index_only_content(self):
+        wt = Path(self.job()["worktree"])
+        (wt / "n.txt").write_text("only copy"); git(wt, "add", "n.txt"); (wt / "n.txt").unlink()
+        self.refuse("differs from the file on disk: n.txt")
+        self.assertEqual(git(wt, "show", ":n.txt"), "only copy")
+        git(wt, "reset", "-q")
+        git(wt, "rm", "-q", "--cached", "a.txt")
+        self.refuse("differs from the file on disk: a.txt")
+
     def test_ship_merge_states(self):
         wt = Path(self.job()["worktree"])
         (wt / "a.txt").write_text("job\n"); git(wt, "add", "-A"); git(wt, "commit", "-qm", "job")
@@ -264,6 +299,28 @@ class AgyWorkerTest(Base):
         r = self.run_worker("ok", "--json")  # Gemini may still be writing there
         self.assertEqual((r.returncode, json.loads(r.stdout)["usage"]), (2, True))
 
+    def test_interrupted_launch_blocks_a_second_one(self):
+        api = self.tmp / "home/.gemini/antigravity/bin/agentapi"
+        api.write_text("#!/usr/bin/env python3\nimport os, signal\nos.kill(os.getppid(), signal.SIGKILL)\n")
+        self.assertEqual(self.run_worker("ok").returncode, -9)
+        api.write_text(FAKE_AGENTAPI)
+        r = self.run_worker("ok", "--json")
+        self.assertEqual((r.returncode, json.loads(r.stdout)["usage"]), (2, True))
+        self.assertFalse((self.wt / "new.txt").exists())
+        marker = Path(git(self.wt, "rev-parse", "--absolute-git-dir").strip()) / "agy-worker.json"
+        marker.unlink()
+        api.write_text("#!/bin/sh\necho no quota; exit 1\n")  # a clear refusal leaves nothing to wait for
+        self.assertEqual(self.run_worker("ok").returncode, 3)
+        self.assertFalse(marker.exists())
+
+    def test_one_launcher_per_worktree(self):
+        import fcntl
+        with open(git(self.wt, "rev-parse", "--absolute-git-dir").strip() + "/agy-worker.json.lock", "w") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            r = self.run_worker("ok")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("another agy-worker", r.stderr)
+
     def test_background_command_must_finish_first(self):
         self.assertEqual(self.run_worker("background_done").returncode, 0)
         self.assertEqual(self.run_worker("background", "--timeout", "7").returncode, 3)
@@ -298,14 +355,29 @@ class AgyWorkerTest(Base):
         ask.parent.mkdir(parents=True)
         ask.write_text("#!/usr/bin/env python3\nimport sys\nprint('conversation: c9\\nmodel: flash\\n---\\n' + str(len(sys.argv[-1])) + ' SECRET' * ('MARK' in sys.argv[-1]) + '\\n---')\n")
         ask.chmod(0o755)
-        diff = self.tmp / "hl-diff-1.diff"; diff.write_text("MARK")
-        long = self.tmp / "long.txt"; long.write_text("x" * 120_000 + f"\nDiff file (HEAD, 4 bytes): {diff}\n")
-        rc, out = call("--mode", "plan", "--output-format", "json", "--model", "gemini-4-carbon-high",
-                       "-p", f"The complete prompt is saved at {long}. Read that file first and follow every instruction exactly.")
-        self.assertEqual(rc, 0)
-        self.assertIn("SECRET", out["response"])
-        self.assertEqual(out["conversation_id"], "")
-        self.assertIn("model mismatch", out["problems"][0])
+        with mock.patch.dict(os.environ, env):
+            member = {"kind": "agy", "cmd": [str(bridge)], "model": "gemini-4-carbon-high"}
+            def ask_via_registry(prompt):
+                return qj.hr.call_registered_member({"members": {"g": member}}, "g", folder=str(self.wt), prompt=prompt, write=False, timeout_minutes=1)
+            (self.wt / "big.txt").write_text("MARK\n" + "y" * 200_000)
+            git(self.wt, "add", "big.txt")
+            own = qj.wops.collect_complete_diff(self.wt)
+            self.addCleanup(os.unlink, own["temp_file"])
+            got = ask_via_registry("x" * 120_000 + "\n" + own["block"])
+            self.assertIn("SECRET", got["answer"])  # a long prompt and our own spilled diff arrive in full
+            self.assertIn("model mismatch", got["problems"][0])
+            self.assertFalse(got.get("session"))
+            private = self.tmp / "hl-diff-private.diff"; private.write_text("MARK")
+            for prompt in (f"Diff file (HEAD, 4 bytes): {private}", f"The complete prompt is saved at {private}. Read that file first."):
+                with self.assertRaises(qj.hr.RegistryError) as caught:
+                    ask_via_registry(prompt)
+                self.assertEqual(caught.exception.code, 1)
+            (self.wt / ".gitignore").write_text("local.cfg\n"); (self.wt / "local.cfg").write_text("x")
+            (self.wt / "link").symlink_to(private); (self.wt / ".env").write_text("x")
+            for name in (private, "../r/a.txt", "link", ".env", "local.cfg"):
+                with self.assertRaisesRegex(qj.hr.RegistryError, "附件只能是"):
+                    ask_via_registry(f"q\n附件：{name}")
+            ask_via_registry("q\n附件：a.txt")
 
 
 if __name__ == "__main__":

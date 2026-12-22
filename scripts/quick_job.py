@@ -146,7 +146,7 @@ def do_job(
         state.mkdir(parents=True, exist_ok=True)
         saved = {"name": name, "branch": branch, "base_sha": base_sha}
     with _exclusive(state, name):
-        saved.update(member=member, check=check or saved.get("check", ""))
+        saved.update(member=member, check=check or saved.get("check", ""), check_timeout=check_timeout)
         hr.write_json_atomic(state / "job.json", saved)
         # An explicit --again is a retry: it overrides the cooldown left by the failure it follows.
         res = sh.run_cast(
@@ -187,6 +187,27 @@ def format_job(r: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _unpublished(wt: Path) -> list[str]:
+    """Revision arguments for every commit the push would publish, judged by what the remote has right now."""
+    _git(wt, "fetch", "-q", "--no-tags", "origin", timeout=600)  # so the remote's commits can be excluded locally
+    per_url = []
+    for url in _git(wt, "remote", "get-url", "--push", "--all", "origin").split("\n"):
+        if url:
+            per_url.append({x.split("\t")[0] for x in _git(wt, "ls-remote", "--heads", "--", url, timeout=600).splitlines()})
+    have = [sha for sha in sorted(set.intersection(*per_url)) if wops.run_git(wt, ["cat-file", "-e", f"{sha}^{{commit}}"])[0] == 0]
+    return ["HEAD", *(f"^{sha}" for sha in have)]
+
+
+def _lost_by_staging(wt: Path, status: list[tuple[str, str]]) -> list[str]:
+    """Paths whose staged state exists nowhere else, so `git add -A` would silently drop it."""
+    untracked = {f for xy, f in status if xy == "??"}
+    return [
+        f for xy, f in status
+        if (xy[0] in "AMT" and xy[1] == "D") or (xy[0] == "D" and f in untracked)
+        or (xy[0] in "MT" and xy[1] in "MT" and wops.run_git(wt, ["diff", "--quiet", "HEAD", "--", f":(top,literal){f}"])[0] == 0)
+    ]
+
+
 def _refuse_secrets(patch: str, paths: list[str], where: str) -> None:
     named = [f for f in paths if SECRET_FILE_RE.search(f) and not f.endswith(".example")]
     if named:
@@ -209,9 +230,13 @@ def ship_job(repo: Path, name: str, message: str, *, push: bool = True) -> dict[
             raise ValueError(f"Gemini was cut off here and may still be writing; run `do --again`, or stop it in Antigravity and delete {marker}")
         if _git(wt, "ls-files", "-u"):
             raise ValueError("Unresolved merge conflicts; resolve them first")
+        if saved["check"]:  # again, on what is about to ship: the code may have changed since `do`
+            checked = run_check(saved["check"], wt, state / "check.log", saved.get("check_timeout", 600))
+            if checked["exit_code"]:
+                tail = "\n".join(checked["tail"])
+                raise ValueError(f"Check failed (exit {checked['exit_code']}): {saved['check']}\n{tail}\nFull log: {checked['log']}")
         status = _status(wt)
-        # Staged edit, but the file on disk is back to HEAD: staging again would silently drop the edit.
-        lost = [f for xy, f in status if xy == "MM" and wops.run_git(wt, ["diff", "--quiet", "HEAD", "--", f":(top,literal){f}"])[0] == 0]
+        lost = _lost_by_staging(wt, status)
         if lost:
             raise ValueError(f"Staged content differs from the file on disk: {', '.join(lost[:5])}; restore one of them first")
         _refuse_secrets("", [f for xy, f in status if "D" not in xy], "the changes")
@@ -230,11 +255,12 @@ def ship_job(repo: Path, name: str, message: str, *, push: bool = True) -> dict[
             _git(wt, "commit", "-q", "-m", message, timeout=900)
         if push:
             # The push publishes every commit origin lacks, not just this one.
-            known = _git(wt, "for-each-ref", "--count=1", "refs/remotes/origin")
-            span = ["HEAD", "--not", "--remotes=origin"] if known else [f"{saved['base_sha']}..HEAD"]
-            names = _git(wt, "log", "--cc", "--format=", "--name-only", "--diff-filter=d", "-z", *span)
-            _refuse_secrets(_git(wt, "log", "--cc", "--format=", *PATCH, *span), [x.strip("\n") for x in names.split("\0") if x.strip()], "commits not yet on origin")
-            _git(wt, "push", "-q", "-u", "origin", f"refs/heads/{branch}:refs/heads/{branch}", timeout=900)
+            span = _unpublished(wt)
+            log = ("-c", "log.showRoot=true", "log", "--cc", "--format=")
+            names = _git(wt, *log, "--name-only", "--diff-filter=d", "-z", *span, timeout=600)
+            _refuse_secrets(_git(wt, *log, *PATCH, *span, timeout=600), [x.strip("\n") for x in names.split("\0") if x.strip()], "commits not yet on origin")
+            # One branch only, whatever push.followTags or push.recurseSubmodules say.
+            _git(wt, "push", "-q", "--no-follow-tags", "--recurse-submodules=check", "-u", "origin", f"refs/heads/{branch}:refs/heads/{branch}", timeout=900)
     return {
         "ok": True, "branch": branch, "commit": _git(wt, "rev-parse", "--short", "HEAD").strip(),
         "files": len(status), "pushed": push,

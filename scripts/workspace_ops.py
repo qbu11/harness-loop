@@ -206,6 +206,18 @@ def _collect_untracked_diffs(folder: Path, max_bytes: int) -> str:
     return "\n".join(chunks)
 
 
+_OWN_DIFF_FILES: set[str] = set()  # spilled by this process; no other path in a prompt may be opened
+
+
+def inline_own_diffs(prompt: str) -> str:
+    """Paste back diffs this process spilled to a file, for members that cannot open files."""
+    def paste(m: re.Match[str]) -> str:
+        if m[2] not in _OWN_DIFF_FILES:
+            return m[0]
+        return f"Diff {m[1]}:\n```diff\n{Path(m[2]).read_text(encoding='utf-8')}```"
+    return re.sub(r"^Diff file (\(.*\)): (\S+)$", paste, prompt, flags=re.M)
+
+
 def collect_complete_diff(
     folder: Path, *, diff_base: Optional[str] = None, max_inline_bytes: int = MAX_INLINE_DIFF_BYTES,
 ) -> dict[str, Any]:
@@ -237,6 +249,7 @@ def collect_complete_diff(
     else:
         fd, temp_path = tempfile.mkstemp(prefix="hl-diff-", suffix=".diff")
         os.close(fd)
+        _OWN_DIFF_FILES.add(temp_path)
         Path(temp_path).write_text(combined + "\n", encoding="utf-8")
         block = f"Diff file ({label}, {byte_len} bytes): {temp_path}"
     return {"has_diff": True, "label": label, "block": block, "temp_file": temp_path, "bytes": byte_len}

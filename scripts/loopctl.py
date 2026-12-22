@@ -9175,7 +9175,8 @@ def cmd_consult(args: argparse.Namespace) -> int:
         )
 
     if getattr(args, "attach_diff", False) and not args.dry_run:
-        _cdiff = wops_mod.collect_complete_diff(workdir, diff_base=None)
+        inline_limit = {"max_inline_bytes": 500_000} if args.to == "agy" else {}  # Gemini cannot open a spilled file
+        _cdiff = wops_mod.collect_complete_diff(workdir, diff_base=None, **inline_limit)
         if _cdiff["has_diff"]:
             prompt_text = prompt_text + "\n\n" + _cdiff["block"]
 

@@ -12,7 +12,7 @@ metadata:
 ## 日常四步
 
 ```bash
-# 1. 大方案：Gemini Carbon 独立出一份（只给用户原话和背景，不给草案；文件用“附件：路径”逐行附上）
+# 1. 大方案：Gemini Carbon 独立出一份（只给用户原话和背景，不给草案；文件用“附件：路径”逐行附上，限项目内未被忽略的文件）
 harness-loop cast plan --repo <仓库> --task-file <文件>
 
 # 2. 派活：新分支 feat/<名> + 独立目录 <仓库>-<名>，写完自动跑检查
@@ -42,7 +42,7 @@ harness-loop ship --repo <仓库> --name <名> -m "feat: ..."
 ## 规则
 
 - 任务里写清：目标与范围、不准动的地方、接口约定、验收标准。执行者不提交、不推送、不装依赖、不联网。
-- 交回后 Claude 必须自己读 diff 再 `ship`；`do` 报“越界”时先查清楚。
+- 交回后 Claude 必须自己读 diff 再 `ship`；`ship` 会重跑 `--check`，不过就不提交；`do` 报“越界”时先查清楚。
 - 从最新主线开工用 `--base origin/main`；项目自己的分支名、提交格式、推送授权规则优先于这里。
 - Gemini 没有系统级沙盒，只能靠约定加事后核对；涉及钱、权限、密钥的代码交给 Codex。
 - Antigravity 必须开着。Gemini 改隐藏目录里的文件（如 `.github/`）会停下等人批准，这类改动 Claude 自己做。

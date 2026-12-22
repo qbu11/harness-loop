@@ -10,7 +10,7 @@ prompt and checked afterwards: branch, HEAD, the main checkout (warning only), a
 the model that really answered. Needs the Antigravity app running.
 Exit: 0 done, 2 usage, 3 failed or timed out, 4 finished but a boundary check failed.
 """
-import argparse, hashlib, json, os, re, subprocess, sys, time
+import argparse, fcntl, hashlib, json, os, re, subprocess, sys, time
 
 AGY = os.path.expanduser("~/.gemini/antigravity")
 AGENTAPI = os.path.join(AGY, "bin/agentapi")
@@ -100,10 +100,19 @@ def still_writing(wt):
     """Conversation id of an earlier run that was cut off here and has not finished its turn."""
     try:
         m = json.load(open(marker_path(wt)))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return ""
+    if not m["conversation"]:
+        return f"titled \"agy-worker: {os.path.basename(wt)}\" (its launcher was interrupted while starting it)"
     rows = rows_of(m["conversation"])[m["skip"]:]
     return "" if finished(rows) and not background_pending(rows) else m["conversation"]
+
+
+def write_marker(wt, cid, skip):
+    tmp = marker_path(wt) + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump({"conversation": cid, "skip": skip}, fh)
+    os.replace(tmp, marker_path(wt))
 
 
 def stall_limit(rows):
@@ -157,6 +166,11 @@ def main():
         die(f"refusing to write on {branch[11:]}; create a branch or worktree first", 2)
     if any(p.startswith(".") for p in wt.split("/")):
         die(f"Antigravity asks for approval on every edit under a hidden directory; put the worktree elsewhere: {wt}", 2)
+    lock = open(marker_path(wt) + ".lock", "w")  # held until exit
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        die("another agy-worker is running in this worktree", 2)
     busy = still_writing(wt)
     if busy:
         die(f"conversation {busy} may still be writing here; let it finish, or stop it in Antigravity and delete {marker_path(wt)}", 2)
@@ -175,6 +189,8 @@ def main():
         cmd = ["send-message", a.resume, prompt]
     else:
         cmd = ["new-conversation", f"--model={model}", f"--title=agy-worker: {os.path.basename(wt)}", prompt]
+    # Killing this script does not stop Gemini: mark the worktree before the task goes out, until its turn is really over.
+    write_marker(wt, a.resume, skip)
     r = subprocess.run([AGENTAPI, *cmd], capture_output=True, text=True, env=env)
     try:
         reply = json.loads(r.stdout)
@@ -182,11 +198,11 @@ def main():
             raise ValueError
         cid = a.resume or reply["response"]["newConversation"]["conversationId"]
     except (ValueError, KeyError):
+        if r.returncode > 0:  # it said no; on any other odd reply the task may still have been accepted
+            os.unlink(marker_path(wt))
         die(f"agentapi failed: {(r.stdout or r.stderr).strip()[-500:]}")
     STATE["cid"] = cid
-    # Killing this script does not stop Gemini: leave a marker until its turn is really over.
-    with open(marker_path(wt), "w") as fh:
-        json.dump({"conversation": cid, "skip": skip}, fh)
+    write_marker(wt, cid, skip)
     print(f"agy-worker: conversation {cid}", file=sys.stderr, flush=True)
     rows = wait(cid, skip, a.timeout)
     os.unlink(marker_path(wt))
