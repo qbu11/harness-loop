@@ -60,7 +60,7 @@ CLI 包装器：`~/.local/bin/harness-loop`（直连 `"$HOME/.agents/skills/harn
 | `loopctl.py init` | 初始化闭环、花名册、赛道与退出策略 | `--repo <dir> --slug <slug> [--architect/--executor/--verifier] [--track k=h[:m]] [--max-rounds 2] [--max-wall-seconds 0] [--no-progress-limit 2] [--same-error-limit 2] [--max-infra-retries 4] [--require-contract] [--tmux-session s] --json` |
 | `loopctl.py set-roster` | 运行中动态改角色/赛道/模型 | `--repo <dir> [--executor ...] [--track k=h[:m]] --json` |
 | `loopctl.py delegate` | **派发写任务（默认进 tmux 窗，自动注入完整读码/全量跑测/防点修硬协议）** | `--repo <dir> --from <h> [--workdir <wt>] [--wave w] [--track t] [--label lbl] [--to h] [--with-learnings] (--prompt\|--prompt-file) [--provider p] [--fallback csv] [--model m] [--reasoning-effort\|--effort low\|medium\|high\|xhigh\|max] [--rework] [--force] [--tmux\|--no-tmux] --json` |
-| `loopctl.py consult` | **只读跨端评审（自动注入全量通读/实跑验证/一次报全所有问题协议 + 默认 300s 预算 + 2 轮硬上限 + 防篡改）** | `--repo <dir> [--workdir <wt>] --from <h> --to <h> [--timeout 300] [--attach-diff] [--skip-tamper-check] [--provider p] [--model m] [--reasoning-effort\|--effort low\|medium\|high\|xhigh\|max] [--review-scope auto\|business\|tooling] [--max-consult-rounds 2] [--force] (--prompt\|--prompt-file) [--no-tmux] --json` |
+| `loopctl.py consult` | **只读跨端评审（自动注入全量通读/实跑验证/一次报全所有问题协议 + 默认 1200s 预算 + 2 轮硬上限 + 防篡改）** | `--repo <dir> [--workdir <wt>] --from <h> --to <h> [--timeout 1200] [--attach-diff] [--skip-tamper-check] [--provider p] [--model m] [--reasoning-effort\|--effort low\|medium\|high\|xhigh\|max] [--review-scope auto\|business\|tooling] [--max-consult-rounds 2] [--force] (--prompt\|--prompt-file) [--no-tmux] --json` |
 | `loopctl.py harness` | **多 Harness 注册表（15+ CLI/ACP 扫描/添加/探针/模型）** | `scan \| show \| add <name> <kind> [--env-file f] -- <cmd...> \| remove \| models <name> \| test [names...] \| reset` |
 | `loopctl.py worktree` | **托管 Git Worktree 与多方案竞跑对比（Arena）** | `create --name n \| list \| diff --name n \| compare --names a,b [--check-cmd c] \| merge --name n \| cleanup --name n [--delete-branch]` |
 | `loopctl.py checkpoint` | **隐藏 Git Ref 无污染回合快照与回滚** | `save --label lbl \| list \| diff --from-ref r1 --to-ref r2 \| restore --ref r` |
@@ -174,3 +174,23 @@ CLI 包装器：`~/.local/bin/harness-loop`（直连 `"$HOME/.agents/skills/harn
 - **Codex（`codex`）**：**后端执行 / 评审 / 排查**——接口已定、边界清楚的独立模块用 `gpt-6.3-astra` `high`，只写分配到的 worktree，不联网、不装依赖、不提交；合并前评审与方案审查用 `gpt-6.2-sol` `high`（涉及钱、登录权限、对外消息自动升 `xhigh`），最多两轮，仍有 BLOCKING 就停下交用户决定。
 - **Antigravity（Gemini）**：**顾问 + 写代码**——大方案先用 `gemini-4-carbon-high` 独立出一份，只给用户原话与必要背景，不给草案；普通代码用 `agy`（`gemini-4-neon-xhigh`）或 `helium`（`gemini-helium-tiered-xhigh`），需要先想透再动手的用 `carbon`。同样只写分配到的 worktree、不提交；结论与改动须对照代码核实。
 ```
+
+---
+
+## 7. 新机器设置（分工写在本机注册表里，不随仓库走）
+
+```bash
+B="$HOME/.agents/skills/harness-loop/bin/agy-bridge"
+harness-loop harness add --model gpt-6.3-astra --effort high codex codex -- codex
+harness-loop harness add --model gemini-4-neon-xhigh agy agy -- "$B"
+harness-loop harness add --model gemini-helium-tiered-xhigh helium agy -- "$B"
+harness-loop harness add --model gemini-4-carbon-high carbon agy -- "$B"
+harness-loop scene set review --order codex --for codex --model gpt-6.2-sol --effort high
+harness-loop scene set check --order codex --for codex --model gpt-6.2-sol --effort high
+harness-loop scene set plan --order carbon
+harness-loop scene set ask --order codex,carbon
+harness-loop scene set work --order codex,agy,helium,carbon
+```
+
+- `agy-ask`（Gemini 只读咨询）与 `codex-review`（评审）是仓库外的个人脚本，放在 `~/.local/bin`。没有 `codex-review` 时用 `harness-loop cast review --repo <目录>`；没有 `agy-ask` 时 Gemini 只能写代码，不能出方案。
+- Gemini 不能写 `.worktrees/` 下的目录（隐藏目录每次编辑都要人工批准），所以不要配合 `worktree create` 使用；用 `harness-loop do`，或 `git worktree add ../<仓库>-<名>`。

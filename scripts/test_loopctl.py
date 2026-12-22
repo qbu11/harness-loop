@@ -1438,56 +1438,44 @@ class Phase1InvariantHardeningTests(unittest.TestCase):
             for argv in calls:
                 self.assertNotIn("resume", argv)
 
-    def test_agy_background_write_is_refused_by_advisor_adapter(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            fake_home = root / "home"
-            fake_home.mkdir()
-            repo = root / "repo"
-            self._init_git_repo(repo)
-            fake_bin = root / "bin"
-            fake_bin.mkdir()
-            (fake_bin / "agy").write_text(
-                f"#!{sys.executable}\n"
-                "import json, time\n"
-                "time.sleep(0.2)\n"
-                "print(json.dumps({'type':'system','subtype':'init','conversation_id':'agy-sess-123'}), flush=True)\n"
-                "print(json.dumps({'type':'result','result':'AGY_NO_TMUX_SUCCESS'}), flush=True)\n",
-                encoding="utf-8",
-            )
-            (fake_bin / "agy").chmod(0o755)
-            env = dict(os.environ, HOME=str(fake_home), PATH=f"{fake_bin}:{os.environ.get('PATH', '')}", HARNESS_LOOP_NO_TMUX="1")
-            init_out = json.loads(
-                subprocess.check_output(
-                    [sys.executable, "-B", str(LOOPCTL_PATH), "init", "--repo", str(repo), "--slug", "agy-notmux", "--json"],
-                    env=env, text=True,
+    def test_agy_no_tmux_background_completes_via_run_job_wrapper(self) -> None:
+        from test_quick_job import FAKE_AGENTAPI  # writes go through bin/agy-worker, so fake Antigravity itself
+
+        for mode, reason, deliveries in (("ok", "COMPLETED", 1), ("commit", "PROCESS_EXITED_FAILED", 0)):
+            with self.subTest(mode), tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve()
+                repo = root / "repo"
+                self._init_git_repo(repo)
+                subprocess.run(["git", "switch", "-q", "-c", "feat/x"], cwd=repo, check=True)
+                agy = root / "home/.gemini/antigravity"
+                (agy / "bin").mkdir(parents=True)
+                (agy / "daemon").mkdir()
+                (agy / "bin/agentapi").write_text(FAKE_AGENTAPI, encoding="utf-8")
+                (agy / "bin/agentapi").chmod(0o755)
+                (agy / "daemon/hub_1.json").write_text(json.dumps({"pid": os.getpid(), "httpPort": 1, "csrfToken": "t"}))
+                env = dict(
+                    os.environ, HOME=str(root / "home"), HARNESS_LOOP_NO_TMUX="1", HARNESS_LOOP_ALLOW_MAIN="",
+                    FAKE_MODE=mode, FAKE_WT=str(repo), FAKE_MAIN=str(repo), AGY_WORKER_QUIET="1",
+                    GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t",
                 )
-            )
-            run_dir = Path(init_out["run_dir"])
-            d_out = json.loads(
-                subprocess.check_output(
-                    [
-                        sys.executable, "-B", str(LOOPCTL_PATH), "delegate",
-                        "--repo", str(repo), "--from", "claude", "--to", "agy",
-                        "--no-tmux", "--prompt", "do agy work", "--json",
-                    ],
+                cli = [sys.executable, "-B", str(LOOPCTL_PATH)]
+                init_out = json.loads(subprocess.check_output([*cli, "init", "--repo", str(repo), "--slug", "agy-notmux", "--json"], env=env, text=True))
+                run_dir = Path(init_out["run_dir"])
+                d_out = json.loads(subprocess.check_output(
+                    [*cli, "delegate", "--repo", str(repo), "--from", "claude", "--to", "agy", "--no-tmux", "--prompt", "do agy work", "--json"],
                     env=env, text=True,
-                )
-            )
-            self.assertTrue(d_out["job"]["exit_file"])
-            watched = subprocess.run(
-                [
-                    sys.executable, "-B", str(LOOPCTL_PATH), "watch",
-                    "--repo", str(repo), "--job-id", d_out["job_id"],
-                    "--interval", "0.2", "--settle-seconds", "0.1", "--json",
-                ],
-                env=env, text=True, capture_output=True,
-            )
-            # Even with an `agy` CLI on PATH, Gemini is a read-only advisor: the write job must fail.
-            self.assertNotEqual(watched.returncode, 0)
-            self.assertNotEqual(json.loads(watched.stdout)["reason"], "COMPLETED")
-            self.assertNotIn("AGY_NO_TMUX_SUCCESS", watched.stdout)
-            self.assertFalse([e for e in loopctl.load_events(run_dir) if e.get("role") == "agy" and e.get("event") == "delivery"])
+                ))
+                self.assertTrue(d_out["job"]["exit_file"])
+                w_out = json.loads(subprocess.run(
+                    [*cli, "watch", "--repo", str(repo), "--job-id", d_out["job_id"], "--interval", "0.2", "--settle-seconds", "0.1", "--json"],
+                    env=env, text=True, capture_output=True,
+                ).stdout)
+                self.assertEqual(w_out["reason"], reason)
+                if mode == "ok":
+                    self.assertEqual(w_out["session_id"], "c1")
+                    self.assertEqual(w_out["last_assistant_message"]["text"], "done ok")
+                deliv = [e for e in loopctl.load_events(run_dir) if e.get("role") == "agy" and e.get("event") in ("delivery", "cc_delivery")]
+                self.assertEqual(len(deliv), deliveries)
 
     def test_claude_strict_session_lookup_and_user_turn_freshness_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:

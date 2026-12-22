@@ -48,7 +48,7 @@
 # 1. 初始化闭环并声明各赛道默认分工
 python3 -B "$HOME/.agents/skills/harness-loop/scripts/loopctl.py" init \
   --repo "<repo>" --slug "<slug>" --agy-id "<agy-id>" \
-  --track backend_claude=claude --track backend_codex=codex:GPT-6.2-Astra \
+  --track backend_claude=claude --track backend_codex=codex:GPT-6.3-Astra \
   --track frontend=claude --json
 
 # 2. 在两个隔离 Git Worktree 中并波派活（自动进入 tmux 分窗 + 看板）

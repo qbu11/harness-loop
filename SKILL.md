@@ -49,6 +49,7 @@ harness-loop ship --repo <仓库> --name <名> -m "feat: ..."
 
 ## 其他
 
+- 换新机器，或提示 `Unknown member`：按 [references/full-guide.md](references/full-guide.md) 第 7 节设置一次
 - 看当前分工：`harness-loop scene show`；改默认：`harness-loop scene set <场景> --first <成员> --for <成员> --model M --effort E`
 - 看板与控制台：`harness-loop ui`、`harness-loop tmux status`
 - 口语对应的命令：`harness-loop scene match --text "<原话>" --json`

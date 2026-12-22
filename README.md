@@ -86,7 +86,7 @@ harness-loop cast review --repo . --to codex --effort high --task "核对本次�
 harness-loop cast review --repo . --to kimi --task "独立二审本次改动" --json
 
 # 2. 初始化并绑定赛道模型（未显式指定则继承目标 CLI 全局默认）
-harness-loop init --repo . --slug my-feature --track backend_codex=codex:GPT-6.2-Astra --track frontend=claude --json
+harness-loop init --repo . --slug my-feature --track backend_codex=codex:GPT-6.3-Astra --track frontend=claude --json
 
 # 3. 在隔离 worktree 派发并行任务（自动进 tmux + 看板）
 harness-loop delegate --repo . --workdir ../wt-backend --wave wave1 --track backend_codex --label backend --from agy --prompt-file task.md --json

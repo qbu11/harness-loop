@@ -439,7 +439,7 @@ def render_spoken_guide(reg: dict[str, Any], me: Optional[str] = None) -> dict[s
 _HARNESS_TARGET_ALIASES: tuple[tuple[str, str], ...] = (
     (r"(?<![a-z0-9_])(?:codex|gpt(?:-[0-9]+(?:\.[0-9]+)*(?:-[a-z0-9]+)*)?)(?![a-z0-9_])", "codex"),
     (r"(?<![a-z0-9_])claude(?:\s*code)?(?![a-z0-9_])", "claude"),
-    (r"(?<![a-z0-9_])(?:agy|antigravity)(?![a-z0-9_])", "agy"),
+    (r"(?<![a-z0-9_])(?:agy|antigravity|neon)(?![a-z0-9_])", "agy"),
     (r"(?<![a-z0-9_])gemini(?:\s*cli)?(?![a-z0-9_])", "gemini"),
     (r"(?<![a-z0-9_])opencode(?![a-z0-9_])", "opencode"),
     (r"(?<![a-z0-9_])grok(?:\s*build)?(?![a-z0-9_])", "grok"),
@@ -505,6 +505,16 @@ def _extract_spoken_effort(q: str) -> str:
     return next((level for level, pat in _EFFORT_PATTERNS if re.search(pat, q, re.I)), "")
 
 
+def _gemini_member(scene: str) -> str:
+    """Plain "Gemini" is not a member name: planning and advice go to carbon, writing to agy (neon)."""
+    try:
+        members = hr.load_registry(auto_scan=False).get("members") or {} if hr.config_path().exists() else {}
+    except hr.RegistryError:
+        members = {}
+    want = "agy" if scene in ("work", "") else "carbon"
+    return "gemini" if "gemini" in members else next((m for m in (want, "agy") if m in members), "gemini")
+
+
 def match_spoken_scene(text: str) -> dict[str, Any]:
     """Match natural Chinese/English spoken intent to a scene id or workbench command."""
     q = (text or "").strip().lower()
@@ -513,7 +523,7 @@ def match_spoken_scene(text: str) -> dict[str, Any]:
     def _res(matched: bool, kind: str, scene: str, command: str, reason: str) -> dict[str, Any]:
         return {
             "ok": True, "matched": matched, "kind": kind, "scene": scene,
-            "command": command, "targets": targets, "effort": effort, "reason": reason,
+            "command": command, "targets": list(dict.fromkeys(_gemini_member(scene) if t == "gemini" else t for t in targets)), "effort": effort, "reason": reason,
         }
 
     for sid, pat in _SCENE_SPOKEN_RULES:
@@ -656,6 +666,8 @@ def run_cast(
                     "ok": False, "member": member_name, "error": str(err),
                     "exit_code": err.code, "duration_sec": round(time.monotonic() - t0, 2),
                 }
+                if err.session:
+                    entry.update(session=err.session, session_ref=f"{member_name}:{err.session}")
                 if warnings_err:
                     entry["warnings"] = warnings_err
                 if cancelled:

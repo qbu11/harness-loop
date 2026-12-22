@@ -248,13 +248,24 @@ def collect_complete_diff(
 PROTECTED_BRANCHES = ("main", "master")
 
 
+def current_branch(folder: Path) -> str:
+    """Branch name, '' when detached. Not --short: with a tag named `main` that prints `heads/main`."""
+    rc, out, _ = run_git(folder, ["symbolic-ref", "HEAD"])
+    return out.strip()[len("refs/heads/"):] if rc == 0 else ""
+
+
+def protected_branches(folder: Path) -> set[str]:
+    """main, master, and whatever origin calls its default branch."""
+    rc, out, _ = run_git(folder, ["symbolic-ref", "refs/remotes/origin/HEAD"])
+    return {*PROTECTED_BRANCHES, *([out.strip()[len("refs/remotes/origin/"):]] if rc == 0 else [])}
+
+
 def require_work_branch(folder: Path) -> None:
     """Workers never write on main; Claude creates a branch or worktree first."""
     if os.environ.get("HARNESS_LOOP_ALLOW_MAIN") == "1":
         return
-    rc, out, _ = run_git(folder, ["symbolic-ref", "--short", "HEAD"])
-    if rc == 0 and out.strip() in PROTECTED_BRANCHES:
-        raise WorkspaceError(f"Refusing to dispatch write work on {out.strip()} in {folder}; create a branch or worktree first")
+    if current_branch(folder) in protected_branches(folder):
+        raise WorkspaceError(f"Refusing to dispatch write work on {current_branch(folder)} in {folder}; create a branch or worktree first")
 
 
 def create_worktree(

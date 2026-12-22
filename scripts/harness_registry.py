@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, NoReturn, Optional, TextIO
 
 from _common import atomic_write_text, read_json_dict_checked
+from workspace_ops import require_work_branch
 
 try:
     import fcntl
@@ -93,6 +94,7 @@ class RegistryError(Exception):
     def __init__(self, message: str, code: int = 2) -> None:
         super().__init__(message)
         self.code = code
+        self.session = ""  # set when the member's conversation exists although the call failed
 
 
 # ---------- Paths, Locking & Atomic Persistence ----------
@@ -802,11 +804,15 @@ def call_agy(
     if not data:
         _raise_cli_error("Antigravity returned no JSON result: ", tail)
     err = str(data.get("error") or "")
+    if data.get("usage"):  # refused before starting: not a member failure, so no cooldown
+        raise RegistryError(err, 1)
     if "violation of Terms" in err or "PERMISSION_DENIED" in err:
         raise RegistryError(f"Antigravity permission denied: {err[:300]}", 2)
     resp = str(data.get("response") or "").strip()
     if not resp:
-        raise RegistryError(f"Antigravity empty response ({data.get('status')}): {err[:400] or log_tail}", 2)
+        failure = RegistryError(f"Antigravity gave no answer: {err[:400] or log_tail}", 2)
+        failure.session = str(data.get("conversation_id") or "")
+        raise failure
     problems = [str(p) for p in data.get("problems") or []]
     warnings = env_warnings + [str(w) for w in data.get("warnings") or []]
     return _result_dict(resp, str(data.get("conversation_id") or resume or ""), warnings, problems)
@@ -1124,6 +1130,8 @@ def call_registered_member(
 ) -> dict[str, Any]:
     _require(name in reg.get("members", {}), f"Unknown member {name!r}; run `harness scan` or `harness add`")
     _require(math.isfinite(timeout_minutes) and timeout_minutes > 0, f"Invalid timeout_minutes: {timeout_minutes}")
+    if write:
+        require_work_branch(Path(folder))
     member = dict(reg["members"][name])
     resolved_bin = resolve_member_executable(member)
     member["cmd"] = [resolved_bin] + list(member["cmd"][1:])
@@ -1176,6 +1184,10 @@ def probe_members(reg: dict[str, Any], names: Optional[list[str]] = None, *, tim
         folder = os.path.realpath(tempfile.mkdtemp(prefix=f"hl-probe-{name}-"))
         result: dict[str, Any] = {"at": datetime.date.today().isoformat(), "answers": False, "writes": False}
         try:
+            # agy-worker only writes in a git worktree on a work branch
+            for args in (["init", "-q"], ["symbolic-ref", "HEAD", "refs/heads/probe"],
+                         ["-c", "user.name=probe", "-c", "user.email=probe@localhost", "commit", "-q", "--allow-empty", "-m", "probe"]):
+                subprocess.run(["git", "-C", folder, *args], check=True, capture_output=True)
             got = call_registered_member(reg, name, folder=folder, prompt=PROBE_PROMPT, write=True, exec_allowed=True, timeout_minutes=timeout_minutes)
             wrote, ans = os.path.exists(os.path.join(folder, "probe.txt")), str(got.get("answer") or "").strip()
             result["answers"], result["writes"] = bool(ans), wrote

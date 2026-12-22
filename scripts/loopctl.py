@@ -276,6 +276,12 @@ def agy_bin() -> str | None:
     return str(Path(__file__).resolve().parent.parent / "bin" / "agy-bridge")
 
 
+def agy_ready() -> bool:
+    """The bridge ships with this repo; `agy-ask` and the Antigravity app do not."""
+    home = Path.home()
+    return (home / ".local/bin/agy-ask").exists() and (home / ".gemini/antigravity/bin/agentapi").exists()
+
+
 def codex_bin() -> str | None:
     """Locate the Codex CLI binary."""
     nvm_bins = sorted(Path.home().glob(".nvm/versions/node/*/bin/codex"), reverse=True)
@@ -7623,6 +7629,7 @@ def _teardown_cc_bg_exception(
 
 def cmd_dispatch_cc(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
+    wops_mod.require_work_branch(repo)
     run_dir = resolve_run_dir(repo, args.run_id)
     manifest = load_manifest(run_dir)
     ok_guard, guard_rc = _enforce_dispatch_loop_guards(
@@ -7762,6 +7769,7 @@ def cmd_dispatch_cc(args: argparse.Namespace) -> int:
 
 def cmd_send_cc(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
+    wops_mod.require_work_branch(repo)
     run_dir = resolve_run_dir(repo, args.run_id)
     manifest = load_manifest(run_dir)
     is_rework = args.event == "rework_to_cc"
@@ -10977,6 +10985,10 @@ def _execute_failover(
                 "expected_workdir": str(old_wd_resolved), "received_workdir": str(workdir.resolve()),
                 "error": f"传入的工作目录 ({workdir.resolve()}) 与源任务 {old_job_id} 的工作目录 ({old_wd_resolved}) 不一致，拒绝跨工作树恢复。",
             }
+    try:
+        wops_mod.require_work_branch(workdir)
+    except wops_mod.WorkspaceError as exc:
+        return {"ok": False, "reason": "protected_branch", "old_job_id": old_job_id, "error": str(exc)}
     explicit_sid = (session_id or "").strip()
     verified_old_sid = _verified_job_session_id(old_job, harness, workdir)
     for cand_sid in (explicit_sid, verified_old_sid):
@@ -15129,7 +15141,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     canonical_real = os.path.realpath(str(skill_root))
 
     bin_checks = {
-        "agy": agy_bin(),
+        "agy": agy_bin() if agy_ready() else None,
         "claude": claude_bin(),
         "codex": codex_bin(),
         "tmux": tmux_bin(),

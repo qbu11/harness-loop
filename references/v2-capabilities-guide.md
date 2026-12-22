@@ -46,7 +46,7 @@ python3 -B ~/.agents/skills/harness-loop/scripts/loopctl.py harness test
 
 ## 2. 托管 Git Worktree、多方案竞跑与无污染 Checkpoint（`worktree` / `checkpoint`）
 
-- `worktree create` 默认创建于 `<repo>/.worktrees/<name>` 并自动写入 `.git/info/exclude`，绝不弄脏主仓库。
+- `worktree create` 默认创建于 `<repo>/.worktrees/<name>` 并自动写入 `.git/info/exclude`，绝不弄脏主仓库。Gemini 成员不能写这个隐藏目录，派给它们时用 `harness-loop do`（目录建在仓库旁边）。
 - `worktree compare` 并排对比多方案的变更文件、提交数、行数与验收命令结果，输出决策对比表。
 - `checkpoint` 写入隐藏 Git 引用 `refs/harness-loop/checkpoints/<run>/<seq>-<label>`，**零污染分支提交历史与 `.git/index`**；`restore` 前自动拍 `pre-restore-safety` 快照，多出的新文件安全迁入 `.agent-loop/_restore_quarantine/`（禁用 `rm`）。
 

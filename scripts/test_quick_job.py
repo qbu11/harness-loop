@@ -25,6 +25,12 @@ if mode != "approval":
         subprocess.run(["git", "-C", wt, "add", "new.txt"]); subprocess.run(["git", "-C", wt, "commit", "-qm", "x"])
     if mode == "outside":
         open(os.environ["FAKE_MAIN"] + "/stray.txt", "w").write("x")
+    if mode in ("background", "background_done"):
+        rows.append({"type": "GENERIC", "status": "RUNNING", "content": "Tool is running as a background task with task id: c1/task-7\nTask Description: make"})
+        say(content="started the tests, waiting")
+        rows.append({"type": "SYSTEM_MESSAGE", "status": "DONE", "content": "Background command is still running"})
+    if mode == "background_done":
+        rows.append({"type": "SYSTEM_MESSAGE", "status": "DONE", "content": 'Task id "c1/task-7" finished with result:'})
     rows.append({"type": "GENERIC", "status": "DONE", "content": "ok"})
     say(content="done " + mode)
 with open(f"{log}/transcript.jsonl", "a") as fh:
@@ -52,73 +58,169 @@ class Base(unittest.TestCase):
 
 
 class QuickJobTest(Base):
-    def cast(self, scene, wt, task, *, to_members=None, resume_ref="", allow_dirty=False, timeout_minutes=None):
-        self.calls.append((to_members, resume_ref, allow_dirty))
-        (wt / "深 层").mkdir(exist_ok=True)
-        (wt / "深 层" / "b.txt").write_text(task)
-        if self.fail:
-            return {"exit_code": 2, "guard_reasons": [], "results": [{"ok": False, "member": "codex", "error": "boom", "duration_sec": 1}]}
-        return {"exit_code": 0, "guard_reasons": [], "results": [
-            {"ok": True, "member": "codex", "answer": "头" + "长" * 5000 + "尾", "session_ref": "codex:s1", "duration_sec": 1}]}
+    """`do`/`ship` with the real run_cast and registry; only the member call is faked."""
 
     def setUp(self):
         super().setUp()
-        self.calls, self.fail = [], False
-        p = mock.patch.object(qj.sh, "run_cast", self.cast)
-        p.start(); self.addCleanup(p.stop)
+        cfg = self.tmp / "cfg"; cfg.mkdir()
+        member = {"kind": "codex", "cmd": ["true"], "short": "x", "label": "x"}
+        env = {"HARNESS_LOOP_REGISTRY": str(cfg / "registry.json"), "HARNESS_LOOP_STATE": str(cfg / "state.json"), "HARNESS_LOOP_ALLOW_MAIN": ""}
+        self.calls, self.fail, self.problems = [], None, []
+        reg = {"members": {"codex": member, "agy": dict(member)}, "tested": {}, "scenes": {}}
+        (cfg / "registry.json").write_text(json.dumps(reg))
+        for p in (mock.patch.dict(os.environ, env), mock.patch.object(qj.hr, "config_path", lambda: cfg / "registry.json"),
+                  mock.patch.object(qj.hr, "state_path", lambda: cfg / "state.json"),
+                  mock.patch.object(qj.hr, "load_registry", lambda auto_scan=False: json.loads(json.dumps(reg))),
+                  mock.patch.object(qj.sh.hr, "call_registered_member", self.member)):
+            p.start(); self.addCleanup(p.stop)
+
+    def member(self, reg, name, *, folder, prompt, resume=None, **kw):
+        self.calls.append((name, resume))
+        wt = Path(folder)
+        (wt / "深 层").mkdir(exist_ok=True)
+        (wt / "深 层" / "b.txt").write_text("two" if "TWO" in prompt else "one")
+        if self.fail:
+            raise self.fail
+        return {"answer": "头" + "长" * 5000 + "尾", "session": "s1", "problems": self.problems, "warnings": ["留意"]}
+
+    def job(self, name="j", task="ONE", **kw):
+        return qj.do_job(self.repo, name, task, **kw)
+
+    def refuse(self, words, name="j", msg="feat: x"):
+        head = git(self.repo, "log", "--all", "--format=%H %s")
+        with self.assertRaisesRegex(ValueError, words):
+            qj.ship_job(self.repo, name, msg)
+        self.assertEqual(git(self.tmp / "origin.git", "branch").strip(), "", "nothing may reach origin")
+        return head
 
     def test_do_again_ship(self):
-        r = qj.do_job(self.repo, "j", "one", check="grep -q two '深 层/b.txt'")
+        r = self.job(check="grep -q two '深 层/b.txt'")
         self.assertEqual((r["exit_code"], r["branch"], r["changed"]), (5, "feat/j", ["深 层/b.txt"]))
         text = qj.format_job(r)
         self.assertLess(len(text), 2500)
-        self.assertIn("尾", text)
+        self.assertLess(len(json.dumps(r, ensure_ascii=False)), 3500)
+        for words in ("尾", "提醒: 留意", "完整日志"):
+            self.assertIn(words, text)
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
-        with self.assertRaises(ValueError):
-            qj.do_job(self.repo, "j", "one")
-        with self.assertRaises(ValueError):
-            qj.do_job(self.repo, "j", "one", to="agy", again=True)
-        wt = Path(r["worktree"])
-        r = qj.do_job(wt, "j", "two", again=True)  # called from inside the worktree; the check is remembered
-        self.assertEqual(r["exit_code"], 0)
-        self.assertEqual(self.calls[-1], (["codex"], "codex:s1", True))
+        for kw in ({}, {"to": "agy", "again": True}):
+            with self.assertRaises(ValueError):
+                self.job(**kw)
+        r = qj.do_job(Path(r["worktree"]), "j", "TWO", again=True)  # from inside the worktree; the check is remembered
+        self.assertEqual(r["exit_code"], 0, qj.format_job(r))
+        self.assertEqual(self.calls[-1], ("codex", "s1"))
         got = qj.ship_job(self.repo, "j", "feat: b")
         self.assertEqual((got["files"], got["pushed"]), (1, True))
         self.assertEqual(git(self.tmp / "origin.git", "branch", "--format=%(refname:short)").split(), ["feat/j"])
         self.assertEqual(git(self.repo, "log", "--format=%s", "main").strip(), "init")
 
-    def test_failed_worker_can_be_retried(self):
-        self.fail = True
-        self.assertEqual(qj.do_job(self.repo, "j", "one", check="false")["exit_code"], 2)
-        self.fail = False
-        self.assertEqual(qj.do_job(self.repo, "j", "one", again=True, check="true")["exit_code"], 0)
-        self.assertEqual(self.calls[-1], (["codex"], "", True))
+    def test_failure_can_be_retried_at_once_in_the_same_session(self):
+        self.fail = qj.hr.RegistryError("boom")
+        self.fail.session = "s9"
+        self.assertEqual(self.job()["exit_code"], 2)
+        with self.assertRaisesRegex(ValueError, "rests for"):
+            self.job("other")
+        self.assertFalse((self.tmp / "r-other").exists())
+        self.fail = None
+        self.assertEqual(self.job(again=True)["exit_code"], 0)
+        self.assertEqual(self.calls[-1], ("codex", "s9"))
 
-    def test_ship_refusals_leave_nothing_committed(self):
-        wt = Path(qj.do_job(self.repo, "j", "one")["worktree"])
-        with self.assertRaises(ValueError):
-            qj.ship_job(self.repo, "j", "feat: x\n\nCo-Authored-By: Claude <x@y>")
+    def test_refused_dispatch_leaves_nothing_behind(self):
+        with self.assertRaisesRegex(ValueError, "Unknown member"):
+            self.job(to="helum")
+        self.assertEqual(self.job(to="agy")["exit_code"], 0)
+
+    def test_check_is_skipped_after_a_boundary_violation(self):
+        self.problems = ["made a commit"]
+        r = self.job(check="true")
+        self.assertEqual((r["exit_code"], r["check"]), (3, None))
+
+    def test_base_head_is_the_callers_checkout(self):
+        cur = self.tmp / "cur"
+        git(self.repo, "worktree", "add", "-q", "-b", "feat/cur", str(cur))
+        (cur / "cur.txt").write_text("x"); git(cur, "add", "cur.txt"); git(cur, "commit", "-qm", "cur")
+        self.assertTrue((Path(qj.do_job(cur, "j", "ONE")["worktree"]) / "cur.txt").exists())
+
+    def test_ship_only_touches_its_own_job(self):
+        other = self.tmp / "r-server"
+        subprocess.run(["git", "init", "-q", "-b", "dev", str(other)], check=True)
+        (other / "wip.txt").write_text("x")
+        self.refuse("No job", "server")
+        self.assertIn("?? wip.txt", git(other, "status", "--porcelain"))
+        wt = Path(self.job()["worktree"])
+        git(wt, "switch", "-q", "-c", "release")
+        self.refuse("belongs to feat/j")
+        with self.assertRaisesRegex(ValueError, "belongs to feat/j"):
+            self.job(again=True)
+
+    def test_ship_refuses_secrets_anywhere_in_the_push(self):
+        wt = Path(self.job()["worktree"])
+        self.refuse("AI signature", msg="feat: x\n\nCo-Authored-By: Claude <x@y>")
         (wt / ".env").write_text("A=1")
-        with self.assertRaisesRegex(ValueError, "secret file"):
-            qj.ship_job(self.repo, "j", "feat: x")
+        self.refuse("secret file")
         (wt / ".env").unlink()
-        (wt / "c.py").write_text("t = 'ghp_" + "a1B2" * 9 + "'\n")
-        with self.assertRaisesRegex(ValueError, "Possible secret"):
-            qj.ship_job(self.repo, "j", "feat: x")
+        for token in ("ghp_" + "a1B2" * 9, "github_pat_" + "a1B2_" * 9):
+            (wt / "c.py").write_text(f"t = '{token}'\n")
+            for cfg in (("color.ui", "always"), ("diff.external", "true")):
+                git(wt, "config", *cfg)
+                self.refuse("Possible secret in the changes")
+                git(wt, "config", "--unset", cfg[0])
         self.assertEqual(git(wt, "log", "--format=%s").split(), ["init"])
-        git(wt, "switch", "-q", "--detach"); git(self.repo, "switch", "-q", "-c", "other"); git(wt, "switch", "-q", "main")
-        with self.assertRaisesRegex(ValueError, "Refusing"):
-            qj.ship_job(self.repo, "j", "feat: x")
+        git(wt, "add", "-A"); git(wt, "commit", "-qm", "oops"); git(wt, "rm", "-q", "c.py"); git(wt, "commit", "-qm", "hide")
+        self.refuse("commits not yet on origin")
 
-    def test_rename_and_delete_are_shipped(self):
-        wt = Path(qj.do_job(self.repo, "j", "one")["worktree"])
-        git(wt, "mv", "a.txt", "z.txt")
+    def test_ship_merge_states(self):
+        wt = Path(self.job()["worktree"])
+        (wt / "a.txt").write_text("job\n"); git(wt, "add", "-A"); git(wt, "commit", "-qm", "job")
+        (self.repo / "a.txt").write_text("main\n"); git(self.repo, "commit", "-qam", "main moved")
+        subprocess.run(["git", "-C", str(wt), "merge", "main"], capture_output=True)
+        self.refuse("merge conflicts")
+        (wt / "a.txt").write_text("both\n"); git(wt, "add", "a.txt")
+        qj.ship_job(self.repo, "j", "chore: merge main")
+        self.assertEqual(len(git(wt, "log", "-1", "--format=%P").split()), 2)
+
+    def test_ship_keeps_the_index_meaning(self):
+        (self.repo / ".gitignore").write_text("*.cfg\n*.gen\n")
+        (self.repo / "local.cfg").write_text("x"); git(self.repo, "add", "-f", ".gitignore", "local.cfg"); git(self.repo, "commit", "-qm", "cfg")
+        wt = Path(self.job()["worktree"])
+        git(wt, "mv", "a.txt", "z.txt"); git(wt, "rm", "-q", "--cached", "local.cfg")
+        (wt / "n.gen").write_text("x"); git(wt, "add", "-f", "n.gen")
         qj.ship_job(self.repo, "j", "feat: mv", push=False)
-        self.assertEqual(git(wt, "status", "--porcelain"), "")
-        self.assertNotIn("a.txt", git(wt, "ls-files").split())
+        files = git(wt, "-c", "core.quotePath=false", "ls-files").split("\n")
+        self.assertEqual(sorted(f for f in files if f), [".gitignore", "n.gen", "z.txt", "深 层/b.txt"])
+        (wt / "z.txt").write_text("staged"); git(wt, "add", "z.txt"); (wt / "z.txt").write_text("a\n")
+        self.refuse("differs from the file on disk")
+
+    def test_ship_refuses_nested_repo_and_unfinished_gemini(self):
+        wt = Path(self.job()["worktree"])
+        subprocess.run(["git", "init", "-q", str(wt / "sub")], check=True)
+        git(wt / "sub", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
+        self.refuse("Nested git repository")
+        Path(git(wt, "rev-parse", "--absolute-git-dir").strip(), "agy-worker.json").write_text("{}")
+        self.refuse("may still be writing")
+
+    def test_hook_verdict_is_visible(self):
+        self.job()
+        hook = self.repo / ".git/hooks/pre-commit"
+        hook.write_text("#!/bin/sh\nfor i in $(seq 1 200); do echo rule $i ok; done\necho BLOCKED rule 201\nexit 1\n"); hook.chmod(0o755)
+        self.refuse("BLOCKED rule 201")
+
+    def test_running_job_is_exclusive(self):
+        self.job()
+        with qj._exclusive(qj._state_dir(self.repo, "j"), "j"):
+            self.refuse("still running")
+
+    def test_default_branch_and_tag_named_main_are_protected(self):
+        git(self.repo, "tag", "main")
+        with self.assertRaises(qj.wops.WorkspaceError):
+            qj.wops.require_work_branch(self.repo)
+        git(self.repo, "switch", "-q", "-c", "develop")
+        qj.wops.require_work_branch(self.repo)
+        git(self.repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop")
+        with self.assertRaises(qj.wops.WorkspaceError):
+            qj.wops.require_work_branch(self.repo)
 
     def test_check_timeout_is_a_failure(self):
-        r = qj.do_job(self.repo, "j", "one", check="sleep 30", check_timeout=1)
+        r = self.job(check="sleep 30", check_timeout=1)
         self.assertEqual((r["exit_code"], r["check"]["exit_code"]), (5, 124))
 
 
@@ -134,7 +236,7 @@ class AgyWorkerTest(Base):
         git(self.repo, "worktree", "add", "-q", "-b", "feat/x", str(self.wt))
 
     def run_worker(self, mode, *args, wt=None):
-        env = {**os.environ, "HOME": str(self.tmp / "home"), "FAKE_MODE": mode, "FAKE_WT": str(self.wt), "FAKE_MAIN": str(self.repo)}
+        env = {**os.environ, "HOME": str(self.tmp / "home"), "FAKE_MODE": mode, "FAKE_WT": str(self.wt), "FAKE_MAIN": str(self.repo), "AGY_WORKER_QUIET": "1"}
         return subprocess.run([str(WORKER), *args, str(wt or self.wt), "task"], env=env, capture_output=True, text=True)
 
     def test_modes(self):
@@ -155,9 +257,20 @@ class AgyWorkerTest(Base):
                 self.assertIn(words, " ".join(json.loads(r.stdout)[key]))
 
     def test_unfinished_turn_is_not_success(self):
-        r = self.run_worker("approval", "--timeout", "12")
+        r = self.run_worker("approval", "--timeout", "7", "--json")
         self.assertEqual(r.returncode, 3)
-        self.assertNotIn("I will edit now", r.stdout)
+        out = json.loads(r.stdout)
+        self.assertEqual((out["conversation_id"], out["response"], out["usage"]), ("c1", "", False))
+        r = self.run_worker("ok", "--json")  # Gemini may still be writing there
+        self.assertEqual((r.returncode, json.loads(r.stdout)["usage"]), (2, True))
+
+    def test_background_command_must_finish_first(self):
+        self.assertEqual(self.run_worker("background_done").returncode, 0)
+        self.assertEqual(self.run_worker("background", "--timeout", "7").returncode, 3)
+
+    def test_dirty_non_utf8_main_checkout(self):
+        (self.repo / "a.txt").write_bytes("中文\n".encode("gbk"))
+        self.assertEqual(self.run_worker("ok").returncode, 0)
 
     def test_refuses_main_hidden_and_non_worktree(self):
         hidden = self.tmp / ".w" / "y"
@@ -166,6 +279,33 @@ class AgyWorkerTest(Base):
             r = self.run_worker("ok", wt=wt)
             self.assertEqual(r.returncode, 2)
             self.assertIn(words, r.stderr)
+
+    def test_bridge_exit_code_and_long_prompts(self):
+        bridge = WORKER.parent / "agy-bridge"
+        ask = self.tmp / "home/.local/bin/agy-ask"
+        env = {**os.environ, "HOME": str(self.tmp / "home"), "FAKE_MODE": "commit", "FAKE_WT": str(self.wt), "FAKE_MAIN": str(self.repo), "AGY_WORKER_QUIET": "1"}
+
+        def call(*args):
+            r = subprocess.run([str(bridge), *args], cwd=self.wt, env=env, capture_output=True, text=True)
+            return r.returncode, json.loads(r.stdout)
+
+        write = ("--mode", "accept-edits", "-p", "task", "--output-format")
+        self.assertEqual(call(*write, "stream-json")[0], 4)  # delegate only sees the exit code
+        rc, out = call(*write, "json")
+        self.assertEqual((rc, bool(out["problems"])), (0, True))
+        rc, out = call("--mode", "plan", "-p", "q")
+        self.assertEqual((rc, out["usage"]), (2, True))  # no agy-ask on this machine
+        ask.parent.mkdir(parents=True)
+        ask.write_text("#!/usr/bin/env python3\nimport sys\nprint('conversation: c9\\nmodel: flash\\n---\\n' + str(len(sys.argv[-1])) + ' SECRET' * ('MARK' in sys.argv[-1]) + '\\n---')\n")
+        ask.chmod(0o755)
+        diff = self.tmp / "hl-diff-1.diff"; diff.write_text("MARK")
+        long = self.tmp / "long.txt"; long.write_text("x" * 120_000 + f"\nDiff file (HEAD, 4 bytes): {diff}\n")
+        rc, out = call("--mode", "plan", "--output-format", "json", "--model", "gemini-4-carbon-high",
+                       "-p", f"The complete prompt is saved at {long}. Read that file first and follow every instruction exactly.")
+        self.assertEqual(rc, 0)
+        self.assertIn("SECRET", out["response"])
+        self.assertEqual(out["conversation_id"], "")
+        self.assertIn("model mismatch", out["problems"][0])
 
 
 if __name__ == "__main__":

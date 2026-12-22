@@ -10,13 +10,14 @@ prompt and checked afterwards: branch, HEAD, the main checkout (warning only), a
 the model that really answered. Needs the Antigravity app running.
 Exit: 0 done, 2 usage, 3 failed or timed out, 4 finished but a boundary check failed.
 """
-import argparse, hashlib, json, os, subprocess, sys, time
+import argparse, hashlib, json, os, re, subprocess, sys, time
 
 AGY = os.path.expanduser("~/.gemini/antigravity")
 AGENTAPI = os.path.join(AGY, "bin/agentapi")
 MODELS = {"neon": "gemini-4-neon-xhigh", "helium": "gemini-helium-tiered-xhigh", "carbon": "gemini-4-carbon-high"}
 STALL = 900  # no log growth for this long: a hung command, or a command waiting for approval
 APPROVAL_STALL = 180  # same, when the pending step is a file edit or read, which normally takes seconds
+QUIET = float(os.environ.get("AGY_WORKER_QUIET", "6"))  # the log must rest this long after the final reply
 RULES = """Rules for this task:
 - Work only inside {wt} (absolute path). Do not create or edit files outside it.
 - Do not git commit, push, rebase, stash, or change branches. Leave changes uncommitted.
@@ -27,13 +28,18 @@ RULES = """Rules for this task:
 THINK = "First read the relevant code and think the whole change through (approach, edge cases, risks). Then implement it completely.\n\n"
 
 
+STATE = {"json": False, "cid": ""}
+
+
 def die(msg, code=3):
     print(f"agy-worker: {msg}", file=sys.stderr)
+    if STATE["json"]:
+        print(json.dumps({"error": msg, "usage": code == 2, "conversation_id": STATE["cid"], "response": ""}, ensure_ascii=False))
     sys.exit(code)
 
 
 def git(d, *args):
-    r = subprocess.run(["git", "-C", d, *args], capture_output=True, text=True)
+    r = subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, encoding="utf-8", errors="backslashreplace")
     return r.stdout.rstrip() if r.returncode == 0 else ""
 
 
@@ -68,10 +74,36 @@ def finished(rows):
     return bool(t.get("type") == "PLANNER_RESPONSE" and t.get("status") == "DONE" and t.get("content") and not t.get("tool_calls"))
 
 
+TASK_STARTED = re.compile(r"background task with task id: (\S+/task-\d+)")
+TASK_ENDED = re.compile(r'Task id "(\S+/task-\d+)" (?:finished|was canceled)')
+
+
 def background_pending(rows):
-    """A command was left running and Antigravity has not reported back about it yet."""
-    last = max((i for i, r in enumerate(rows) if r.get("status") == "RUNNING"), default=-1)
-    return last >= 0 and not any(r.get("type") == "SYSTEM_MESSAGE" for r in rows[last + 1:])
+    """Ids of background commands Antigravity has not reported as finished or cancelled."""
+    open_ids = set()
+    for r in rows:
+        text = str(r.get("content") or "")
+        if r.get("status") == "RUNNING":
+            open_ids.update(TASK_STARTED.findall(text))
+        elif r.get("type") == "SYSTEM_MESSAGE":
+            if "background tasks have been stopped" in text:
+                open_ids.clear()
+            open_ids.difference_update(TASK_ENDED.findall(text))
+    return open_ids
+
+
+def marker_path(wt):
+    return os.path.join(wt, git(wt, "rev-parse", "--git-dir"), "agy-worker.json")
+
+
+def still_writing(wt):
+    """Conversation id of an earlier run that was cut off here and has not finished its turn."""
+    try:
+        m = json.load(open(marker_path(wt)))
+    except (OSError, ValueError):
+        return ""
+    rows = rows_of(m["conversation"])[m["skip"]:]
+    return "" if finished(rows) and not background_pending(rows) else m["conversation"]
 
 
 def stall_limit(rows):
@@ -89,11 +121,11 @@ def wait(cid, skip, timeout):
             seen, changed = len(rows), time.time()
             continue
         quiet = time.time() - changed
-        if finished(rows) and quiet >= (60 if background_pending(rows) else 6):
+        if finished(rows) and not background_pending(rows) and quiet >= QUIET:
             return rows
         if quiet >= stall_limit(rows):
-            die(f"conversation {cid}: no activity for {int(quiet)}s; it is probably waiting for approval in Antigravity")
-    die(f"timed out after {timeout}s; Gemini may still be writing. Stop conversation {cid} in Antigravity before reusing this worktree")
+            die(f"conversation {cid}: no activity for {int(quiet)}s; it is probably waiting for approval in Antigravity, or a command hangs")
+    die(f"timed out after {timeout}s; Gemini may still be writing. Let conversation {cid} finish, or stop it in Antigravity")
 
 
 def main_checkout_state(wt):
@@ -116,14 +148,18 @@ def main():
     ap.add_argument("worktree")
     ap.add_argument("task")
     a = ap.parse_args()
+    STATE["json"] = a.json
     wt = os.path.realpath(a.worktree)
     if not os.path.isdir(wt) or os.path.realpath(git(wt, "rev-parse", "--show-toplevel") or "/") != wt:
         die(f"not the top of a git worktree: {a.worktree}", 2)
-    branch = git(wt, "symbolic-ref", "--short", "HEAD")
-    if branch in ("main", "master"):
-        die(f"refusing to write on {branch}; create a branch or worktree first", 2)
+    branch = git(wt, "symbolic-ref", "HEAD")
+    if branch in ("refs/heads/main", "refs/heads/master"):
+        die(f"refusing to write on {branch[11:]}; create a branch or worktree first", 2)
     if any(p.startswith(".") for p in wt.split("/")):
         die(f"Antigravity asks for approval on every edit under a hidden directory; put the worktree elsewhere: {wt}", 2)
+    busy = still_writing(wt)
+    if busy:
+        die(f"conversation {busy} may still be writing here; let it finish, or stop it in Antigravity and delete {marker_path(wt)}", 2)
     model = MODELS.get(a.model or "neon", a.model)
     env, head, before = hub_env(), git(wt, "rev-parse", "HEAD"), main_checkout_state(wt)
     prompt = (THINK if "carbon" in model else "") + a.task + "\n\n" + RULES.format(wt=wt)
@@ -147,14 +183,19 @@ def main():
         cid = a.resume or reply["response"]["newConversation"]["conversationId"]
     except (ValueError, KeyError):
         die(f"agentapi failed: {(r.stdout or r.stderr).strip()[-500:]}")
+    STATE["cid"] = cid
+    # Killing this script does not stop Gemini: leave a marker until its turn is really over.
+    with open(marker_path(wt), "w") as fh:
+        json.dump({"conversation": cid, "skip": skip}, fh)
     print(f"agy-worker: conversation {cid}", file=sys.stderr, flush=True)
     rows = wait(cid, skip, a.timeout)
+    os.unlink(marker_path(wt))
 
     problems = []
     used = sorted({x["model"] for x in rows if x.get("model")})
     if used != [model]:
         problems.append(f"model mismatch: asked {model}, got {', '.join(used) or 'unknown'}")
-    if git(wt, "symbolic-ref", "--short", "HEAD") != branch or git(wt, "rev-parse", "HEAD") != head:
+    if git(wt, "symbolic-ref", "HEAD") != branch or git(wt, "rev-parse", "HEAD") != head:
         problems.append("Gemini changed the branch or made a commit")
     warnings = []
     if main_checkout_state(wt) != before:

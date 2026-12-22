@@ -446,6 +446,8 @@ def register_v2_subcommands(sub: argparse._SubParsersAction[Any], helpers: dict[
             for item in res["results"]:
                 print(f"=== {item['member']} ({'OK' if item['ok'] else 'FAIL'}, {item['duration_sec']}s) ===")
                 print(item.get("answer") or item.get("error") or "")
+                for w in item.get("warnings") or []:
+                    print(f"[提醒] {w}", file=sys.stderr)
             if res["guard_triggered"]:
                 print("\n[GUARD TRIGGERED] " + " | ".join(res["guard_reasons"]), file=sys.stderr)
         return int(res["exit_code"])
@@ -459,7 +461,7 @@ def register_v2_subcommands(sub: argparse._SubParsersAction[Any], helpers: dict[
         ("--diff", {"dest": "diff_base", "default": None, "help": "Explicit git base ref or HEAD"}),
         ("--model", ""), ("--effort", ""), "--allow-dirty",
         ("--with-learnings", {"action": "store_true", "help": "Auto-inject relevant lessons from .agent-loop/learnings.md"}),
-        ("--timeout-min", {"type": float, "default": None, "help": "Per-invocation time budget in minutes (defaults to scene timeout_minutes, e.g. 5 min for review/check)"}), "--force",
+        ("--timeout-min", {"type": float, "default": None, "help": "Per-invocation time budget in minutes (defaults to scene timeout_minutes, e.g. 20 min for review/check)"}), "--force",
     ], _cmd_cast, repo=True)
 
     # 4b. `do` / `ship`: one short command per step

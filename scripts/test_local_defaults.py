@@ -6,6 +6,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import loopctl
+import harness_registry as hr
 import scenes_handoff as sh
 import workspace_ops as wops
 
@@ -35,6 +36,52 @@ class LocalDefaultsTest(unittest.TestCase):
                 wops.require_work_branch(Path(d))
             subprocess.run(["git", "-C", d, "switch", "-q", "-c", "feat/x"], check=True)
             wops.require_work_branch(Path(d))
+
+    def test_every_write_entry_point_refuses_main(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"HARNESS_LOOP_ALLOW_MAIN": ""}):
+            repo = Path(d).resolve()
+            git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+            subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+            reg = {"members": {"codex": {"kind": "codex", "cmd": ["true"]}}, "tested": {}, "scenes": {}}
+            with self.assertRaisesRegex(wops.WorkspaceError, "main"):
+                hr.call_registered_member(reg, "codex", folder=str(repo), prompt="x", write=True)
+            with mock.patch.object(hr, "load_registry", lambda auto_scan=False: reg), self.assertRaisesRegex(wops.WorkspaceError, "main"):
+                sh.run_cast("work", repo, "x", to_members=["codex"], force=True)
+            cli = [sys.executable, "-B", str(ROOT / "scripts" / "loopctl.py")]
+            subprocess.run([*cli, "init", "--repo", str(repo), "--slug", "g", "--json"], check=True, capture_output=True)
+            for cmd in (["delegate", "--from", "claude", "--to", "codex", "--no-tmux"], ["dispatch-cc"], ["send-cc"]):
+                r = subprocess.run([*cli, *cmd, "--repo", str(repo), "--prompt", "x", "--dry-run"], capture_output=True, text=True)
+                self.assertNotEqual(r.returncode, 0, cmd)
+                self.assertIn("Refusing to dispatch write work on main", r.stderr, cmd)
+
+    def test_review_uses_registry_model_and_raises_effort(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d).resolve()
+            subprocess.run(["git", "init", "-q", "-b", "feat/x", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+            (repo / "billing.py").write_text("x")
+            reg = {"members": {"codex": {"kind": "codex", "cmd": ["true"], "model": "writer"}}, "tested": {},
+                   "scenes": {"review": {"set": {"codex": {"model": "reviewer", "effort": "high"}}}}}
+            seen = {}
+            def call(_reg, name, **kw):
+                seen.update(kw)
+                return {"answer": "ok", "session": "s"}
+            with mock.patch.object(hr, "load_registry", lambda auto_scan=False: reg), mock.patch.object(hr, "call_registered_member", call), \
+                    mock.patch.object(hr, "check_member_cooldown", lambda *a, **k: None), mock.patch.object(hr, "note_member_success", lambda *a: None):
+                sh.run_cast("review", repo, "x", to_members=["codex"])
+                self.assertEqual(sh.review_defaults("codex", repo), ("reviewer", "xhigh"))
+            self.assertEqual((seen["model"], seen["effort"], seen["write"]), ("reviewer", "xhigh", False))
+        src = (ROOT / "scripts" / "loopctl.py").read_text(encoding="utf-8")
+        self.assertIn("review_defaults(", src[src.index("def cmd_consult("):src.index("def cmd_consult(") + 12000])
+
+    def test_spoken_gemini_names_reach_real_members(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "registry.json"; p.write_text("{}")
+            reg = {"members": {n: {} for n in ("codex", "agy", "helium", "carbon")}}
+            with mock.patch.object(hr, "config_path", lambda: p), mock.patch.object(hr, "load_registry", lambda auto_scan=False: reg):
+                for text, want in (("也让 Gemini 独立出一份方案", ["carbon"]), ("这块交给 Gemini 去做", ["agy"]), ("这块交给 Neon 去做", ["agy"]), ("这块交给 Helium 去做", ["helium"])):
+                    self.assertEqual(sh.match_spoken_scene(text)["targets"], want, text)
 
     def test_sensitive_paths_raise_review_effort(self):
         with tempfile.TemporaryDirectory() as d:

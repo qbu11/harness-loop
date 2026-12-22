@@ -42,6 +42,7 @@ NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SECRET_SCAN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("openai_or_sk_key", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")),
     ("github_pat", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
+    ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}")),
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("private_key_block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
     ("inline_secret_assign", re.compile(r"(?i)\b(?:api[_-]?key|api[_-]?secret|access[_-]?token|bearer[_-]?token)\s*[:=]\s*['\"][A-Za-z0-9._-]{16,}['\"]")),

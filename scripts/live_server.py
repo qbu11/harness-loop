@@ -1308,6 +1308,11 @@ class LiveServer:
         if cool is not None:
             return 409, {"ok": False, "error": f"Member {to_harness!r} in cooldown ({cool['remaining_sec']}s left)", "code": "member_cooldown"}
 
+        try:
+            wops.require_work_branch(workdir)
+        except wops.WorkspaceError as exc:
+            return 409, {"ok": False, "error": str(exc), "code": "protected_branch"}
+
         full_prompt = prompt
         if payload.get("with_learnings"):
             block = wb.format_learnings_injection(wb.search_learnings(self.repo, prompt))
