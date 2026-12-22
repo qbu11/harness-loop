@@ -1277,7 +1277,7 @@ class LiveServer:
         to_harness = to_harness or "claude"
 
         if to_harness in ("agy", "claude", "codex"):
-            args = ["delegate", "--repo", str(self.repo), "--run-id", self._active_run_id(), "--from", "agy", "--to", to_harness, "--workdir", str(workdir), "--prompt", prompt, "--json"]
+            args = ["delegate", "--repo", str(self.repo), "--run-id", self._active_run_id(), "--from", "claude", "--to", to_harness, "--workdir", str(workdir), "--prompt", prompt, "--json"]
             if track:
                 args += ["--track", track]
             for key, flag in (("wave", "--wave"), ("label", "--label"), ("model", "--model"), ("reasoning_effort", "--reasoning-effort"), ("session_id", "--session-id")):

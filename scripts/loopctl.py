@@ -270,13 +270,8 @@ def claude_bin() -> str | None:
 
 
 def agy_bin() -> str | None:
-    """Locate the Antigravity (`agy`) CLI binary."""
-    return _locate_bin(
-        "agy",
-        Path.home() / ".local" / "bin" / "agy",
-        Path("/opt/homebrew/bin/agy"),
-        Path("/usr/local/bin/agy"),
-    )
+    """Gemini is a read-only advisor here: always go through `agy-ask` via the bundled adapter."""
+    return str(Path(__file__).resolve().parent.parent / "bin" / "agy-advisor")
 
 
 def codex_bin() -> str | None:
@@ -8670,7 +8665,7 @@ def _wait_for_wrapper_exit_with_signals(
 
 DEFAULT_CONSULT_ROUNDS_BUSINESS = 2
 DEFAULT_CONSULT_ROUNDS_TOOLING = 2
-DEFAULT_CONSULT_TIMEOUT_SECONDS = 300
+DEFAULT_CONSULT_TIMEOUT_SECONDS = 1200
 CONSULT_WINDOW_SECONDS = 6 * 3600
 TOOLING_ONLY_PREFIXES = (
     "scripts/",
@@ -9147,20 +9142,21 @@ def cmd_consult(args: argparse.Namespace) -> int:
     if cap_info["exceeded"] and not args.dry_run and not getattr(args, "force", False):
         _emit_json({
             "ok": False, "exit_reason_code": "MAX_CONSULT_ROUNDS",
-            "next_action": "complete_in_current_harness",
+            "next_action": "ask_user",
             "review_scope": cap_info["review_scope"], "consult_rounds": cap_info["consult_rounds"],
             "max_consult_rounds": cap_info["max_consult_rounds"], "branch": branch, "workdir": str(workdir),
             "error": (
                 f"Consult review cap reached ({cap_info['consult_rounds']}/{cap_info['max_consult_rounds']} "
                 f"for scope={cap_info['review_scope']} on branch {branch}). "
-                "Stop opening new review rounds; complete any remaining fixes and verification directly in the current host harness "
-                "(do not send fixes or a 3rd review round back to Codex/reviewer; only pass --force after explicit user approval)."
+                "Stop here: if BLOCKING findings remain, report them to the user and let them decide "
+                "(only pass --force after explicit user approval)."
             ),
         })
         return 2
 
-    model = resolve_harness_model(manifest, args.to, args.model)
-    reasoning_effort = resolve_harness_effort(args.to, getattr(args, "reasoning_effort", "") or "", model=model)
+    review_model, review_effort = sh_mod.review_defaults(args.to, workdir)
+    model = resolve_harness_model(manifest, args.to, args.model or review_model or None)
+    reasoning_effort = resolve_harness_effort(args.to, getattr(args, "reasoning_effort", "") or review_effort, model=model)
     if args.to not in HARNESSES:
         return v2_cli.consult_registered_member(
             args, repo, run_dir, workdir, prompt_text,
@@ -14550,10 +14546,9 @@ AGENTS_SNIPPET_END = "<!-- harness-loop:roles:end -->"
 AGENTS_SNIPPET = f"""{AGENTS_SNIPPET_START}
 ## 多 Harness 协作角色（默认口径，均调用 `{SKILL_NAME}`）
 
-- **Antigravity（`agy`，本机默认 `gemini-4-neon` `xhigh`）**：默认任 **Architect + Post-Verifier + 体验官**——负责项目审查、撰写 PRD/Tech-Spec/Test-Plan/Handoff 规格包，用 `loopctl.py delegate`（默认跑进 `tmux` 总览看板与分窗）派活并挂 `loopctl.py watch` 后台守候等待退出通知（严禁设定时器或轮询），完工后独立四维终审、实机体验并向用户结项。
-- **Claude Code（`claude`，未指定时沿用全局默认、不传 `--model`；本机默认 `deepseek-v4.1-flash` `max`）**：默认任 **Executor**（复杂需求默认首行 `ultracode`）——完整通读相关代码与调用链，严格按规格包 CUI-First 分阶段施工、跑完完整测试并拒绝点修，遇口径疑问可 `loopctl.py consult` 取经，收口前自跑 `audit_commits.py` 并回写 `.agent-loop/LATEST.md`。
-- **Codex（`codex`，本机默认 `gpt-6.3-astra` `fast` `high`）**：按用户指定任 **Executor / 审校顾问**——承担独立模块实现或合并前两级对抗性代码审校（完整读码并实跑验证，一次性把范围内全部问题列清，严禁留待下次 loop；按根因收口至阻断清零，遵循统一不变量+同模块扫全，拒绝点修），保持原生会话可追溯（`codex resume`），进度与交付同步至 `.agent-loop/LATEST.md`。
-- **Kimi Code（`kimi`，本机默认 `k3.1-pro-highspeed` via ACP）**：作为高速并发实现与独立二审端，遵守同等全量通读、完整跑测、一次性暴露全部问题与防点修协议。
+- **Claude Code（`claude`）**：**统筹**——理解需求、拆分、派活、验收、汇报；视觉、动效、布局、前端代码与文案初稿自己写；读 diff、跑测试、装依赖、提交与合并都由它做，不外派；派活后用 `loopctl.py watch` 在后台等，严禁设定时器或轮询。
+- **Codex（`codex`）**：**后端执行 / 评审 / 排查**——接口已定、边界清楚的独立模块用 `gpt-6.2-astra` `xhigh`，只写分配到的 worktree，不联网、不装依赖、不提交；合并前评审与方案审查用 `gpt-6.2-sol` `high`（涉及钱、登录权限、对外消息自动升 `xhigh`），最多两轮，仍有 BLOCKING 就停下交用户决定。
+- **Antigravity（`agy`，Gemini）**：**只读顾问**——大方案先独立出一份、界面文案与交互提建议；只给用户原话与必要背景，不给草案；经 `agy-ask` 调用，不派写入任务，结论须对照代码核实。
 {AGENTS_SNIPPET_END}
 """
 
@@ -15315,8 +15310,8 @@ def build_parser() -> argparse.ArgumentParser:
         ("--slug", {"required": True}), ("--title", {"default": ""}),
         ("--complexity", {"choices": ("complex", "simple"), "default": "complex"}),
         ("--run-id", {"default": ""}), ("--agy-id", {"default": ""}), ("--base-commit", {"default": ""}),
-        ("--docs", {"default": ""}), ("--architect", {"default": "agy"}), ("--executor", {"default": "claude"}),
-        ("--verifier", {"default": "agy"}), ("--advisor", {"default": ""}),
+        ("--docs", {"default": ""}), ("--architect", {"default": "claude"}), ("--executor", {"default": "codex"}),
+        ("--verifier", {"default": "claude"}), ("--advisor", {"default": "agy"}),
         ("--track", {"action": "append", "default": None, "help": "Bind named track (<name>=<harness>[:<model>])"}),
         ("--tmux-session", {"default": ""}), ("--max-rounds", {"type": int, "default": DEFAULT_MAX_ROUNDS}),
         ("--max-wall-seconds", {"type": int, "default": ep_mod.DEFAULT_MAX_WALL_SECONDS}),

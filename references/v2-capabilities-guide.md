@@ -79,7 +79,7 @@ loopctl.py checkpoint restore --repo . --ref refs/harness-loop/checkpoints/run-1
   loopctl.py scene show
 
   # 长期修改某场景优先成员或某成员专属模型/深度（写 default 恢复默认）
-  loopctl.py scene set review --first codex --for codex --model gpt-6.3-astra --effort high
+  loopctl.py scene set review --first codex --for codex --model gpt-6.2-sol --effort high
   loopctl.py scene set plan --order agy,kimi,claude,codex
 
   # 新建用户专属场景（写入 ~/.config/harness-loop/scenes/copy-review.md，升级不覆盖）

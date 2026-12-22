@@ -71,7 +71,7 @@ loopctl.py git-guard snippet
    loopctl.py task decision-resolve --repo . --id D-001 --choice "四舍五入"
    ```
 3. **低成本优先二段审校（Cheap-First Review）**：
-   - 小改动不叠加多轮评审；核心逻辑先由低成本模型/场景（如 `cast review --effort medium` 或快捷子代理）筛一轮并修完明显问题，再交主力模型（如 Codex `gpt-6.3-astra xhigh`）做终审；
+   - 小改动不叠加多轮评审；核心逻辑先由低成本模型/场景（如 `cast review --effort medium` 或快捷子代理）筛一轮并修完明显问题，再交主力模型（如 Codex `gpt-6.2-sol xhigh`）做终审；
    - 同一 `root_cause` 在任务板出现第 **3 次**时，`task finding-add` 自动触发 `rule_suggestion_triggered=true`，提示沉淀为类型检查/守卫测试或写入 `.agent-loop/learnings.md`。
 4. **结构化交卷预检（`wrapup`）**：
    ```bash

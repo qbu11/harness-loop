@@ -1,6 +1,6 @@
 # harness-loop
 
-> 多 Harness 动态闭环协作与 `tmux` 并行编排 Skill —— 内置 **Antigravity (`agy`, `gemini-4-neon` `xhigh`) ↔ Claude Code (`claude`, `deepseek-v4.1-flash` `max`) ↔ Codex (`codex`, `gpt-6.3-astra` `fast` `high`) ↔ Kimi Code (`kimi`, `k3.1-pro-highspeed`)**，并可平顺扩展更多 CLI/ACP Harness。
+> 多 Harness 协作编排 Skill（本机定制分支 `local/geyi-defaults`）：Claude Code 统筹、写前端、验收；Codex 写后端与评审；Gemini 只做只读顾问。
 > 纯 Python 3 标准库实现（零外部依赖）、全会话 `tmux` 实时可视化、零等待 Token 消耗。
 
 ---
@@ -86,7 +86,7 @@ harness-loop cast review --repo . --to codex --effort high --task "核对本次�
 harness-loop cast review --repo . --to kimi --task "独立二审本次改动" --json
 
 # 2. 初始化并绑定赛道模型（未显式指定则继承目标 CLI 全局默认）
-harness-loop init --repo . --slug my-feature --track backend_codex=codex:GPT-6.3-Astra --track frontend=claude --json
+harness-loop init --repo . --slug my-feature --track backend_codex=codex:GPT-6.2-Astra --track frontend=claude --json
 
 # 3. 在隔离 worktree 派发并行任务（自动进 tmux + 看板）
 harness-loop delegate --repo . --workdir ../wt-backend --wave wave1 --track backend_codex --label backend --from agy --prompt-file task.md --json

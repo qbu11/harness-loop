@@ -283,10 +283,10 @@ class TestScenesHandoffAndWatchLinkage(unittest.TestCase):
         self.assertIn("kimi", k31_match["targets"])
 
     def test_full_sweep_anti_bandaid_discipline_and_4_harness_defaults(self) -> None:
-        # 1. All 5 built-in scenes include kimi in prefer; scene-accurate protocol & mode-aware dedup
+        # 1. Built-in scenes route by role (Gemini plans, Codex writes/reviews, never Claude); scene-accurate protocol & mode-aware dedup
         for sid in ("plan", "check", "work", "review", "ask"):
             sc = sh.load_scene(sid)
-            self.assertIn("kimi", sc["prefer"], f"scene {sid} must include kimi in prefer")
+            self.assertEqual(sc["prefer"], {"plan": ["agy"], "ask": ["codex", "agy"]}.get(sid, ["codex"]))
             composed = sh.compose_scene_prompt(sc, self.repo, "verify everything")
             self.assertIn(sh.DISCIPLINE_MARKER, composed)
             # Idempotent re-application keeps exactly 1 protocol envelope
@@ -305,7 +305,7 @@ class TestScenesHandoffAndWatchLinkage(unittest.TestCase):
         self.assertNotIn("实跑只读验证", check_prompt)
 
         plan_prompt = sh.compose_scene_prompt(sh.load_scene("plan"), self.repo, "design system")
-        self.assertIn("完整核查", plan_prompt)
+        self.assertIn("静态全量核验", plan_prompt)
         self.assertNotIn("本次完整 Diff", plan_prompt)
 
         work_prompt = sh.compose_scene_prompt(sh.load_scene("work"), self.repo, "fix bug")
@@ -516,15 +516,15 @@ class TestScenesHandoffAndWatchLinkage(unittest.TestCase):
             )
         )
         self.assertNotIn(sh.DISCIPLINE_MARKER, raw_out["argv"][-1])
-        self.assertEqual(raw_out["timeout_sec"], 300)
+        self.assertEqual(raw_out["timeout_sec"], 1200)
 
     def test_scene_review_and_check_time_budget_and_round_cap(self) -> None:
         rev = sh.load_scene("review")
         chk = sh.load_scene("check")
         self.assertEqual(rev["max_rounds"], 2)
-        self.assertEqual(rev["timeout_minutes"], 5.0)
+        self.assertEqual(rev["timeout_minutes"], 20.0)
         self.assertEqual(chk["max_rounds"], 2)
-        self.assertEqual(chk["timeout_minutes"], 5.0)
+        self.assertEqual(chk["timeout_minutes"], 20.0)
         with self.assertRaises(sh.SceneHandoffError):
             sh.parse_scene_text("bad-budget", "---\nname: X\naccess: read\ntimeout_minutes: 0\n---\nbody\n")
         created = sh.create_user_scene(
@@ -543,9 +543,9 @@ class TestScenesHandoffAndWatchLinkage(unittest.TestCase):
         with mock.patch.object(hr, "call_registered_member", side_effect=_fake_call):
             res_default = sh.run_cast("review", self.repo, "review diff", to_members=["alpha"])
             res_override = sh.run_cast("review", self.repo, "review diff", to_members=["alpha"], timeout_minutes=2.5)
-        self.assertEqual(res_default["timeout_minutes"], 5.0)
+        self.assertEqual(res_default["timeout_minutes"], 20.0)
         self.assertEqual(res_override["timeout_minutes"], 2.5)
-        self.assertEqual(captured, [5.0, 2.5])
+        self.assertEqual(captured, [20.0, 2.5])
         with self.assertRaises(sh.SceneHandoffError):
             sh.run_cast("review", self.repo, "review diff", to_members=["alpha"], timeout_minutes=0)
 

@@ -8,10 +8,10 @@ access: read
 exec: false
 effort: high
 max_rounds: 2
-timeout_minutes: 5
-prefer: codex claude agy kimi gemini
+timeout_minutes: 20
+prefer: codex
 task: 目标和背景 方案全文 重点担心的风险
-after: 对方提出的是审校线索，逐条回代码核实后再决定是否调整方案；同一任务最多 2 轮（单次默认 5 分钟预算），超轮次或超时后由当前主控 Harness 直接收口
+after: 对方提出的是审校线索，逐条回代码核实后再决定是否调整方案；同一任务最多 2 轮，两轮后仍有 [BLOCKING] 就停下交用户决定
 ---
 你是架构与设计审校员。请完整通读方案全文与项目涉及的全部现有源码，在本轮**一次性指出所有硬伤、遗漏边界、隐性假设、同模块未覆盖入口与更短的可验证路径**，严禁只挑 1–2 个点把其余漏洞留到下一轮。
 每条意见必须标明严重级别（[BLOCKING] / [NON-BLOCKING]），写清缺失的系统不变量与影响面，并标明依据是“已查证（附文件:行号）”还是“推测”。

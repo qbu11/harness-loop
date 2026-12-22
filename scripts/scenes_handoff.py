@@ -47,7 +47,8 @@ _DISCIPLINE_BODIES: dict[str, str] = {
         "2. 拒绝点修（根因 + 不变量 + 同类扫全）：严禁只在单个报错行打局部补丁或堆特判 `if`；必须执行「根因归类 → 确立统一系统不变量 → 横向扫描并一次性修复同模块所有同类入口 → 并发/空窗/重试/迟到响应/边界等价五类自检 → 补齐行为回归测试」。\n"
         "3. 一次彻底收口：必须把本次任务或审查清单中的所有问题一次彻底解决并补测，严禁修一半留给下次 loop；发现范围外阻断问题也须在回执中全部列出。\n"
         "4. 跑完完整测试再交卷：修改后必须运行与改动相称的完整测试套件与构建/静态检查至 0 失败（不得仅做语法检查或只跑单条子测试冒充通过）；若受沙箱限制（如禁绑本地端口或 `.git/index.lock` 只读），须跑完所有可运行验证并写明未跑命令与具体阻塞原因。\n"
-        "5. 实测回执：回复必须列清「改动文件清单」「确立的系统不变量与一并覆盖的同类入口」「实际执行的完整验证命令与精确通过/失败数」「全部剩余风险或待裁决项（无则写无）」。"
+        "5. 实测回执：回复必须列清「改动文件清单」「确立的系统不变量与一并覆盖的同类入口」「实际执行的完整验证命令与精确通过/失败数」「全部剩余风险或待裁决项（无则写无）」。\n"
+        "6. 只写分配到的工作目录：不提交、不推送、不变基、不切分支，不安装或升级依赖，不联网；缺什么就停下写明；除非任务另有说明，不改约定好的接口。"
     ),
     "static_check": (
         f"{DISCIPLINE_MARKER} · 静态全量核验与一次性暴露全部问题]\n"
@@ -253,6 +254,35 @@ def resolve_scene_member_params(
     model = (once_model or "").strip() or str(own.get("model") or "") or str(member.get("model") or "")
     explicit_effort = (once_effort or "").strip() or str(own.get("effort") or "") or str(member.get("effort") or "")
     return model, explicit_effort or str(scene.get("effort") or ""), bool(explicit_effort)
+
+
+SENSITIVE_PATH_RE = re.compile(
+    r"pay|billing|money|price|wallet|auth|login|permission|acl|role|token|secret|notify|message|mail|sms|webhook", re.I
+)
+
+
+def bump_review_effort(effort: str, folder: Path, diff_base: Optional[str] = None) -> str:
+    """Raise a review to xhigh when changed paths touch money / login & permissions / outbound messages."""
+    if effort in ("xhigh", "max"):
+        return effort
+    names: list[str] = []
+    for args in (["diff", "--name-only", diff_base or "HEAD"], ["ls-files", "--others", "--exclude-standard"]):
+        rc, out, _ = wops.run_git(folder, args)
+        if rc == 0:
+            names += out.splitlines()
+    return "xhigh" if any(SENSITIVE_PATH_RE.search(n) for n in names) else effort
+
+
+def review_defaults(member_name: str, folder: Path) -> tuple[str, str]:
+    """(model, effort) for `consult`, taken from the registry's `review` scene settings; ('', '') if unset."""
+    try:
+        reg = hr.load_registry(auto_scan=False)
+    except hr.RegistryError:
+        return "", ""
+    own = (((reg.get("scenes") or {}).get("review") or {}).get("set") or {}).get(member_name) or {}
+    if not own:
+        return "", ""
+    return str(own.get("model") or ""), bump_review_effort(str(own.get("effort") or ""), folder)
 
 
 def set_scene_config(
@@ -567,7 +597,7 @@ def run_cast(
         if scene["max_rounds"] is not None and next_round > scene["max_rounds"] and not force:
             raise SceneHandoffError(
                 f"Scene {scene_id!r} reached max_rounds={scene['max_rounds']} on session {session_key}; "
-                "complete remaining fixes directly in the current host harness instead of opening another review round",
+                "if BLOCKING findings remain, stop and let the user decide (--force only after their approval)",
                 1,
             )
 
@@ -603,6 +633,8 @@ def run_cast(
             proc_cb = (lambda p, m=member_name: on_process(m, p)) if on_process is not None else None
             try:
                 eff_model, eff_effort, firm_eff = resolve_scene_member_params(reg, scene, member_name, once_model=model, once_effort=effort)
+                if scene["id"] == "review" and not effort:
+                    eff_effort = bump_review_effort(eff_effort, target_dir, diff_base)
                 got = hr.call_registered_member(
                     reg, member_name, folder=str(target_dir), prompt=full_prompt,
                     write=scene["write"], exec_allowed=scene["exec"],

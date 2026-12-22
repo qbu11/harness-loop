@@ -48,7 +48,7 @@
 # 1. 初始化闭环并声明各赛道默认分工
 python3 -B "$HOME/.agents/skills/harness-loop/scripts/loopctl.py" init \
   --repo "<repo>" --slug "<slug>" --agy-id "<agy-id>" \
-  --track backend_claude=claude --track backend_codex=codex:GPT-6.3-Astra \
+  --track backend_claude=claude --track backend_codex=codex:GPT-6.2-Astra \
   --track frontend=claude --json
 
 # 2. 在两个隔离 Git Worktree 中并波派活（自动进入 tmux 分窗 + 看板）
@@ -69,14 +69,13 @@ python3 -B "$HOME/.agents/skills/harness-loop/scripts/loopctl.py" watch \
 
 | Harness | 常见简称 | 真实 CLI slug | 说明 |
 |---|---|---|---|
-| **Codex** | `GPT-6.3-Astra` / `6.3-astra` | `gpt-6.3-astra` | **本机默认主力**：大项目/高危模块的独立后端、算法、重排障与对抗性代码审校（本机默认 `fast` 模式 `high`，`service_tier="fast"`，高危复杂审校可升 `xhigh`） |
-| **Codex** | `GPT-6.2-Astra` / `6.2-astra` | `gpt-6.2-astra` | 上代 Astra 型号 |
-| **Codex** | `GPT-6.2-Sol` / `6.2-sol` | `gpt-6.2-sol` | 备选后端实现与代码审校 |
+| **Codex** | `GPT-6.3-Astra` / `6.3-astra` | `gpt-6.3-astra` | 备选，本机默认不用 |
+| **Codex** | `GPT-6.2-Astra` / `6.2-astra` | `gpt-6.2-astra` | **本机默认**：派活与排查，`xhigh` |
+| **Codex** | `GPT-6.2-Sol` / `6.2-sol` | `gpt-6.2-sol` | **本机默认**：评审与方案审查，`high`，敏感改动 `xhigh` |
 | **Codex** | `GPT-6-Astra` | `gpt-6-astra` | 上代 Astra 型号 |
 | **Codex** | `Codex Auto Review` | `codex-auto-review` | 独立只读审校 |
-| **Antigravity** | `Gemini 4 Neon` / `Gemini 4 Neon XHigh` | `gemini-4-neon`（`--effort xhigh`）/ `gemini-4-neon-xhigh` | **本机默认 `gemini-4-neon` `xhigh`**，架构规划、视觉/交互/文案把关、文档包与终审（非交互 `agy -p` 撞 429 可降级 `--model gemini-4-neon-medium` 并在交付时说明） |
-| **Claude Code** | `deepseek-v4.1-flash` / `fable` / `opus` | `deepseek-v4.1-flash`（`--effort max`） | **本机默认 `deepseek-v4.1-flash` `max`**，承担大部分前端与通用实现；未配置注册表默认值时不传 `--model` 沿用全局设置 |
-| **Kimi Code** | `k3.1-pro-highspeed` / `k3.1-pro` | `cc-switch-kimi-for-coding/k3.1-pro-highspeed` | **本机默认 `k3.1-pro-highspeed` via ACP**，高速并行实现与独立二审 |
+| **Antigravity** | `pro` / `flash` | `pro` | **只读顾问**，经 `bin/agy-advisor` → `agy-ask`；拒绝写入任务，不支持续聊 |
+| **Claude Code** | — | — | **统筹方**：前端、验收、提交由它自己做，不作为派活对象 |
 
 > 显式指定的模型若在目标客户端不可用，CLI 返回非零时 `loopctl.py` 立即报错并拒绝绑定会话，不静默替换模型。  
 > `consult`/`delegate` 支持全端 `--reasoning-effort` / `--effort <low|medium|high|xhigh|max>`，未显式传入时自动读取 `~/.config/harness-loop/registry.json` 中成员默认配置。

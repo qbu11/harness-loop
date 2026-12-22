@@ -6,10 +6,10 @@ gist: 快速获取另一个模型的第二视角或排障思路
 when: 排障卡壳、权衡细节或需要第二视角时
 access: read
 exec: true
-effort: medium
-timeout_minutes: 5
-prefer: agy codex claude kimi gemini
-task: 现象与上下文 具体问题
+effort: xhigh
+timeout_minutes: 20
+prefer: codex agy
+task: 现象与复现步骤 证据（不给自己的猜测）
 after: 对照真实代码与日志验证后采用
 ---
 请完整查阅当前目录相关代码与日志后，结合下方问题一次性给出全部关键判断、潜在隐患与可验证的排查路径。先说结论，再给具体文件/行号/命令依据，并标明“已查证”或“推测”。

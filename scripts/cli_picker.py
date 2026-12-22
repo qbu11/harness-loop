@@ -399,7 +399,7 @@ def _handle_resume(
         return _cancelled("resume", "empty_prompt")
 
     argv = [
-        "delegate", "--repo", str(repo_path), "--from", "agy", "--to", str(job["harness"]),
+        "delegate", "--repo", str(repo_path), "--from", "claude", "--to", str(job["harness"]),
         "--session-id", str(job["session_id"]), "--prompt", reply_prompt, "--json",
     ]
     if run_id:
@@ -473,7 +473,7 @@ def _handle_handoff(
     }
     if should_dispatch:
         argv = [
-            "delegate", "--repo", str(repo_path), "--from", "agy", "--to", to_harness,
+            "delegate", "--repo", str(repo_path), "--from", "claude", "--to", to_harness,
             "--prompt-file", str(handoff_res["handoff_file"]), "--json",
         ] + (["--run-id", run_id] if run_id else [])
         proc = _run_loopctl(argv)

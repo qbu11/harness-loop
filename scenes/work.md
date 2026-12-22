@@ -6,8 +6,8 @@ gist: 交给对方一个干净的独立目录或 worktree 完成完整读码、�
 when: 边界清楚、接口已定、可独立验证的功能或修复模块
 access: write
 exec: true
-effort: high
-prefer: codex claude agy kimi
+effort: xhigh
+prefer: codex
 task: 目标与范围 禁止改动区域 接口契约 验收命令
 after: 先看 diff 并独立重跑验收命令，全部通过再由主控提交或合并
 ---

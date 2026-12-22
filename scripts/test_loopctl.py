@@ -1252,7 +1252,7 @@ class ExitCriteriaAndGatesTests(unittest.TestCase):
             self.assertIn("--wave \"wave1\"", out["watch_wave_cmd"])
             self.assertIn("do NOT set schedule timers", out["wait_protocol"])
             self.assertIn("严禁设定时器或轮询", loopctl.AGENTS_SNIPPET)
-            self.assertIn("不传 `--model`", loopctl.AGENTS_SNIPPET)
+            self.assertIn("不派写入任务", loopctl.AGENTS_SNIPPET)
 
     def test_watch_fast_path_honors_nonzero_exit_file_and_safe_runtime_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1437,7 +1437,7 @@ class Phase1InvariantHardeningTests(unittest.TestCase):
             for argv in calls:
                 self.assertNotIn("resume", argv)
 
-    def test_agy_no_tmux_background_completes_via_run_job_wrapper(self) -> None:
+    def test_agy_background_write_is_refused_by_advisor_adapter(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             fake_home = root / "home"
@@ -1474,23 +1474,19 @@ class Phase1InvariantHardeningTests(unittest.TestCase):
                 )
             )
             self.assertTrue(d_out["job"]["exit_file"])
-            w_out = json.loads(
-                subprocess.check_output(
-                    [
-                        sys.executable, "-B", str(LOOPCTL_PATH), "watch",
-                        "--repo", str(repo), "--job-id", d_out["job_id"],
-                        "--interval", "0.2", "--settle-seconds", "0.1", "--json",
-                    ],
-                    env=env, text=True,
-                )
+            watched = subprocess.run(
+                [
+                    sys.executable, "-B", str(LOOPCTL_PATH), "watch",
+                    "--repo", str(repo), "--job-id", d_out["job_id"],
+                    "--interval", "0.2", "--settle-seconds", "0.1", "--json",
+                ],
+                env=env, text=True, capture_output=True,
             )
-            self.assertEqual(w_out["reason"], "COMPLETED")
-            self.assertEqual(w_out["session_id"], "agy-sess-123")
-            self.assertEqual(w_out["last_assistant_message"]["text"], "AGY_NO_TMUX_SUCCESS")
-            evs = loopctl.load_events(run_dir)
-            deliv = [e for e in evs if e.get("role") == "agy" and e.get("event") in ("delivery", "cc_delivery")]
-            self.assertEqual(len(deliv), 1)
-            self.assertEqual(deliv[0]["event"], "delivery")
+            # Even with an `agy` CLI on PATH, Gemini is a read-only advisor: the write job must fail.
+            self.assertNotEqual(watched.returncode, 0)
+            self.assertNotEqual(json.loads(watched.stdout)["reason"], "COMPLETED")
+            self.assertNotIn("AGY_NO_TMUX_SUCCESS", watched.stdout)
+            self.assertFalse([e for e in loopctl.load_events(run_dir) if e.get("role") == "agy" and e.get("event") == "delivery"])
 
     def test_claude_strict_session_lookup_and_user_turn_freshness_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -9077,7 +9073,7 @@ class Phase1InvariantHardeningTests(unittest.TestCase):
                 ag20_after = ag20.read_text(encoding="utf-8")
                 self.assertIn(pre_archive, ag20_after, "Archived `<pre>` block with custom approval rule MUST stay 100% verbatim!")
                 self.assertNotIn("默认最多 2 轮", ag20_after, "Active legacy 92f44f0 snippet after `</pre>` MUST be upgraded!")
-                self.assertIn("按根因收口至阻断清零", ag20_after, "Updated active snippet MUST appear after `</pre>`!")
+                self.assertIn("仍有 BLOCKING 就停下交用户决定", ag20_after, "Updated active snippet MUST appear after `</pre>`!")
                 self.assertGreater(ag20_after.rindex(loopctl.AGENTS_SNIPPET_START), ag20_after.index("</pre>"))
             finally:
                 for pg_c in pgids_to_clean:
@@ -9360,7 +9356,7 @@ class Phase1InvariantHardeningTests(unittest.TestCase):
                 ag21_after = ag21.read_text(encoding="utf-8")
                 self.assertIn(type7_archive, ag21_after, "CommonMark Type 7 `<span ...>` archive MUST stay 100% verbatim!")
                 self.assertNotIn("默认最多 2 轮", ag21_after, "Active legacy 92f44f0 snippet after `</span>` MUST be upgraded!")
-                self.assertIn("按根因收口至阻断清零", ag21_after)
+                self.assertIn("仍有 BLOCKING 就停下交用户决定", ag21_after)
                 self.assertGreater(ag21_after.rindex(loopctl.AGENTS_SNIPPET_START), ag21_after.index("</span>"))
             finally:
                 for pg_c in pgids_to_clean:
@@ -9648,7 +9644,7 @@ class Phase1InvariantHardeningTests(unittest.TestCase):
                 self.assertIn(span_setext, ag22_after, "Type 7 HTML archive after Setext underline MUST stay 100% verbatim!")
                 self.assertIn(span_linkdef, ag22_after, "Type 7 HTML archive after link ref def MUST stay 100% verbatim!")
                 self.assertNotIn("默认最多 2 轮", ag22_after, "Real active legacy 92f44f0 snippet MUST be upgraded!")
-                self.assertIn("按根因收口至阻断清零", ag22_after)
+                self.assertIn("仍有 BLOCKING 就停下交用户决定", ag22_after)
 
                 # ── #5: Rewind before base A (to parent P) OR missing main-repo delivery B MUST fail audit_commits & signoff! ──
                 rd_sig = repo / ".agent-loop" / "r22-sig"
